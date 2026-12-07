@@ -224,6 +224,7 @@ func (a *Agent) buildHandler() (http.Handler, error) {
 		return &server.SessionSummary{
 			ID:        s.ID,
 			ActorID:   s.ActorID,
+			Title:     s.Title,
 			CreatedAt: s.CreatedAt,
 			UpdatedAt: s.UpdatedAt,
 			Messages:  msgs,
@@ -261,6 +262,7 @@ func (a *Agent) buildHandler() (http.Handler, error) {
 			out[i] = server.SessionSummary{
 				ID:        s.ID,
 				ActorID:   s.ActorID,
+				Title:     s.Title,
 				CreatedAt: s.CreatedAt,
 				UpdatedAt: s.UpdatedAt,
 			}

@@ -40,17 +40,27 @@ type SessionMessage struct {
 type SessionSummary struct {
 	ID        string           `json:"id"`
 	ActorID   string           `json:"actorId"`
+	Title     string           `json:"title,omitempty"`
 	CreatedAt time.Time        `json:"createdAt"`
 	UpdatedAt time.Time        `json:"updatedAt"`
 	Messages  []SessionMessage `json:"messages,omitempty"`
 }
 
+// ToolSummary describes a registered tool for UI inspection.
+type ToolSummary struct {
+	Name           string `json:"name"`
+	Description    string `json:"description"`
+	ReadOnly       bool   `json:"readOnly"`
+	RequireConfirm bool   `json:"requireConfirm"`
+}
+
 // UIConfigPayload is returned by GET /api/config.
 type UIConfigPayload struct {
-	Title       string   `json:"title"`
-	Welcome     string   `json:"welcome"`
-	Suggestions []string `json:"suggestions,omitempty"`
-	DisableUI   bool     `json:"disableUI"`
+	Title       string        `json:"title"`
+	Welcome     string        `json:"welcome"`
+	Suggestions []string      `json:"suggestions,omitempty"`
+	DisableUI   bool          `json:"disableUI"`
+	Tools       []ToolSummary `json:"tools,omitempty"`
 }
 
 // Dependencies wires an isolated Agent instance into an HTTP Handler.
@@ -125,7 +135,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
 	case cleanPath == "/api/config" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, h.deps.UI)
+		cfg := h.deps.UI
+		if h.deps.GetTools != nil {
+			specs := h.deps.GetTools()
+			cfg.Tools = make([]ToolSummary, 0, len(specs))
+			for _, t := range specs {
+				cfg.Tools = append(cfg.Tools, ToolSummary{
+					Name:           t.Name(),
+					Description:    t.Description(),
+					ReadOnly:       t.ReadOnly(),
+					RequireConfirm: t.RequireConfirm(),
+				})
+			}
+		}
+		writeJSON(w, http.StatusOK, cfg)
 		return
 	case cleanPath == "/api/agui" && r.Method == http.MethodPost:
 		h.handleAGUI(w, r)
@@ -393,48 +416,58 @@ func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
 
 	if runErr != nil {
 		status := "error"
-		if errors.Is(runErr, engine.ErrMaxStepsExceeded) ||
+		if errors.Is(runErr, context.Canceled) {
+			status = "canceled"
+		} else if errors.Is(runErr, engine.ErrMaxStepsExceeded) ||
 			errors.Is(runErr, engine.ErrToolConfirmationRequired) ||
 			errors.Is(runErr, engine.ErrToolReadOnlyViolation) {
 			status = "denied"
 		}
 		h.audit(r.Context(), input.ThreadID, input.RunID, actor, "run.error", "", status, time.Since(start), runErr.Error())
+		if errors.Is(runErr, context.Canceled) {
+			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
+			defer cancel()
+			h.persistRunMessages(saveCtx, input, actor.ID, guard.Redact, res)
+		}
 		return
 	}
 
 	h.audit(r.Context(), input.ThreadID, input.RunID, actor, "run.finish", "", "ok", time.Since(start), "")
+	h.persistRunMessages(r.Context(), input, actor.ID, guard.Redact, res)
+}
 
-	// Persist the latest user message and produced sanitized assistant/tool messages.
-	if h.deps.AppendSession != nil && input.ThreadID != "" {
-		var toStore []SessionMessage
-		last := input.Messages[len(input.Messages)-1]
-		if strings.EqualFold(last.Role, "user") {
-			userText := last.TextContent()
-			if guard.Redact != nil {
-				userText = guard.Redact(userText)
-			}
+func (h *Handler) persistRunMessages(ctx context.Context, input agui.RunAgentInput, actorID string, redact func(string) string, res *engine.RunResult) {
+	if h.deps.AppendSession == nil || input.ThreadID == "" {
+		return
+	}
+	var toStore []SessionMessage
+	last := input.Messages[len(input.Messages)-1]
+	if strings.EqualFold(last.Role, "user") {
+		userText := last.TextContent()
+		if redact != nil {
+			userText = redact(userText)
+		}
+		toStore = append(toStore, SessionMessage{
+			ID:        last.ID,
+			Role:      "user",
+			Content:   userText,
+			CreatedAt: time.Now().UTC(),
+		})
+	}
+	if res != nil {
+		for _, m := range res.Produced {
 			toStore = append(toStore, SessionMessage{
-				ID:        last.ID,
-				Role:      "user",
-				Content:   userText,
-				CreatedAt: time.Now().UTC(),
+				ID:         m.ID,
+				Role:       m.Role,
+				Content:    m.Content,
+				ToolCallID: m.ToolCallID,
+				ToolName:   m.ToolName,
+				CreatedAt:  time.Now().UTC(),
 			})
 		}
-		if res != nil {
-			for _, m := range res.Produced {
-				toStore = append(toStore, SessionMessage{
-					ID:         m.ID,
-					Role:       m.Role,
-					Content:    m.Content,
-					ToolCallID: m.ToolCallID,
-					ToolName:   m.ToolName,
-					CreatedAt:  time.Now().UTC(),
-				})
-			}
-		}
-		if len(toStore) > 0 {
-			_ = h.deps.AppendSession(r.Context(), input.ThreadID, actor.ID, toStore...)
-		}
+	}
+	if len(toStore) > 0 {
+		_ = h.deps.AppendSession(ctx, input.ThreadID, actorID, toStore...)
 	}
 }
 

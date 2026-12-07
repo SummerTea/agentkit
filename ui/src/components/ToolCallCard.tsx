@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { ToolCallMessagePartComponent } from "@assistant-ui/react";
+import type { ToolCallItem } from "../api";
 
 function formatJSON(raw: unknown): string {
   if (raw === undefined || raw === null) {
@@ -19,19 +19,16 @@ function formatJSON(raw: unknown): string {
   }
 }
 
-export const CollapsibleToolCard: ToolCallMessagePartComponent = ({
-  toolName,
-  argsText,
-  result,
-  status,
-  isError,
-}) => {
+export function ToolCallCard({ item }: { item: ToolCallItem }) {
   const [open, setOpen] = useState(false);
 
-  const isRunning = status.type === "running";
-  const failed = Boolean(isError) || status.type === "incomplete";
-  const statusLabel = isRunning ? "Running" : failed ? "Failed" : "Completed";
+  const isRunning = item.status === "running";
+  const failed = item.status === "error";
+  const statusLabel = isRunning ? "调用中…" : failed ? "失败" : "已完成";
   const statusClass = isRunning ? "is-running" : failed ? "is-error" : "is-done";
+
+  const hasArgs = Boolean(item.argsText && item.argsText.trim() !== "" && item.argsText.trim() !== "{}");
+  const hasResult = item.result !== undefined && item.result !== "";
 
   return (
     <div className={`ak-tool-card ${statusClass}`}>
@@ -42,27 +39,30 @@ export const CollapsibleToolCard: ToolCallMessagePartComponent = ({
         aria-expanded={open}
       >
         <span className={`ak-tool-dot ${statusClass}`} />
-        <span className="ak-tool-name">{toolName}</span>
+        <span className="ak-tool-name">{item.name}</span>
         <span className="ak-tool-status">{statusLabel}</span>
         <span className="ak-tool-chevron">{open ? "▾" : "▸"}</span>
       </button>
 
       {open && (
         <div className="ak-tool-body">
-          {argsText && argsText.trim() !== "" && argsText.trim() !== "{}" && (
+          {hasArgs && (
             <div className="ak-tool-section">
-              <div className="ak-tool-label">Arguments</div>
-              <pre className="ak-tool-pre">{formatJSON(argsText)}</pre>
+              <div className="ak-tool-label">参数 (Arguments)</div>
+              <pre className="ak-tool-pre">{formatJSON(item.argsText)}</pre>
             </div>
           )}
-          {result !== undefined && (
+          {hasResult && (
             <div className="ak-tool-section">
-              <div className="ak-tool-label">Result</div>
-              <pre className="ak-tool-pre">{formatJSON(result)}</pre>
+              <div className="ak-tool-label">返回结果 (Result)</div>
+              <pre className="ak-tool-pre">{formatJSON(item.result)}</pre>
             </div>
+          )}
+          {!hasArgs && !hasResult && (
+            <div className="ak-tool-empty">无附加参数或返回内容</div>
           )}
         </div>
       )}
     </div>
   );
-};
+}

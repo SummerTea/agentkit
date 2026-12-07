@@ -26,9 +26,31 @@ type StoredMessage struct {
 type Session struct {
 	ID        string          `json:"id"`
 	ActorID   string          `json:"actorId"`
+	Title     string          `json:"title,omitempty"`
 	CreatedAt time.Time       `json:"createdAt"`
 	UpdatedAt time.Time       `json:"updatedAt"`
 	Messages  []StoredMessage `json:"messages,omitempty"`
+}
+
+func deriveSessionTitle(msgs []StoredMessage) string {
+	for _, m := range msgs {
+		if strings.EqualFold(m.Role, "user") {
+			return truncateTitle(m.Content)
+		}
+	}
+	return ""
+}
+
+func truncateTitle(s string) string {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\n", " "), "\r", " "))
+	if s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) > 42 {
+		return string(runes[:42]) + "…"
+	}
+	return s
 }
 
 // SessionStore persists conversation sessions and messages.
@@ -113,6 +135,9 @@ func (m *MemoryStore) ListSessions(_ context.Context, actorID string) ([]*Sessio
 			continue
 		}
 		cp := *s
+		if cp.Title == "" {
+			cp.Title = deriveSessionTitle(s.Messages)
+		}
 		cp.Messages = nil // summary list omits full history
 		out = append(out, &cp)
 	}
@@ -351,13 +376,16 @@ func (s *SQLStore) AppendMessages(ctx context.Context, sessionID, actorID string
 }
 
 func (s *SQLStore) ListSessions(ctx context.Context, actorID string) ([]*Session, error) {
-	query := fmt.Sprintf(`SELECT id, actor_id, created_at, updated_at FROM %ssessions`, s.tablePrefix)
+	query := fmt.Sprintf(
+		`SELECT s.id, s.actor_id, s.created_at, s.updated_at, COALESCE((SELECT m.content FROM %smessages m WHERE m.session_id = s.id AND m.role = 'user' ORDER BY m.created_at ASC LIMIT 1), '') FROM %ssessions s`,
+		s.tablePrefix, s.tablePrefix,
+	)
 	var args []any
 	if actorID != "" {
-		query += ` WHERE actor_id = ?`
+		query += ` WHERE s.actor_id = ?`
 		args = append(args, actorID)
 	}
-	query += ` ORDER BY updated_at DESC`
+	query += ` ORDER BY s.updated_at DESC`
 
 	rows, err := s.db.QueryContext(ctx, s.rebind(query), args...)
 	if err != nil {
@@ -368,9 +396,11 @@ func (s *SQLStore) ListSessions(ctx context.Context, actorID string) ([]*Session
 	var out []*Session
 	for rows.Next() {
 		var sess Session
-		if err := rows.Scan(&sess.ID, &sess.ActorID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
+		var firstUser string
+		if err := rows.Scan(&sess.ID, &sess.ActorID, &sess.CreatedAt, &sess.UpdatedAt, &firstUser); err != nil {
 			return nil, err
 		}
+		sess.Title = truncateTitle(firstUser)
 		out = append(out, &sess)
 	}
 	return out, rows.Err()

@@ -377,6 +377,13 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 				break
 			}
 			if err != nil {
+				if textBuf.Len() > 0 {
+					result.Produced = append(result.Produced, RecordedMessage{
+						ID:      msgID,
+						Role:    "assistant",
+						Content: textBuf.String(),
+					})
+				}
 				return err
 			}
 			if err := processChunk(chunk); err != nil {
