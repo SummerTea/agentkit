@@ -14,8 +14,15 @@ import (
 	"github.com/eino-contrib/jsonschema"
 )
 
-// ErrMaxStepsExceeded is returned when tool execution exceeds the configured per-run step budget.
-var ErrMaxStepsExceeded = errors.New("agentkit: maximum tool steps exceeded")
+var (
+	// ErrMaxStepsExceeded is returned when tool execution exceeds the configured per-run step budget.
+	ErrMaxStepsExceeded = errors.New("agentkit: maximum tool steps exceeded")
+	// ErrToolReadOnlyViolation is returned when a non-read-only tool is invoked while ReadOnlyMode is enabled.
+	ErrToolReadOnlyViolation = errors.New("agentkit: tool blocked by read-only mode")
+	// ErrToolConfirmationRequired is returned in V1 when a tool marked RequireConfirm() is invoked
+	// without AllowConfirmRequiredTools enabled.
+	ErrToolConfirmationRequired = errors.New("agentkit: tool requires human confirmation (reserved for Phase 2)")
+)
 
 // ToolSpec mirrors agentkit.Tool inside internal/engine to avoid circular imports.
 type ToolSpec interface {
@@ -29,11 +36,13 @@ type ToolSpec interface {
 
 // GuardrailOptions configures per-run tool safety limits and hooks.
 type GuardrailOptions struct {
-	MaxSteps           int
-	ToolTimeout        time.Duration
-	MaxToolOutputBytes int
-	Redact             func(string) string
-	OnAudit            func(ctx context.Context, toolName, status string, dur time.Duration, errMsg string)
+	MaxSteps                  int
+	ToolTimeout               time.Duration
+	MaxToolOutputBytes        int
+	ReadOnlyMode              bool
+	AllowConfirmRequiredTools bool
+	Redact                    func(string) string
+	OnAudit                   func(ctx context.Context, toolName, status string, dur time.Duration, errMsg string)
 }
 
 type guardedTool struct {
@@ -70,6 +79,17 @@ func (g *guardedTool) Info(_ context.Context) (*schema.ToolInfo, error) {
 
 func (g *guardedTool) InvokableRun(ctx context.Context, argumentsInJSON string, _ ...tool.Option) (string, error) {
 	start := time.Now()
+
+	// Phase 1 security policy: fail-closed on RequireConfirm tools unless explicitly allowed.
+	if g.spec.RequireConfirm() && !g.guard.AllowConfirmRequiredTools {
+		g.audit(ctx, "denied", time.Since(start), ErrToolConfirmationRequired.Error())
+		return "", ErrToolConfirmationRequired
+	}
+	if g.guard.ReadOnlyMode && !g.spec.ReadOnly() {
+		g.audit(ctx, "denied", time.Since(start), ErrToolReadOnlyViolation.Error())
+		return "", ErrToolReadOnlyViolation
+	}
+
 	if g.guard.MaxSteps > 0 && g.stepBudget != nil {
 		used := g.stepBudget.Add(1)
 		if int(used) > g.guard.MaxSteps {

@@ -3,6 +3,7 @@ package agentkit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -184,9 +185,11 @@ func (a *Agent) buildHandler() (http.Handler, error) {
 
 	guardrailsFn := func(actor server.ActorInfo, sessionID, runID string) engine.GuardrailOptions {
 		return engine.GuardrailOptions{
-			MaxSteps:           a.cfg.MaxSteps,
-			ToolTimeout:        a.cfg.ToolTimeout,
-			MaxToolOutputBytes: a.cfg.MaxToolOutputBytes,
+			MaxSteps:                  a.cfg.MaxSteps,
+			ToolTimeout:               a.cfg.ToolTimeout,
+			MaxToolOutputBytes:        a.cfg.MaxToolOutputBytes,
+			ReadOnlyMode:              a.cfg.ReadOnlyMode,
+			AllowConfirmRequiredTools: a.cfg.AllowConfirmRequiredTools,
 			Redact: func(s string) string {
 				if a.cfg.Redactor == nil {
 					return s
@@ -197,6 +200,34 @@ func (a *Agent) buildHandler() (http.Handler, error) {
 				auditFn(ctx, sessionID, runID, actor, "tool.call", toolName, status, dur, errMsg)
 			},
 		}
+	}
+
+	getSession := func(ctx context.Context, sessionID string) (*server.SessionSummary, bool, error) {
+		if a.cfg.SessionStore == nil {
+			return nil, false, nil
+		}
+		s, ok, err := a.cfg.SessionStore.GetSession(ctx, sessionID)
+		if err != nil || !ok {
+			return nil, ok, err
+		}
+		msgs := make([]server.SessionMessage, len(s.Messages))
+		for i, m := range s.Messages {
+			msgs[i] = server.SessionMessage{
+				ID:         m.ID,
+				Role:       m.Role,
+				Content:    m.Content,
+				ToolCallID: m.ToolCallID,
+				ToolName:   m.ToolName,
+				CreatedAt:  m.CreatedAt,
+			}
+		}
+		return &server.SessionSummary{
+			ID:        s.ID,
+			ActorID:   s.ActorID,
+			CreatedAt: s.CreatedAt,
+			UpdatedAt: s.UpdatedAt,
+			Messages:  msgs,
+		}, true, nil
 	}
 
 	appendSession := func(ctx context.Context, sessionID, actorID string, msgs ...server.SessionMessage) error {
@@ -237,25 +268,35 @@ func (a *Agent) buildHandler() (http.Handler, error) {
 		return out, nil
 	}
 
+	deleteSession := func(ctx context.Context, sessionID, actorID string) error {
+		if a.cfg.SessionStore == nil {
+			return nil
+		}
+		err := a.cfg.SessionStore.DeleteSession(ctx, sessionID, actorID)
+		if errors.Is(err, ErrForbidden) {
+			return server.ErrForbidden
+		}
+		return err
+	}
+
 	return server.New(server.Dependencies{
-		AgentName:   a.cfg.Name,
-		Description: a.cfg.Description,
-		UI: server.UIConfigPayload{
-			Title:       a.cfg.UI.Title,
-			Welcome:     a.cfg.UI.Welcome,
-			Suggestions: a.cfg.UI.Suggestions,
-			DisableUI:   a.cfg.UI.DisableUI,
-		},
-		FrameAncestors: a.cfg.FrameAncestors,
-		UIFS:           uiDistFS,
-		Engine:         a.eng,
-		ResolveActor:   resolveActor,
-		BuildPrompt:    buildPrompt,
-		GetTools:       a.snapshotTools,
-		Guardrails:     guardrailsFn,
-		Checkpoint:     a.cfg.CheckpointStore,
-		AppendSession:  appendSession,
-		ListSessions:   listSessions,
-		Audit:          auditFn,
+		AgentName:                 a.cfg.Name,
+		Description:               a.cfg.Description,
+		UI:                        server.UIConfigPayload{Title: a.cfg.UI.Title, Welcome: a.cfg.UI.Welcome, Suggestions: a.cfg.UI.Suggestions, DisableUI: a.cfg.UI.DisableUI},
+		FrameAncestors:            a.cfg.FrameAncestors,
+		UIFS:                      uiDistFS,
+		Engine:                    a.eng,
+		MaxConcurrentRunsPerActor: a.cfg.MaxConcurrentRunsPerActor,
+		RateLimitPerMinute:        a.cfg.RateLimitPerMinute,
+		ResolveActor:              resolveActor,
+		BuildPrompt:               buildPrompt,
+		GetTools:                  a.snapshotTools,
+		Guardrails:                guardrailsFn,
+		Checkpoint:                a.cfg.CheckpointStore,
+		GetSession:                getSession,
+		AppendSession:             appendSession,
+		ListSessions:              listSessions,
+		DeleteSession:             deleteSession,
+		Audit:                     auditFn,
 	})
 }

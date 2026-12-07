@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -34,6 +36,7 @@ type SessionStore interface {
 	GetSession(ctx context.Context, sessionID string) (*Session, bool, error)
 	AppendMessages(ctx context.Context, sessionID, actorID string, msgs ...StoredMessage) error
 	ListSessions(ctx context.Context, actorID string) ([]*Session, error)
+	DeleteSession(ctx context.Context, sessionID, actorID string) error
 	Close() error
 }
 
@@ -119,6 +122,21 @@ func (m *MemoryStore) ListSessions(_ context.Context, actorID string) ([]*Sessio
 	return out, nil
 }
 
+func (m *MemoryStore) DeleteSession(_ context.Context, sessionID, actorID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		return nil
+	}
+	if actorID != "" && s.ActorID != actorID {
+		return ErrForbidden
+	}
+	delete(m.sessions, sessionID)
+	return nil
+}
+
 func (m *MemoryStore) Close() error { return nil }
 
 func (m *MemoryStore) Get(_ context.Context, checkpointID string) ([]byte, bool, error) {
@@ -140,33 +158,93 @@ func (m *MemoryStore) Set(_ context.Context, checkpointID string, data []byte) e
 	return nil
 }
 
+// SQLDialect identifies the SQL placeholder and DDL dialect for SQLStore.
+type SQLDialect string
+
+const (
+	// DialectSQLite uses `?` placeholders, BLOB, and TIMESTAMP (also works with MySQL).
+	DialectSQLite SQLDialect = "sqlite"
+	// DialectPostgres uses `$1, $2, ...` placeholders, BYTEA, and TIMESTAMPTZ.
+	DialectPostgres SQLDialect = "postgres"
+	// DialectMySQL uses `?` placeholders, LONGBLOB, and DATETIME(6).
+	DialectMySQL SQLDialect = "mysql"
+)
+
 // SQLStore implements SessionStore and CheckpointStore backed by a standard *sql.DB.
-// Compatible with SQLite, PostgreSQL, and MySQL using standard ANSI SQL.
+// Supports PostgreSQL, SQLite, and MySQL without pulling any driver or ORM dependency into agentkit.
 type SQLStore struct {
 	db          *sql.DB
+	dialect     SQLDialect
 	tablePrefix string
 }
 
-// NewSQLStore constructs a SQLStore using a caller-owned *sql.DB.
+// NewSQLStore constructs a SQLStore using DialectSQLite by default.
+// For PostgreSQL, use NewSQLStoreWithDialect(db, DialectPostgres, tablePrefix).
 func NewSQLStore(db *sql.DB, tablePrefix string) (*SQLStore, error) {
+	return NewSQLStoreWithDialect(db, DialectSQLite, tablePrefix)
+}
+
+// NewSQLStoreWithDialect constructs a SQLStore for the specified SQL dialect (PostgreSQL, SQLite, or MySQL).
+func NewSQLStoreWithDialect(db *sql.DB, dialect SQLDialect, tablePrefix string) (*SQLStore, error) {
 	if db == nil {
 		return nil, errors.New("agentkit: *sql.DB is required")
+	}
+	if dialect == "" {
+		dialect = DialectSQLite
+	}
+	switch dialect {
+	case DialectSQLite, DialectPostgres, DialectMySQL:
+	default:
+		return nil, fmt.Errorf("agentkit: unsupported SQL dialect %q", dialect)
 	}
 	if tablePrefix == "" {
 		tablePrefix = "agentkit_"
 	}
-	return &SQLStore{db: db, tablePrefix: tablePrefix}, nil
+	return &SQLStore{db: db, dialect: dialect, tablePrefix: tablePrefix}, nil
+}
+
+// Dialect returns the configured SQLDialect.
+func (s *SQLStore) Dialect() SQLDialect { return s.dialect }
+
+func (s *SQLStore) rebind(query string) string {
+	if s.dialect != DialectPostgres {
+		return query
+	}
+	var sb strings.Builder
+	sb.Grow(len(query) + 16)
+	argIdx := 1
+	for i := 0; i < len(query); i++ {
+		if query[i] == '?' {
+			sb.WriteByte('$')
+			sb.WriteString(strconv.Itoa(argIdx))
+			argIdx++
+		} else {
+			sb.WriteByte(query[i])
+		}
+	}
+	return sb.String()
 }
 
 // InitSchema creates the sessions, messages, and checkpoints tables if they do not exist.
 func (s *SQLStore) InitSchema(ctx context.Context) error {
+	tsType := "TIMESTAMP"
+	blobType := "BLOB"
+	switch s.dialect {
+	case DialectPostgres:
+		tsType = "TIMESTAMPTZ"
+		blobType = "BYTEA"
+	case DialectMySQL:
+		tsType = "DATETIME(6)"
+		blobType = "LONGBLOB"
+	}
+
 	stmts := []string{
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %ssessions (
 			id VARCHAR(128) PRIMARY KEY,
 			actor_id VARCHAR(128) NOT NULL,
-			created_at TIMESTAMP NOT NULL,
-			updated_at TIMESTAMP NOT NULL
-		)`, s.tablePrefix),
+			created_at %s NOT NULL,
+			updated_at %s NOT NULL
+		)`, s.tablePrefix, tsType, tsType),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %smessages (
 			id VARCHAR(128) PRIMARY KEY,
 			session_id VARCHAR(128) NOT NULL,
@@ -174,13 +252,14 @@ func (s *SQLStore) InitSchema(ctx context.Context) error {
 			content TEXT NOT NULL,
 			tool_call_id VARCHAR(128) NOT NULL DEFAULT '',
 			tool_name VARCHAR(128) NOT NULL DEFAULT '',
-			created_at TIMESTAMP NOT NULL
-		)`, s.tablePrefix),
+			created_at %s NOT NULL
+		)`, s.tablePrefix, tsType),
+		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%smessages_session_created ON %smessages (session_id, created_at)`, s.tablePrefix, s.tablePrefix),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %scheckpoints (
 			id VARCHAR(128) PRIMARY KEY,
-			data BLOB NOT NULL,
-			updated_at TIMESTAMP NOT NULL
-		)`, s.tablePrefix),
+			data %s NOT NULL,
+			updated_at %s NOT NULL
+		)`, s.tablePrefix, blobType, tsType),
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -194,7 +273,7 @@ func (s *SQLStore) GetSession(ctx context.Context, sessionID string) (*Session, 
 	var sess Session
 	err := s.db.QueryRowContext(
 		ctx,
-		fmt.Sprintf(`SELECT id, actor_id, created_at, updated_at FROM %ssessions WHERE id = ?`, s.tablePrefix),
+		s.rebind(fmt.Sprintf(`SELECT id, actor_id, created_at, updated_at FROM %ssessions WHERE id = ?`, s.tablePrefix)),
 		sessionID,
 	).Scan(&sess.ID, &sess.ActorID, &sess.CreatedAt, &sess.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -206,7 +285,7 @@ func (s *SQLStore) GetSession(ctx context.Context, sessionID string) (*Session, 
 
 	rows, err := s.db.QueryContext(
 		ctx,
-		fmt.Sprintf(`SELECT id, role, content, tool_call_id, tool_name, created_at FROM %smessages WHERE session_id = ? ORDER BY created_at ASC`, s.tablePrefix),
+		s.rebind(fmt.Sprintf(`SELECT id, role, content, tool_call_id, tool_name, created_at FROM %smessages WHERE session_id = ? ORDER BY created_at ASC`, s.tablePrefix)),
 		sessionID,
 	)
 	if err != nil {
@@ -237,7 +316,7 @@ func (s *SQLStore) AppendMessages(ctx context.Context, sessionID, actorID string
 	now := time.Now().UTC()
 	res, err := tx.ExecContext(
 		ctx,
-		fmt.Sprintf(`UPDATE %ssessions SET updated_at = ? WHERE id = ?`, s.tablePrefix),
+		s.rebind(fmt.Sprintf(`UPDATE %ssessions SET updated_at = ? WHERE id = ?`, s.tablePrefix)),
 		now, sessionID,
 	)
 	if err != nil {
@@ -247,20 +326,24 @@ func (s *SQLStore) AppendMessages(ctx context.Context, sessionID, actorID string
 	if affected == 0 {
 		if _, err := tx.ExecContext(
 			ctx,
-			fmt.Sprintf(`INSERT INTO %ssessions (id, actor_id, created_at, updated_at) VALUES (?, ?, ?, ?)`, s.tablePrefix),
+			s.rebind(fmt.Sprintf(`INSERT INTO %ssessions (id, actor_id, created_at, updated_at) VALUES (?, ?, ?, ?)`, s.tablePrefix)),
 			sessionID, actorID, now, now,
 		); err != nil {
 			return err
 		}
 	}
 
-	insertMsg := fmt.Sprintf(`INSERT INTO %smessages (id, session_id, role, content, tool_call_id, tool_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, s.tablePrefix)
-	for _, msg := range msgs {
+	insertMsg := s.rebind(fmt.Sprintf(`INSERT INTO %smessages (id, session_id, role, content, tool_call_id, tool_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, s.tablePrefix))
+	for i, msg := range msgs {
+		id := msg.ID
+		if id == "" {
+			id = fmt.Sprintf("%s-%d-%d", sessionID, now.UnixNano(), i)
+		}
 		ts := msg.CreatedAt
 		if ts.IsZero() {
 			ts = now
 		}
-		if _, err := tx.ExecContext(ctx, insertMsg, msg.ID, sessionID, msg.Role, msg.Content, msg.ToolCallID, msg.ToolName, ts); err != nil {
+		if _, err := tx.ExecContext(ctx, insertMsg, id, sessionID, msg.Role, msg.Content, msg.ToolCallID, msg.ToolName, ts); err != nil {
 			return err
 		}
 	}
@@ -276,7 +359,7 @@ func (s *SQLStore) ListSessions(ctx context.Context, actorID string) ([]*Session
 	}
 	query += ` ORDER BY updated_at DESC`
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.db.QueryContext(ctx, s.rebind(query), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -293,6 +376,46 @@ func (s *SQLStore) ListSessions(ctx context.Context, actorID string) ([]*Session
 	return out, rows.Err()
 }
 
+func (s *SQLStore) DeleteSession(ctx context.Context, sessionID, actorID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var owner string
+	err = tx.QueryRowContext(
+		ctx,
+		s.rebind(fmt.Sprintf(`SELECT actor_id FROM %ssessions WHERE id = ?`, s.tablePrefix)),
+		sessionID,
+	).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if actorID != "" && owner != actorID {
+		return ErrForbidden
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		s.rebind(fmt.Sprintf(`DELETE FROM %smessages WHERE session_id = ?`, s.tablePrefix)),
+		sessionID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		s.rebind(fmt.Sprintf(`DELETE FROM %ssessions WHERE id = ?`, s.tablePrefix)),
+		sessionID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *SQLStore) Close() error {
 	// Caller owns *sql.DB lifecycle; do not close it unexpectedly.
 	return nil
@@ -302,7 +425,7 @@ func (s *SQLStore) Get(ctx context.Context, checkpointID string) ([]byte, bool, 
 	var data []byte
 	err := s.db.QueryRowContext(
 		ctx,
-		fmt.Sprintf(`SELECT data FROM %scheckpoints WHERE id = ?`, s.tablePrefix),
+		s.rebind(fmt.Sprintf(`SELECT data FROM %scheckpoints WHERE id = ?`, s.tablePrefix)),
 		checkpointID,
 	).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -318,7 +441,7 @@ func (s *SQLStore) Set(ctx context.Context, checkpointID string, data []byte) er
 	now := time.Now().UTC()
 	res, err := s.db.ExecContext(
 		ctx,
-		fmt.Sprintf(`UPDATE %scheckpoints SET data = ?, updated_at = ? WHERE id = ?`, s.tablePrefix),
+		s.rebind(fmt.Sprintf(`UPDATE %scheckpoints SET data = ?, updated_at = ? WHERE id = ?`, s.tablePrefix)),
 		data, now, checkpointID,
 	)
 	if err != nil {
@@ -328,7 +451,7 @@ func (s *SQLStore) Set(ctx context.Context, checkpointID string, data []byte) er
 	if affected == 0 {
 		_, err = s.db.ExecContext(
 			ctx,
-			fmt.Sprintf(`INSERT INTO %scheckpoints (id, data, updated_at) VALUES (?, ?, ?)`, s.tablePrefix),
+			s.rebind(fmt.Sprintf(`INSERT INTO %scheckpoints (id, data, updated_at) VALUES (?, ?, ?)`, s.tablePrefix)),
 			checkpointID, data, now,
 		)
 		return err

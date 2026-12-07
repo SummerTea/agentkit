@@ -1,5 +1,6 @@
 .slim/deepwork/
 ui/node_modules/
+ui/tsconfig.tsbuildinfo
 *.test
 *.out
 .DS_Store

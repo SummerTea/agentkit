@@ -28,6 +28,19 @@ function detectInitialTheme(): HostTheme {
   return "light";
 }
 
+function resolveAllowedOrigin(): string {
+  const params = new URLSearchParams(window.location.search);
+  const explicit = params.get("allowedOrigin")?.trim();
+  if (explicit) {
+    try {
+      return new URL(explicit).origin;
+    } catch {
+      // Fall back to same-origin when malformed.
+    }
+  }
+  return window.location.origin;
+}
+
 export function useHostBridge() {
   const isEmbedded = window.parent !== window;
   const [theme, setTheme] = useState<HostTheme>(detectInitialTheme);
@@ -42,7 +55,13 @@ export function useHostBridge() {
   }, [theme]);
 
   useEffect(() => {
+    const allowedOrigin = resolveAllowedOrigin();
+
     const onMessage = (event: MessageEvent) => {
+      // Strict origin check: only accept postMessage from same-origin or explicitly configured allowedOrigin.
+      if (event.origin !== allowedOrigin) {
+        return;
+      }
       const data = event.data as HostBridgeMessage | null;
       if (!data || typeof data !== "object" || typeof data.type !== "string") {
         return;
@@ -89,7 +108,7 @@ export function useHostBridge() {
 
     window.addEventListener("message", onMessage);
     if (isEmbedded) {
-      window.parent.postMessage({ type: "agentkit:ready" }, "*");
+      window.parent.postMessage({ type: "agentkit:ready" }, allowedOrigin);
     }
     return () => window.removeEventListener("message", onMessage);
   }, [isEmbedded]);

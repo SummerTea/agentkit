@@ -11,6 +11,10 @@ const (
 	DefaultMaxToolOutputBytes = 32 * 1024
 	// DefaultLLMTimeout is the default HTTP timeout for LLM calls.
 	DefaultLLMTimeout = 120 * time.Second
+	// DefaultMaxConcurrentRunsPerActor caps simultaneous in-flight runs per authenticated actor.
+	DefaultMaxConcurrentRunsPerActor = 4
+	// DefaultRateLimitPerMinute caps AG-UI run requests per minute per authenticated actor.
+	DefaultRateLimitPerMinute = 30
 )
 
 // Config holds the configuration for an isolated Agent instance.
@@ -53,6 +57,17 @@ type Config struct {
 	// MaxToolOutputBytes caps tool output size in bytes (default: DefaultMaxToolOutputBytes).
 	MaxToolOutputBytes int
 
+	// MaxConcurrentRunsPerActor limits simultaneous AG-UI runs per actor (default: 4; <0 disables).
+	MaxConcurrentRunsPerActor int
+	// RateLimitPerMinute limits AG-UI runs per minute per actor (default: 30; <0 disables).
+	RateLimitPerMinute int
+
+	// ReadOnlyMode, when true, blocks execution of any tool whose ReadOnly() returns false.
+	ReadOnlyMode bool
+	// AllowConfirmRequiredTools allows executing tools with RequireConfirm()==true without a Phase 2
+	// human confirmation workflow. Defaults to false (fail-closed) in V1.
+	AllowConfirmRequiredTools bool
+
 	// FrameAncestors optionally overrides the Content-Security-Policy frame-ancestors directive
 	// for the embedded UI (default: "'self'" to allow same-origin iframe embedding).
 	FrameAncestors string
@@ -94,6 +109,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.LLM.HTTPTimeout <= 0 {
 		c.LLM.HTTPTimeout = DefaultLLMTimeout
+	}
+	if c.MaxConcurrentRunsPerActor == 0 {
+		c.MaxConcurrentRunsPerActor = DefaultMaxConcurrentRunsPerActor
+	}
+	if c.RateLimitPerMinute == 0 {
+		c.RateLimitPerMinute = DefaultRateLimitPerMinute
 	}
 	if c.UI.Title == "" {
 		c.UI.Title = "AgentKit Assistant"

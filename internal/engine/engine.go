@@ -458,6 +458,10 @@ func errorCodeFor(err error) string {
 	switch {
 	case errors.Is(err, ErrMaxStepsExceeded):
 		return "MAX_STEPS_EXCEEDED"
+	case errors.Is(err, ErrToolConfirmationRequired):
+		return "CONFIRMATION_REQUIRED"
+	case errors.Is(err, ErrToolReadOnlyViolation):
+		return "READ_ONLY_VIOLATION"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "TIMEOUT"
 	case errors.Is(err, context.Canceled):

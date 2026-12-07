@@ -8,11 +8,15 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"agentkit/internal/agui"
 	"agentkit/internal/engine"
 )
+
+// ErrForbidden signals cross-actor access denial on session endpoints.
+var ErrForbidden = errors.New("server: forbidden")
 
 // ActorInfo mirrors agentkit.Actor for internal/server without circular imports.
 type ActorInfo struct {
@@ -51,21 +55,30 @@ type UIConfigPayload struct {
 
 // Dependencies wires an isolated Agent instance into an HTTP Handler.
 type Dependencies struct {
-	AgentName      string
-	Description    string
-	UI             UIConfigPayload
-	FrameAncestors string
-	UIFS           fs.FS
-	Engine         *engine.Engine
+	AgentName                 string
+	Description               string
+	UI                        UIConfigPayload
+	FrameAncestors            string
+	UIFS                      fs.FS
+	Engine                    *engine.Engine
+	MaxConcurrentRunsPerActor int
+	RateLimitPerMinute        int
 
 	ResolveActor  func(ctx context.Context, r *http.Request) (ActorInfo, error)
 	BuildPrompt   func(ctx context.Context, actor ActorInfo, pageCtx map[string]any) (string, error)
 	GetTools      func() []engine.ToolSpec
 	Guardrails    func(actor ActorInfo, sessionID, runID string) engine.GuardrailOptions
 	Checkpoint    engine.CheckpointStore
+	GetSession    func(ctx context.Context, sessionID string) (*SessionSummary, bool, error)
 	AppendSession func(ctx context.Context, sessionID, actorID string, msgs ...SessionMessage) error
 	ListSessions  func(ctx context.Context, actorID string) ([]SessionSummary, error)
+	DeleteSession func(ctx context.Context, sessionID, actorID string) error
 	Audit         func(ctx context.Context, sessionID, runID string, actor ActorInfo, action, toolName, status string, dur time.Duration, errMsg string)
+}
+
+type actorQuotaState struct {
+	inFlight int
+	window   []time.Time
 }
 
 // Handler is a multi-instance-safe net/http.Handler for a single Agent.
@@ -73,11 +86,17 @@ type Handler struct {
 	deps       Dependencies
 	fileServer http.Handler
 	staticFS   fs.FS
+
+	quotaMu sync.Mutex
+	quotas  map[string]*actorQuotaState
 }
 
 // New constructs an isolated HTTP Handler for an Agent.
 func New(deps Dependencies) (*Handler, error) {
-	h := &Handler{deps: deps}
+	h := &Handler{
+		deps:   deps,
+		quotas: make(map[string]*actorQuotaState),
+	}
 	if !deps.UI.DisableUI && deps.UIFS != nil {
 		sub, err := fs.Sub(deps.UIFS, "ui/dist")
 		if err != nil {
@@ -114,6 +133,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case cleanPath == "/api/sessions" && r.Method == http.MethodGet:
 		h.handleListSessions(w, r)
 		return
+	case strings.HasPrefix(cleanPath, "/api/sessions/") && r.Method == http.MethodGet:
+		h.handleGetSession(w, r, strings.TrimPrefix(cleanPath, "/api/sessions/"))
+		return
+	case strings.HasPrefix(cleanPath, "/api/sessions/") && r.Method == http.MethodDelete:
+		h.handleDeleteSession(w, r, strings.TrimPrefix(cleanPath, "/api/sessions/"))
+		return
 	case strings.HasPrefix(cleanPath, "/api/"):
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
@@ -128,7 +153,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func needsTrailingSlashRedirect(r *http.Request) (string, bool) {
-	// Check original request path (before http.StripPrefix) if available.
 	origPath := r.URL.Path
 	origQuery := r.URL.RawQuery
 	if r.RequestURI != "" {
@@ -185,6 +209,55 @@ func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (ActorInf
 	return actor, true
 }
 
+func (h *Handler) acquireRunQuota(actorID string) (release func(), reason string, allowed bool) {
+	if h.deps.MaxConcurrentRunsPerActor <= 0 && h.deps.RateLimitPerMinute <= 0 {
+		return func() {}, "", true
+	}
+	now := time.Now()
+	cutoff := now.Add(-time.Minute)
+
+	h.quotaMu.Lock()
+	defer h.quotaMu.Unlock()
+
+	st, ok := h.quotas[actorID]
+	if !ok {
+		st = &actorQuotaState{}
+		h.quotas[actorID] = st
+	}
+
+	if h.deps.MaxConcurrentRunsPerActor > 0 && st.inFlight >= h.deps.MaxConcurrentRunsPerActor {
+		return nil, "too many concurrent runs", false
+	}
+
+	if h.deps.RateLimitPerMinute > 0 {
+		pruned := st.window[:0]
+		for _, ts := range st.window {
+			if ts.After(cutoff) {
+				pruned = append(pruned, ts)
+			}
+		}
+		st.window = pruned
+		if len(st.window) >= h.deps.RateLimitPerMinute {
+			return nil, "rate limit exceeded", false
+		}
+		st.window = append(st.window, now)
+	}
+
+	st.inFlight++
+	released := false
+	return func() {
+		h.quotaMu.Lock()
+		defer h.quotaMu.Unlock()
+		if released {
+			return
+		}
+		released = true
+		if s, exists := h.quotas[actorID]; exists && s.inFlight > 0 {
+			s.inFlight--
+		}
+	}, "", true
+}
+
 func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	actor, ok := h.authenticate(w, r)
 	if !ok {
@@ -205,11 +278,77 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sessions)
 }
 
+func (h *Handler) handleGetSession(w http.ResponseWriter, r *http.Request, sessionID string) {
+	actor, ok := h.authenticate(w, r)
+	if !ok {
+		return
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || strings.Contains(sessionID, "/") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid session id"})
+		return
+	}
+	if h.deps.GetSession == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+		return
+	}
+	sess, found, err := h.deps.GetSession(r.Context(), sessionID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load session"})
+		return
+	}
+	if !found {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+		return
+	}
+	if sess.ActorID != actor.ID {
+		h.audit(r.Context(), sessionID, "", actor, "session.get", "", "denied", 0, "cross-actor session access")
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request, sessionID string) {
+	actor, ok := h.authenticate(w, r)
+	if !ok {
+		return
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || strings.Contains(sessionID, "/") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid session id"})
+		return
+	}
+	if h.deps.DeleteSession == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+		return
+	}
+	if err := h.deps.DeleteSession(r.Context(), sessionID, actor.ID); err != nil {
+		if errors.Is(err, ErrForbidden) {
+			h.audit(r.Context(), sessionID, "", actor, "session.delete", "", "denied", 0, "cross-actor session delete")
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete session"})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
 	actor, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
+
+	release, denyReason, allowed := h.acquireRunQuota(actor.ID)
+	if !allowed {
+		h.audit(r.Context(), "", "", actor, "run.quota", "", "rate_limited", 0, denyReason)
+		w.Header().Set("Retry-After", "5")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": denyReason})
+		return
+	}
+	defer release()
 
 	r.Body = http.MaxBytesReader(w, r.Body, 2<<20) // 2 MiB max request body
 	var input agui.RunAgentInput
@@ -254,7 +393,9 @@ func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
 
 	if runErr != nil {
 		status := "error"
-		if errors.Is(runErr, engine.ErrMaxStepsExceeded) {
+		if errors.Is(runErr, engine.ErrMaxStepsExceeded) ||
+			errors.Is(runErr, engine.ErrToolConfirmationRequired) ||
+			errors.Is(runErr, engine.ErrToolReadOnlyViolation) {
 			status = "denied"
 		}
 		h.audit(r.Context(), input.ThreadID, input.RunID, actor, "run.error", "", status, time.Since(start), runErr.Error())
@@ -305,13 +446,11 @@ func (h *Handler) serveUI(w http.ResponseWriter, r *http.Request, cleanPath stri
 		}
 	}
 
-	// Serve existing static asset; fall back to index.html for SPA routes.
 	relPath := strings.TrimPrefix(cleanPath, "/")
 	if relPath == "" {
 		relPath = "index.html"
 	}
 	if _, err := fs.Stat(h.staticFS, relPath); err != nil {
-		// If it looks like a missing asset file with an extension, return 404.
 		if path.Ext(relPath) != "" {
 			http.NotFound(w, r)
 			return
