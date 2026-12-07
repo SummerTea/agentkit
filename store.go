@@ -1,0 +1,337 @@
+package agentkit
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+)
+
+// StoredMessage represents a single persisted conversation message.
+type StoredMessage struct {
+	ID         string    `json:"id"`
+	Role       string    `json:"role"`
+	Content    string    `json:"content"`
+	ToolCallID string    `json:"toolCallId,omitempty"`
+	ToolName   string    `json:"toolName,omitempty"`
+	CreatedAt  time.Time `json:"createdAt"`
+}
+
+// Session represents a persisted conversation thread belonging to an Actor.
+type Session struct {
+	ID        string          `json:"id"`
+	ActorID   string          `json:"actorId"`
+	CreatedAt time.Time       `json:"createdAt"`
+	UpdatedAt time.Time       `json:"updatedAt"`
+	Messages  []StoredMessage `json:"messages,omitempty"`
+}
+
+// SessionStore persists conversation sessions and messages.
+type SessionStore interface {
+	GetSession(ctx context.Context, sessionID string) (*Session, bool, error)
+	AppendMessages(ctx context.Context, sessionID, actorID string, msgs ...StoredMessage) error
+	ListSessions(ctx context.Context, actorID string) ([]*Session, error)
+	Close() error
+}
+
+// CheckpointStore persists interrupt/resume checkpoints for Phase 2 human-in-the-loop
+// confirmation (matching Eino ADK's CheckPointStore contract without leaking Eino types).
+type CheckpointStore interface {
+	Get(ctx context.Context, checkpointID string) ([]byte, bool, error)
+	Set(ctx context.Context, checkpointID string, data []byte) error
+}
+
+// MemoryStore is a concurrency-safe in-memory implementation of both SessionStore and CheckpointStore.
+type MemoryStore struct {
+	mu          sync.RWMutex
+	sessions    map[string]*Session
+	checkpoints map[string][]byte
+}
+
+// NewMemoryStore creates an isolated in-memory store instance.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		sessions:    make(map[string]*Session),
+		checkpoints: make(map[string][]byte),
+	}
+}
+
+func (m *MemoryStore) GetSession(_ context.Context, sessionID string) (*Session, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		return nil, false, nil
+	}
+	cp := *s
+	cp.Messages = append([]StoredMessage(nil), s.Messages...)
+	return &cp, true, nil
+}
+
+func (m *MemoryStore) AppendMessages(_ context.Context, sessionID, actorID string, msgs ...StoredMessage) error {
+	if sessionID == "" {
+		return errors.New("agentkit: sessionID is required")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := time.Now().UTC()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		s = &Session{
+			ID:        sessionID,
+			ActorID:   actorID,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		m.sessions[sessionID] = s
+	}
+	for _, msg := range msgs {
+		if msg.CreatedAt.IsZero() {
+			msg.CreatedAt = now
+		}
+		s.Messages = append(s.Messages, msg)
+	}
+	s.UpdatedAt = now
+	return nil
+}
+
+func (m *MemoryStore) ListSessions(_ context.Context, actorID string) ([]*Session, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	out := make([]*Session, 0)
+	for _, s := range m.sessions {
+		if actorID != "" && s.ActorID != actorID {
+			continue
+		}
+		cp := *s
+		cp.Messages = nil // summary list omits full history
+		out = append(out, &cp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) Close() error { return nil }
+
+func (m *MemoryStore) Get(_ context.Context, checkpointID string) ([]byte, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	b, ok := m.checkpoints[checkpointID]
+	if !ok {
+		return nil, false, nil
+	}
+	return append([]byte(nil), b...), true, nil
+}
+
+func (m *MemoryStore) Set(_ context.Context, checkpointID string, data []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.checkpoints[checkpointID] = append([]byte(nil), data...)
+	return nil
+}
+
+// SQLStore implements SessionStore and CheckpointStore backed by a standard *sql.DB.
+// Compatible with SQLite, PostgreSQL, and MySQL using standard ANSI SQL.
+type SQLStore struct {
+	db          *sql.DB
+	tablePrefix string
+}
+
+// NewSQLStore constructs a SQLStore using a caller-owned *sql.DB.
+func NewSQLStore(db *sql.DB, tablePrefix string) (*SQLStore, error) {
+	if db == nil {
+		return nil, errors.New("agentkit: *sql.DB is required")
+	}
+	if tablePrefix == "" {
+		tablePrefix = "agentkit_"
+	}
+	return &SQLStore{db: db, tablePrefix: tablePrefix}, nil
+}
+
+// InitSchema creates the sessions, messages, and checkpoints tables if they do not exist.
+func (s *SQLStore) InitSchema(ctx context.Context) error {
+	stmts := []string{
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %ssessions (
+			id VARCHAR(128) PRIMARY KEY,
+			actor_id VARCHAR(128) NOT NULL,
+			created_at TIMESTAMP NOT NULL,
+			updated_at TIMESTAMP NOT NULL
+		)`, s.tablePrefix),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %smessages (
+			id VARCHAR(128) PRIMARY KEY,
+			session_id VARCHAR(128) NOT NULL,
+			role VARCHAR(32) NOT NULL,
+			content TEXT NOT NULL,
+			tool_call_id VARCHAR(128) NOT NULL DEFAULT '',
+			tool_name VARCHAR(128) NOT NULL DEFAULT '',
+			created_at TIMESTAMP NOT NULL
+		)`, s.tablePrefix),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %scheckpoints (
+			id VARCHAR(128) PRIMARY KEY,
+			data BLOB NOT NULL,
+			updated_at TIMESTAMP NOT NULL
+		)`, s.tablePrefix),
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SQLStore) GetSession(ctx context.Context, sessionID string) (*Session, bool, error) {
+	var sess Session
+	err := s.db.QueryRowContext(
+		ctx,
+		fmt.Sprintf(`SELECT id, actor_id, created_at, updated_at FROM %ssessions WHERE id = ?`, s.tablePrefix),
+		sessionID,
+	).Scan(&sess.ID, &sess.ActorID, &sess.CreatedAt, &sess.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		fmt.Sprintf(`SELECT id, role, content, tool_call_id, tool_name, created_at FROM %smessages WHERE session_id = ? ORDER BY created_at ASC`, s.tablePrefix),
+		sessionID,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var msg StoredMessage
+		if err := rows.Scan(&msg.ID, &msg.Role, &msg.Content, &msg.ToolCallID, &msg.ToolName, &msg.CreatedAt); err != nil {
+			return nil, false, err
+		}
+		sess.Messages = append(sess.Messages, msg)
+	}
+	return &sess, true, rows.Err()
+}
+
+func (s *SQLStore) AppendMessages(ctx context.Context, sessionID, actorID string, msgs ...StoredMessage) error {
+	if sessionID == "" {
+		return errors.New("agentkit: sessionID is required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC()
+	res, err := tx.ExecContext(
+		ctx,
+		fmt.Sprintf(`UPDATE %ssessions SET updated_at = ? WHERE id = ?`, s.tablePrefix),
+		now, sessionID,
+	)
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		if _, err := tx.ExecContext(
+			ctx,
+			fmt.Sprintf(`INSERT INTO %ssessions (id, actor_id, created_at, updated_at) VALUES (?, ?, ?, ?)`, s.tablePrefix),
+			sessionID, actorID, now, now,
+		); err != nil {
+			return err
+		}
+	}
+
+	insertMsg := fmt.Sprintf(`INSERT INTO %smessages (id, session_id, role, content, tool_call_id, tool_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, s.tablePrefix)
+	for _, msg := range msgs {
+		ts := msg.CreatedAt
+		if ts.IsZero() {
+			ts = now
+		}
+		if _, err := tx.ExecContext(ctx, insertMsg, msg.ID, sessionID, msg.Role, msg.Content, msg.ToolCallID, msg.ToolName, ts); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *SQLStore) ListSessions(ctx context.Context, actorID string) ([]*Session, error) {
+	query := fmt.Sprintf(`SELECT id, actor_id, created_at, updated_at FROM %ssessions`, s.tablePrefix)
+	var args []any
+	if actorID != "" {
+		query += ` WHERE actor_id = ?`
+		args = append(args, actorID)
+	}
+	query += ` ORDER BY updated_at DESC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*Session
+	for rows.Next() {
+		var sess Session
+		if err := rows.Scan(&sess.ID, &sess.ActorID, &sess.CreatedAt, &sess.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &sess)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLStore) Close() error {
+	// Caller owns *sql.DB lifecycle; do not close it unexpectedly.
+	return nil
+}
+
+func (s *SQLStore) Get(ctx context.Context, checkpointID string) ([]byte, bool, error) {
+	var data []byte
+	err := s.db.QueryRowContext(
+		ctx,
+		fmt.Sprintf(`SELECT data FROM %scheckpoints WHERE id = ?`, s.tablePrefix),
+		checkpointID,
+	).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
+}
+
+func (s *SQLStore) Set(ctx context.Context, checkpointID string, data []byte) error {
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(
+		ctx,
+		fmt.Sprintf(`UPDATE %scheckpoints SET data = ?, updated_at = ? WHERE id = ?`, s.tablePrefix),
+		data, now, checkpointID,
+	)
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		_, err = s.db.ExecContext(
+			ctx,
+			fmt.Sprintf(`INSERT INTO %scheckpoints (id, data, updated_at) VALUES (?, ?, ?)`, s.tablePrefix),
+			checkpointID, data, now,
+		)
+		return err
+	}
+	return nil
+}

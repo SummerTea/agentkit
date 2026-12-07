@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AgentKit Iframe Host Demo</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #0f172a;
+        color: #e2e8f0;
+        display: grid;
+        grid-template-columns: 320px 1fr;
+        height: 100vh;
+      }
+      aside {
+        padding: 20px;
+        border-right: 1px solid #1e293b;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      h1 {
+        font-size: 16px;
+        margin: 0;
+      }
+      label {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        font-size: 12px;
+        color: #94a3b8;
+      }
+      input,
+      select,
+      button {
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid #334155;
+        background: #1e293b;
+        color: #f8fafc;
+        font-size: 13px;
+      }
+      button {
+        cursor: pointer;
+        background: #2563eb;
+        border-color: #2563eb;
+        font-weight: 600;
+      }
+      button:hover {
+        background: #1d4ed8;
+      }
+      iframe {
+        width: 100%;
+        height: 100%;
+        border: none;
+        background: #fff;
+      }
+      .log {
+        font-family: ui-monospace, monospace;
+        font-size: 11px;
+        color: #94a3b8;
+        white-space: pre-wrap;
+        background: #020617;
+        padding: 10px;
+        border-radius: 8px;
+        overflow-y: auto;
+        flex: 1;
+      }
+    </style>
+  </head>
+  <body>
+    <aside>
+      <h1>Host App (Vue / React / HTML)</h1>
+      <label>
+        Bearer Token (sent via postMessage)
+        <input id="token" value="demo-token-123" />
+      </label>
+      <label>
+        Theme
+        <select id="theme">
+          <option value="dark">dark</option>
+          <option value="light">light</option>
+        </select>
+      </label>
+      <label>
+        Active Business Filter (PageContext)
+        <input id="tenant" value="tenant=acme-prod, region=ap-northeast-1" />
+      </label>
+      <button id="syncBtn" type="button">Push Auth / Theme / Context</button>
+      <div id="log" class="log">Waiting for iframe agentkit:ready...</div>
+    </aside>
+
+    <iframe id="agentFrame" src="/_agent/" title="AgentKit Embedded Assistant"></iframe>
+
+    <script>
+      const frame = document.getElementById("agentFrame");
+      const tokenEl = document.getElementById("token");
+      const themeEl = document.getElementById("theme");
+      const tenantEl = document.getElementById("tenant");
+      const logEl = document.getElementById("log");
+
+      function appendLog(msg) {
+        logEl.textContent += "\n" + msg;
+      }
+
+      function pushState() {
+        const payload = {
+          type: "agentkit:init",
+          token: tokenEl.value.trim(),
+          theme: themeEl.value,
+          context: {
+            page: "gateway-dashboard",
+            filter: tenantEl.value.trim(),
+            updatedAt: new Date().toISOString(),
+          },
+        };
+        frame.contentWindow.postMessage(payload, window.location.origin);
+        appendLog("-> postMessage: agentkit:init (theme=" + payload.theme + ")");
+      }
+
+      window.addEventListener("message", (event) => {
+        if (event.data && event.data.type === "agentkit:ready") {
+          appendLog("<- received: agentkit:ready");
+          pushState();
+        }
+      });
+
+      document.getElementById("syncBtn").addEventListener("click", pushState);
+    </script>
+  </body>
+</html>
