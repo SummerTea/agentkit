@@ -1,6 +1,8 @@
 # AgentKit SDK 集成指南
 
 > 本文档面向将 `agentkit` 嵌入现有 Go Web 服务或后台任务系统的工程团队，涵盖架构概览、快速接入、认证安全、Prompt 扩展、系统时间注入、Workspace 与附件上传、工具开发、HITL 审批流、持久化存储、前端嵌入定制以及 HTTP API 契约。
+>
+> 如需参考完整生产宿主集成实践与隔离边界选型，请查阅案例库 [docs/cases/README.md](./cases/README.md)（含 [GateX 平台运维智能体](./cases/gatex-ops-agent.md)）。
 
 ---
 

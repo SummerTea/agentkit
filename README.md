@@ -5,6 +5,7 @@ Domain-agnostic, embeddable Go Web Agent SDK built on CloudWeGo Eino (`adk.ChatM
 Think of it like `net/http/pprof`, but for operational and domain AI assistants: mount `agent.Handler()` on any Go HTTP server to ship a single binary containing both the streaming backend and the Enterprise Console UI — zero external frontend build or runtime disk assets required.
 
 > 📖 **完整接入与架构指南**：请查阅 [docs/integration.md](docs/integration.md)（涵盖认证护栏、Prompt 扩展与系统时间上下文、Workspace 附件上传、内置/自定义工具、HITL 审批流、PG/SQLite 持久化、前端嵌入与全量 HTTP API 契约）。
+> 🧩 **落地案例库**：请查阅 [docs/cases/README.md](docs/cases/README.md)（含生产级落地案例：[GateX 平台运维智能体](docs/cases/gatex-ops-agent.md)）。
 
 ## Highlights
 

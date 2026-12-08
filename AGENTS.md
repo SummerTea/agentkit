@@ -14,3 +14,4 @@ This repository is `agentkit`, a domain-agnostic embeddable Go Web Agent SDK bui
 - `internal/server/`: Standard `net/http.Handler`, auth, quotas, session APIs, and auto-compaction.
 - `tools/`: Optional pluggable toolkits (`runtime`, `fs`, `exec`).
 - `ui/`: Embedded React + Vite SPA (`//go:embed all:ui/dist`).
+- `docs/`: Integration guide (`docs/integration.md`) and real-world case study library (`docs/cases/`).
