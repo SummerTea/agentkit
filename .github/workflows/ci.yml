@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Go build & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify root package dependency isolation
+        run: |
+          imports=$(go list -f '{{join .Imports "\n"}}' .)
+          echo "$imports"
+          bad=$(echo "$imports" | grep -E '^[^/]*\.[^/]*/' | grep -v '^github\.com/SummerTea/agentkit/' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::root package imports non-stdlib, non-internal packages:"
+            echo "$bad"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./...
+
+      - name: Build (no UI)
+        run: go build -tags agentkit_noui ./...
+
+      - name: Test
+        run: go test -count=1 -race ./...
+
+      - name: Test demo
+        working-directory: examples/demo
+        run: go test -count=1 -race ./...
+
+  ui:
+    name: UI build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Install
+        working-directory: ui
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        working-directory: ui
+        run: pnpm build
