@@ -449,4 +449,33 @@ func TestReadOnlyGitArgsAndRunContext(t *testing.T) {
 	if pc := PageContextFromContext(ctx); pc["service"] != "gatex" {
 		t.Fatalf("unexpected PageContextFromContext: %+v", pc)
 	}
+
+	cmdTool := RunCmdTool(ExecOptions{
+		WorkDir:         t.TempDir(),
+		ReadOnly:        false,
+		AllowedCommands: append(append([]string(nil), DefaultReadOnlyCommands...), "custom_diag"),
+	}).(*FuncTool)
+	for _, safeArgs := range []string{
+		`{"command":"date"}`,
+		`{"command":"pwd"}`,
+		`{"command":"uname","args":["-a"]}`,
+		`{"command":"git","args":["status","-s"]}`,
+		`{"command":"go","args":["version"]}`,
+	} {
+		exempt, reason := cmdTool.ExemptAutoApproval([]byte(safeArgs))
+		if !exempt || reason == "" {
+			t.Fatalf("expected %s to be exempt from sidecar judge, got exempt=%v reason=%q", safeArgs, exempt, reason)
+		}
+	}
+	for _, nonExemptArgs := range []string{
+		`{"command":"git","args":["commit","-m","x"]}`,
+		`{"command":"go","args":["test","./..."]}`,
+		`{"command":"ls","args":["/etc"]}`,
+		`{"command":"custom_diag","args":["--check"]}`,
+		`{not-json}`,
+	} {
+		if exempt, _ := cmdTool.ExemptAutoApproval([]byte(nonExemptArgs)); exempt {
+			t.Fatalf("expected %s NOT to be exempt from sidecar judge", nonExemptArgs)
+		}
+	}
 }

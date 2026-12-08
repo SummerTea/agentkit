@@ -335,3 +335,21 @@ func TestTruncateUTF8(t *testing.T) {
 		t.Fatalf("expected suffix %q, got %q", truncationSuffix, out)
 	}
 }
+
+func TestFormatErrorTextStripsNodeWrapperAndFormatsHTTP(t *testing.T) {
+	raw502 := errors.New("[NodeRunError] error, status code: 502, status: 502 Bad Gateway, message: unexpected end of JSON input, body: \n------------------------\nnode path: [node_1, ChatModel]")
+	got502 := formatErrorText(raw502)
+	if got502 != "上游模型网关暂时不可用（HTTP 502），请稍后重试" {
+		t.Fatalf("unexpected formatted 502 error: %q", got502)
+	}
+
+	rawOther := errors.New("[NodeRunError] model output invalid\n------------------------\nnode path: [node_2]")
+	gotOther := formatErrorText(rawOther)
+	if gotOther != "model output invalid" {
+		t.Fatalf("expected cleaned error without node path, got %q", gotOther)
+	}
+
+	if gotCancel := formatErrorText(context.Canceled); !strings.HasPrefix(gotCancel, "[CANCELED] ") {
+		t.Fatalf("expected [CANCELED] prefix, got %q", gotCancel)
+	}
+}

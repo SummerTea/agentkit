@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/SummerTea/agentkit/internal/builtin"
 	"github.com/SummerTea/agentkit/internal/datastream"
@@ -419,5 +420,73 @@ func TestHITLAskUserFormAndChainedInterrupts(t *testing.T) {
 	}, func(datastream.Chunk) error { return nil })
 	if err != nil || step3.Interrupted != nil || deployTool.count() != 1 {
 		t.Fatalf("expected final completion after chained resume, err=%v int=%v calls=%d", err, step3.Interrupted, deployTool.count())
+	}
+}
+
+type recordingExemptTool struct {
+	recordingConfirmTool
+}
+
+func (r *recordingExemptTool) ExemptAutoApproval(args json.RawMessage) (bool, string) {
+	var in struct {
+		Safe bool `json:"safe"`
+	}
+	if err := json.Unmarshal(args, &in); err == nil && in.Safe {
+		return true, "statically safe invocation"
+	}
+	return false, ""
+}
+
+func TestHITLArgConfirmExemptAutoModeAndStrictStillInterrupts(t *testing.T) {
+	cp := newMemCheckpointStore()
+	exemptTool := &recordingExemptTool{recordingConfirmTool: recordingConfirmTool{name: "run_cmd"}}
+
+	judgeCalled := 0
+	var judgeAuditCalls int
+	chatAuto := &mockChatModel{
+		turns: [][]*schema.Message{
+			toolCallMockTurn("c_exempt", "run_cmd", `{"safe":true}`),
+			{schema.AssistantMessage("Exempt ran without judge.", nil)},
+		},
+	}
+	resAuto, err := NewWithModel(chatAuto).RunStream(context.Background(), RunRequest{
+		AgentName:       "exempt-auto",
+		Messages:        []datastream.UIMessage{{ID: "u1", Role: "user", Content: json.RawMessage(`"check"`)}},
+		Tools:           []ToolSpec{exemptTool},
+		CheckpointStore: cp,
+		Guardrails: GuardrailOptions{
+			MaxSteps:     3,
+			ApprovalMode: ApprovalModeAuto,
+			JudgeApproval: func(context.Context, ApprovalJudgeInput) (ApprovalJudgeResult, error) {
+				judgeCalled++
+				return ApprovalJudgeResult{RequireHuman: true, RiskLevel: "high"}, nil
+			},
+			OnJudgeAudit: func(context.Context, string, string, ApprovalJudgeResult, error, time.Duration) {
+				judgeAuditCalls++
+			},
+		},
+	}, func(datastream.Chunk) error { return nil })
+	if err != nil || resAuto.Interrupted != nil || exemptTool.count() != 1 || judgeCalled != 0 || judgeAuditCalls != 0 {
+		t.Fatalf("expected exempt tool to bypass judge in auto mode, err=%v int=%v calls=%d judge=%d audit=%d",
+			err, resAuto.Interrupted, exemptTool.count(), judgeCalled, judgeAuditCalls)
+	}
+	if len(resAuto.AutoApprovals) != 1 || resAuto.AutoApprovals[0].Reason != "statically safe invocation" {
+		t.Fatalf("expected auto-approval metadata recorded, got %+v", resAuto.AutoApprovals)
+	}
+
+	// Same exempt invocation must STILL pause under strict mode.
+	strictTool := &recordingExemptTool{recordingConfirmTool: recordingConfirmTool{name: "run_cmd"}}
+	resStrict, err := NewWithModel(&mockChatModel{
+		turns: [][]*schema.Message{toolCallMockTurn("c_strict_ex", "run_cmd", `{"safe":true}`)},
+	}).RunStream(context.Background(), RunRequest{
+		AgentName:       "exempt-strict",
+		Messages:        []datastream.UIMessage{{ID: "u1", Role: "user", Content: json.RawMessage(`"check"`)}},
+		Tools:           []ToolSpec{strictTool},
+		CheckpointStore: cp,
+		Guardrails:      GuardrailOptions{MaxSteps: 3, ApprovalMode: ApprovalModeStrict},
+	}, func(datastream.Chunk) error { return nil })
+	if err != nil || resStrict.Interrupted == nil || strictTool.count() != 0 {
+		t.Fatalf("expected strict mode to interrupt exempt tool, err=%v int=%v calls=%d",
+			err, resStrict.Interrupted, strictTool.count())
 	}
 }

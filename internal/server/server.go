@@ -209,6 +209,8 @@ type Dependencies struct {
 	HasAuditLogs              bool
 	ApprovalMode              string
 	AllowApprovalModeOverride bool
+	CanOverrideApprovalMode   func(ctx context.Context, actor ActorInfo) bool
+	RequireAuthForConfig      bool
 	JudgeApproval             engine.ApprovalJudgeFunc
 	GetWorkspaceMeta          func() (root, agentsPath, agentsPreview string)
 	Uploads                   *builtin.UploadStore
@@ -228,7 +230,7 @@ type Dependencies struct {
 	ResolveActor      func(ctx context.Context, r *http.Request) (ActorInfo, error)
 	BuildPrompt       func(ctx context.Context, actor ActorInfo, pageCtx map[string]any) (string, error)
 	BuildWelcome      func(ctx context.Context, actor ActorInfo, pageCtx map[string]any) WelcomePayload
-	GetTools          func() []engine.ToolSpec
+	GetTools          func(ctx context.Context, actor ActorInfo) []engine.ToolSpec
 	GetSkills         func() []SkillSummary
 	GetCommands       func(ctx context.Context, actor ActorInfo) []CommandSummary
 	ExecuteCommand    func(ctx context.Context, actor ActorInfo, name, args, sessionID string, pageCtx map[string]any) (CommandResultPayload, error)
@@ -370,13 +372,37 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.serveUI(w, r, cleanPath)
 }
 
+func (h *Handler) canOverrideApprovalMode(ctx context.Context, actor ActorInfo) bool {
+	if h.deps.CanOverrideApprovalMode != nil {
+		return h.deps.CanOverrideApprovalMode(ctx, actor)
+	}
+	return h.deps.AllowApprovalModeOverride
+}
+
+func (h *Handler) getTools(ctx context.Context, actor ActorInfo) []engine.ToolSpec {
+	if h.deps.GetTools == nil {
+		return nil
+	}
+	return h.deps.GetTools(ctx, actor)
+}
+
 func (h *Handler) handleConfig(w http.ResponseWriter, r *http.Request) {
 	var actor ActorInfo
-	if h.deps.ResolveActor != nil {
+	authenticated := false
+	if h.deps.RequireAuthForConfig {
+		resolved, ok := h.authenticate(w, r)
+		if !ok {
+			return
+		}
+		actor = resolved
+		authenticated = true
+	} else if h.deps.ResolveActor != nil {
 		if a, err := h.deps.ResolveActor(r.Context(), r); err == nil && strings.TrimSpace(a.ID) != "" {
 			actor = a
+			authenticated = true
 		}
 	}
+	authorized := authenticated || h.deps.ResolveActor == nil
 
 	var pageCtx map[string]any
 	if rawCtx := strings.TrimSpace(r.URL.Query().Get("context")); rawCtx != "" {
@@ -385,6 +411,15 @@ func (h *Handler) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 	modelName, supportsVision, contextWindow, autoCompactThreshold := h.llmInfo()
 	cfg := h.deps.UI
+	cfg.WorkspaceRoot = ""
+	cfg.AgentsMDPath = ""
+	cfg.AgentsMDPreview = ""
+	cfg.Uploads = UploadConfigPayload{}
+	cfg.Tools = nil
+	cfg.Skills = nil
+	cfg.Commands = nil
+	cfg.AllowApprovalModeOverride = false
+
 	cfg.MaxContextTokens = contextWindow
 	cfg.AutoCompactThreshold = autoCompactThreshold
 	cfg.Model = modelName
@@ -398,26 +433,6 @@ func (h *Handler) handleConfig(w http.ResponseWriter, r *http.Request) {
 			cfg.ApprovalMode = engine.ApprovalModeAuto
 		}
 	}
-	cfg.AllowApprovalModeOverride = h.deps.AllowApprovalModeOverride
-	if h.deps.GetWorkspaceMeta != nil {
-		root, agentsPath, agentsPreview := h.deps.GetWorkspaceMeta()
-		if root != "" {
-			cfg.WorkspaceRoot = root
-		}
-		if agentsPath != "" {
-			cfg.AgentsMDPath = agentsPath
-			cfg.AgentsMDPreview = agentsPreview
-		}
-	}
-	if h.deps.Uploads != nil {
-		cfg.Uploads = UploadConfigPayload{
-			Enabled:            true,
-			Dir:                h.deps.Uploads.UploadDir(),
-			MaxFileBytes:       h.deps.Uploads.MaxFileBytes(),
-			MaxFilesPerRequest: h.deps.Uploads.MaxFilesPerRequest(),
-			AllowedExtensions:  h.deps.Uploads.AllowedExtensions(),
-		}
-	}
 
 	if h.deps.BuildWelcome != nil {
 		cfg.WelcomePage = h.deps.BuildWelcome(r.Context(), actor, pageCtx)
@@ -429,23 +444,44 @@ func (h *Handler) handleConfig(w http.ResponseWriter, r *http.Request) {
 		cfg.WelcomePage.Subtitle = cfg.Welcome
 	}
 
-	if h.deps.GetTools != nil {
-		specs := h.deps.GetTools()
-		cfg.Tools = make([]ToolSummary, 0, len(specs))
-		for _, t := range specs {
-			cfg.Tools = append(cfg.Tools, ToolSummary{
-				Name:           t.Name(),
-				Description:    t.Description(),
-				ReadOnly:       t.ReadOnly(),
-				RequireConfirm: t.RequireConfirm(),
-			})
+	if authorized {
+		cfg.AllowApprovalModeOverride = h.canOverrideApprovalMode(r.Context(), actor)
+		if h.deps.GetWorkspaceMeta != nil {
+			root, agentsPath, agentsPreview := h.deps.GetWorkspaceMeta()
+			if root != "" {
+				cfg.WorkspaceRoot = root
+			}
+			if agentsPath != "" {
+				cfg.AgentsMDPath = agentsPath
+				cfg.AgentsMDPreview = agentsPreview
+			}
 		}
-	}
-	if h.deps.GetSkills != nil {
-		cfg.Skills = h.deps.GetSkills()
-	}
-	if h.deps.GetCommands != nil {
-		cfg.Commands = h.deps.GetCommands(r.Context(), actor)
+		if h.deps.Uploads != nil {
+			cfg.Uploads = UploadConfigPayload{
+				Enabled:            true,
+				Dir:                h.deps.Uploads.UploadDir(),
+				MaxFileBytes:       h.deps.Uploads.MaxFileBytes(),
+				MaxFilesPerRequest: h.deps.Uploads.MaxFilesPerRequest(),
+				AllowedExtensions:  h.deps.Uploads.AllowedExtensions(),
+			}
+		}
+		if specs := h.getTools(r.Context(), actor); len(specs) > 0 {
+			cfg.Tools = make([]ToolSummary, 0, len(specs))
+			for _, t := range specs {
+				cfg.Tools = append(cfg.Tools, ToolSummary{
+					Name:           t.Name(),
+					Description:    t.Description(),
+					ReadOnly:       t.ReadOnly(),
+					RequireConfirm: t.RequireConfirm(),
+				})
+			}
+		}
+		if h.deps.GetSkills != nil {
+			cfg.Skills = h.deps.GetSkills()
+		}
+		if h.deps.GetCommands != nil {
+			cfg.Commands = h.deps.GetCommands(r.Context(), actor)
+		}
 	}
 	writeJSON(w, http.StatusOK, cfg)
 }
@@ -596,9 +632,13 @@ func needsTrailingSlashRedirect(r *http.Request) (string, bool) {
 		path.Ext(r.URL.Path) == "" &&
 		!strings.HasPrefix(r.URL.Path, "/assets/") &&
 		!strings.HasPrefix(r.URL.Path, "/host-assets/") {
-		target := r.URL.Path + "/"
-		if r.URL.RawQuery != "" {
-			target += "?" + r.URL.RawQuery
+		basePath := r.URL.Path
+		if origPath != "" && (strings.HasSuffix(origPath, r.URL.Path) || (r.URL.EscapedPath() != "" && strings.HasSuffix(origPath, r.URL.EscapedPath()))) {
+			basePath = origPath
+		}
+		target := strings.TrimRight(basePath, "/") + "/"
+		if origQuery != "" {
+			target += "?" + origQuery
 		}
 		return target, true
 	}
@@ -617,6 +657,16 @@ func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (ActorInf
 		return ActorInfo{}, false
 	}
 	actor, err := h.deps.ResolveActor(r.Context(), r)
+	if err != nil && errors.Is(err, ErrForbidden) {
+		h.emitAudit(r.Context(), AuditEntry{
+			Actor:  actor,
+			Action: "auth",
+			Status: "forbidden",
+			Err:    err.Error(),
+		})
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return ActorInfo{}, false
+	}
 	if err != nil || strings.TrimSpace(actor.ID) == "" {
 		errMsg := "empty actor id"
 		if err != nil {
@@ -1431,6 +1481,12 @@ func defaultExtForMime(mimeType string) string {
 	}
 }
 
+var serverRunIDSeq atomic.Uint64
+
+func nextServerRunID() string {
+	return fmt.Sprintf("run-%d-%d", time.Now().UnixNano(), serverRunIDSeq.Add(1))
+}
+
 func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	actor, ok := h.authenticate(w, r)
 	if !ok {
@@ -1482,7 +1538,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	modelName, supportsVision, contextWindow, autoCompactThreshold := h.llmInfo()
 
-	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
+	runID := nextServerRunID()
 	start := time.Now()
 	h.emitAudit(r.Context(), AuditEntry{
 		SessionID: input.ID,
@@ -1497,7 +1553,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = sw.WriteDone() }()
 
 	h.clearPendingInterrupt(r.Context(), input.ID, "")
-	guard := h.prepareRunGuardrails(actor, input.ID, runID, modelName, input.ApprovalMode)
+	guard := h.prepareRunGuardrails(r.Context(), actor, input.ID, runID, modelName, input.ApprovalMode)
 
 	// Automatic context compaction when estimated usage exceeds AutoCompactThreshold (default 85%).
 	runMessages := input.Messages
@@ -1574,7 +1630,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		SystemPrompt:    sysPrompt,
 		ThreadID:        input.ID,
 		Messages:        runMessages,
-		Tools:           h.deps.GetTools(),
+		Tools:           h.getTools(runCtx, actor),
 		Guardrails:      guard,
 		CheckpointStore: h.deps.Checkpoint,
 		EmitToolMeta:    true,
@@ -1601,7 +1657,13 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			errors.Is(runErr, engine.ErrToolReadOnlyViolation) {
 			status = "denied"
 		}
-		h.emitAudit(r.Context(), AuditEntry{
+		auditCtx := r.Context()
+		if errors.Is(runErr, context.Canceled) {
+			var auditCancel context.CancelFunc
+			auditCtx, auditCancel = context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
+			defer auditCancel()
+		}
+		h.emitAudit(auditCtx, AuditEntry{
 			SessionID: input.ID,
 			RunID:     runID,
 			Actor:     actor,
@@ -1733,7 +1795,7 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 
 	modelName, _, _, _ := h.llmInfo()
 
-	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
+	runID := nextServerRunID()
 	start := time.Now()
 	h.emitAudit(r.Context(), AuditEntry{
 		SessionID: sessionID,
@@ -1748,7 +1810,7 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 	if modeOverride == "" {
 		modeOverride = meta.ApprovalMode
 	}
-	guard := h.prepareRunGuardrails(actor, sessionID, runID, modelName, modeOverride)
+	guard := h.prepareRunGuardrails(r.Context(), actor, sessionID, runID, modelName, modeOverride)
 	guard.UserIntent = meta.UserIntent
 
 	decisions := make(map[string]engine.ResumeDecision, len(input.Decisions))
@@ -1773,7 +1835,7 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 		ThreadID:        sessionID,
 		CheckpointID:    input.CheckpointID,
 		Decisions:       decisions,
-		Tools:           h.deps.GetTools(),
+		Tools:           h.getTools(resumeCtx, actor),
 		Guardrails:      guard,
 		CheckpointStore: h.deps.Checkpoint,
 		EmitToolMeta:    true,
@@ -1796,7 +1858,13 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(runErr, context.Canceled) {
 			status = "canceled"
 		}
-		h.emitAudit(r.Context(), AuditEntry{
+		auditCtx := r.Context()
+		if errors.Is(runErr, context.Canceled) {
+			var auditCancel context.CancelFunc
+			auditCtx, auditCancel = context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
+			defer auditCancel()
+		}
+		h.emitAudit(auditCtx, AuditEntry{
 			SessionID: sessionID,
 			RunID:     runID,
 			Actor:     actor,
@@ -1806,10 +1874,12 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 			Duration:  time.Since(start),
 			Err:       runErr.Error(),
 		})
-		_ = sw.WriteChunk(datastream.ErrorChunk{
-			Type:      "error",
-			ErrorText: runErr.Error(),
-		})
+		if res == nil {
+			_ = sw.WriteChunk(datastream.ErrorChunk{
+				Type:      "error",
+				ErrorText: runErr.Error(),
+			})
+		}
 		return
 	}
 
@@ -1853,7 +1923,7 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 	h.persistProducedMessages(r.Context(), sessionID, actor.ID, modelName, lastUsage.TotalTokens, res)
 }
 
-func (h *Handler) prepareRunGuardrails(actor ActorInfo, sessionID, runID, modelName, modeOverride string) engine.GuardrailOptions {
+func (h *Handler) prepareRunGuardrails(ctx context.Context, actor ActorInfo, sessionID, runID, modelName, modeOverride string) engine.GuardrailOptions {
 	var guard engine.GuardrailOptions
 	if h.deps.Guardrails != nil {
 		guard = h.deps.Guardrails(actor, sessionID, runID)
@@ -1865,7 +1935,7 @@ func (h *Handler) prepareRunGuardrails(actor ActorInfo, sessionID, runID, modelN
 			guard.ApprovalMode = engine.ApprovalModeAuto
 		}
 	}
-	if h.deps.AllowApprovalModeOverride {
+	if h.canOverrideApprovalMode(ctx, actor) {
 		switch strings.ToLower(strings.TrimSpace(modeOverride)) {
 		case engine.ApprovalModeAuto, engine.ApprovalModeYolo, engine.ApprovalModeStrict:
 			guard.ApprovalMode = strings.ToLower(strings.TrimSpace(modeOverride))
@@ -2296,10 +2366,13 @@ func (h *Handler) summarizeWithFallback(ctx context.Context, transcript string) 
 }
 
 func (h *Handler) serveUI(w http.ResponseWriter, r *http.Request, cleanPath string) {
-	if h.deps.FrameAncestors != "" {
-		w.Header().Set("Content-Security-Policy", "frame-ancestors "+h.deps.FrameAncestors)
-		if h.deps.FrameAncestors == "'self'" {
+	if frameAncestors := strings.TrimSpace(h.deps.FrameAncestors); frameAncestors != "" {
+		csp := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors " + frameAncestors
+		w.Header().Set("Content-Security-Policy", csp)
+		if frameAncestors == "'self'" {
 			w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		} else {
+			w.Header().Del("X-Frame-Options")
 		}
 	}
 

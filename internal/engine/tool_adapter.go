@@ -65,6 +65,12 @@ type MultimodalToolSpec interface {
 // FormToolSpec mirrors builtin.FormToolSpec for interactive human feedback form tools.
 type FormToolSpec = builtin.FormToolSpec
 
+// ArgConfirmExemptSpec optionally exempts specific safe invocations of a RequireConfirm tool
+// from sidecar LLM risk evaluation in ApprovalModeAuto (strict mode still interrupts).
+type ArgConfirmExemptSpec interface {
+	ExemptAutoApproval(args json.RawMessage) (exempt bool, reason string)
+}
+
 // GuardrailOptions configures per-run tool safety limits and hooks.
 type GuardrailOptions struct {
 	MaxSteps           int
@@ -314,6 +320,25 @@ func (g *guardedTool) checkInterruptOrApprove(ctx context.Context, start time.Ti
 		})
 
 	default: // ApprovalModeAuto
+		if exemptSpec, ok := g.spec.(ArgConfirmExemptSpec); ok {
+			if exempt, reason := exemptSpec.ExemptAutoApproval([]byte(rawArgs)); exempt {
+				info := AutoApprovalInfo{
+					ToolCallID: callID,
+					ToolName:   g.spec.Name(),
+					Mode:       ApprovalModeAuto,
+					RiskLevel:  "low",
+					Reason:     reason,
+				}
+				if g.sidecar != nil {
+					g.sidecar.recordAutoApproval(callID, info)
+				}
+				if g.guard.OnAutoApproved != nil {
+					g.guard.OnAutoApproved(ctx, info)
+				}
+				return ctx, "", false, nil
+			}
+		}
+
 		judgeStart := time.Now()
 		var res ApprovalJudgeResult
 		var jerr error

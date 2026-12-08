@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/SummerTea/agentkit/internal/builtin"
@@ -179,7 +180,7 @@ func TestServerUploadRoutesSecurityAndTurnTimeInjection(t *testing.T) {
 		Uploads:   uploads,
 		Now:       func() time.Time { return curTime },
 		GetEngine: func() *engine.Engine { return eng },
-		GetTools:  func() []engine.ToolSpec { return nil },
+		GetTools:  func(context.Context, ActorInfo) []engine.ToolSpec { return nil },
 		ResolveActor: func(_ context.Context, r *http.Request) (ActorInfo, error) {
 			switch r.Header.Get("X-Actor") {
 			case "alice":
@@ -331,5 +332,84 @@ func TestServerUploadRoutesSecurityAndTurnTimeInjection(t *testing.T) {
 	h.ServeHTTP(recChat, reqChat)
 	if recChat.Code != http.StatusOK || len(mockModel.seenUserMsgs) != 1 || !strings.Contains(mockModel.seenUserMsgs[0], "2026-12-08T15:30:00+08:00") {
 		t.Fatalf("expected server Now timestamp injected into chat turn, code=%d seen=%v", recChat.Code, mockModel.seenUserMsgs)
+	}
+}
+
+func TestMountPrefixRedirectSelfContainedCSPAndEmbedWidget(t *testing.T) {
+	uifs := fstest.MapFS{
+		"ui/dist/index.html":    &fstest.MapFile{Data: []byte("<!doctype html><html><head></head><body>ok</body></html>")},
+		"ui/dist/assets/app.js": &fstest.MapFile{Data: []byte("console.log('ok');")},
+	}
+
+	newMounted := func(frameAncestors string) http.Handler {
+		h, err := New(Dependencies{
+			AgentName:      "csp-test",
+			UIFS:           uifs,
+			FrameAncestors: frameAncestors,
+		})
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
+		stripped := http.StripPrefix("/api/v1/gatex/ops-agent", h)
+		// Simulate strict outer host middleware setting X-Frame-Options: DENY and frame-ancestors 'none'.
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'nonce-host'; frame-ancestors 'none'")
+			stripped.ServeHTTP(w, r)
+		})
+	}
+
+	// 1. Subpath without trailing slash preserves full mount prefix on 301 redirect.
+	sameOrigin := newMounted("'self'")
+	recRedir := httptest.NewRecorder()
+	sameOrigin.ServeHTTP(recRedir, httptest.NewRequest(http.MethodGet, "/api/v1/gatex/ops-agent/chat?theme=light", nil))
+	if recRedir.Code != http.StatusMovedPermanently || recRedir.Header().Get("Location") != "/api/v1/gatex/ops-agent/chat/?theme=light" {
+		t.Fatalf("expected prefix-preserving redirect, got code=%d loc=%q", recRedir.Code, recRedir.Header().Get("Location"))
+	}
+
+	// 2. Same-origin UI overrides outer host X-Frame-Options: DENY and frame-ancestors 'none' with self-contained CSP.
+	recUI := httptest.NewRecorder()
+	sameOrigin.ServeHTTP(recUI, httptest.NewRequest(http.MethodGet, "/api/v1/gatex/ops-agent/", nil))
+	if recUI.Code != http.StatusOK {
+		t.Fatalf("UI GET failed: %d", recUI.Code)
+	}
+	if got := recUI.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
+		t.Fatalf("expected X-Frame-Options SAMEORIGIN, got %q", got)
+	}
+	csp := recUI.Header().Get("Content-Security-Policy")
+	for _, want := range []string{"default-src 'self'", "script-src 'self'", "frame-ancestors 'self'"} {
+		if !strings.Contains(csp, want) {
+			t.Fatalf("CSP missing %q: %s", want, csp)
+		}
+	}
+	if strings.Contains(csp, "frame-ancestors 'none'") || strings.Contains(csp, "nonce-host") {
+		t.Fatalf("outer host CSP leaked into AgentKit UI CSP: %s", csp)
+	}
+
+	// 3. Cross-origin FrameAncestors removes outer host X-Frame-Options: DENY.
+	crossOrigin := newMounted("https://console.example.com")
+	recCross := httptest.NewRecorder()
+	crossOrigin.ServeHTTP(recCross, httptest.NewRequest(http.MethodGet, "/api/v1/gatex/ops-agent/", nil))
+	if got := recCross.Header().Get("X-Frame-Options"); got != "" {
+		t.Fatalf("expected X-Frame-Options cleared for cross-origin FrameAncestors, got %q", got)
+	}
+	if !strings.Contains(recCross.Header().Get("Content-Security-Policy"), "frame-ancestors https://console.example.com") {
+		t.Fatalf("expected cross-origin frame-ancestors, got %s", recCross.Header().Get("Content-Security-Policy"))
+	}
+
+	// 4. embed.js safety & inline bridge extensions.
+	recJS := httptest.NewRecorder()
+	sameOrigin.ServeHTTP(recJS, httptest.NewRequest(http.MethodGet, "/api/v1/gatex/ops-agent/embed.js", nil))
+	if recJS.Code != http.StatusOK {
+		t.Fatalf("embed.js status=%d", recJS.Code)
+	}
+	js := recJS.Body.String()
+	if strings.Contains(js, "innerHTML") {
+		t.Fatalf("embed.js must not use innerHTML with user-provided labels/titles")
+	}
+	for _, want := range []string{"textContent", "hideTrigger", "agentkit:unauthorized", "agentkit:forbidden", "agentkit:reset", "resetSession", `qs.set("sidebar"`} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("embed.js missing %q", want)
+		}
 	}
 }

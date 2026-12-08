@@ -9,7 +9,8 @@ export interface HostBridgeMessage {
     | "agentkit:auth"
     | "agentkit:theme"
     | "agentkit:context"
-    | "agentkit:layout";
+    | "agentkit:layout"
+    | "agentkit:reset";
   token?: string | null;
   theme?: HostTheme;
   cssVars?: Record<string, string>;
@@ -29,6 +30,21 @@ function detectInitialTheme(): { theme: HostTheme; explicit: boolean } {
     return { theme: "dark", explicit: false };
   }
   return { theme: "light", explicit: false };
+}
+
+function detectInitialLayout(): HostLayout | null {
+  const q = new URLSearchParams(window.location.search).get("layout");
+  if (q === "console" || q === "centered" || q === "compact") {
+    return q;
+  }
+  return null;
+}
+
+function detectInitialSidebar(): boolean | null {
+  const q = new URLSearchParams(window.location.search).get("sidebar");
+  if (q === "1" || q === "true") return true;
+  if (q === "0" || q === "false") return false;
+  return null;
 }
 
 function resolveAllowedOrigin(): string {
@@ -51,13 +67,18 @@ export function useHostBridge() {
   const [theme, setThemeState] = useState<HostTheme>(initial.theme);
   const explicitThemeRef = useRef<boolean>(initial.explicit);
   const [context, setContext] = useState<Record<string, unknown>>({});
-  const [hasToken, setHasToken] = useState(false);
-  const [layoutOverride, setLayoutOverride] = useState<HostLayout | null>(null);
-  const [sidebarOverride, setSidebarOverride] = useState<boolean | null>(null);
+  const [token, setToken] = useState<string | null>(null);
+  const [authVersion, setAuthVersion] = useState(0);
+  const [initReady, setInitReady] = useState(!isEmbedded);
+  const [resetVersion, setResetVersion] = useState(0);
+  const [layoutOverride, setLayoutOverride] = useState<HostLayout | null>(() => detectInitialLayout());
+  const [sidebarOverride, setSidebarOverride] = useState<boolean | null>(() => detectInitialSidebar());
 
   const tokenRef = useRef<string | null>(null);
   const contextRef = useRef<Record<string, unknown>>({});
   const appliedCssVarKeysRef = useRef<string[]>([]);
+  const lastUnauthPostRef = useRef(0);
+  const lastForbidPostRef = useRef(0);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -117,6 +138,11 @@ export function useHostBridge() {
 
   useEffect(() => {
     const allowedOrigin = allowedOriginRef.current;
+    const fallbackTimer = isEmbedded
+      ? window.setTimeout(() => {
+          setInitReady(true);
+        }, 250)
+      : undefined;
 
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== allowedOrigin) {
@@ -129,12 +155,14 @@ export function useHostBridge() {
 
       switch (data.type) {
         case "agentkit:init": {
-          if (typeof data.token === "string") {
-            tokenRef.current = data.token;
-            setHasToken(data.token.length > 0);
-          } else if (data.token === null) {
-            tokenRef.current = null;
-            setHasToken(false);
+          if (fallbackTimer !== undefined) {
+            window.clearTimeout(fallbackTimer);
+          }
+          const nextToken = typeof data.token === "string" && data.token.length > 0 ? data.token : null;
+          if (nextToken !== tokenRef.current) {
+            tokenRef.current = nextToken;
+            setToken(nextToken);
+            setAuthVersion((v) => v + 1);
           }
           if (data.theme === "light" || data.theme === "dark") {
             setTheme(data.theme);
@@ -152,12 +180,16 @@ export function useHostBridge() {
           if (typeof data.sidebarOpen === "boolean") {
             setSidebarOverride(data.sidebarOpen);
           }
+          setInitReady(true);
           break;
         }
         case "agentkit:auth": {
-          const next = typeof data.token === "string" ? data.token : null;
-          tokenRef.current = next;
-          setHasToken(Boolean(next));
+          const nextToken = typeof data.token === "string" && data.token.length > 0 ? data.token : null;
+          if (nextToken !== tokenRef.current) {
+            tokenRef.current = nextToken;
+            setToken(nextToken);
+            setAuthVersion((v) => v + 1);
+          }
           break;
         }
         case "agentkit:theme": {
@@ -184,6 +216,10 @@ export function useHostBridge() {
           }
           break;
         }
+        case "agentkit:reset": {
+          setResetVersion((v) => v + 1);
+          break;
+        }
       }
     };
 
@@ -191,7 +227,12 @@ export function useHostBridge() {
     if (isEmbedded) {
       window.parent.postMessage({ type: "agentkit:ready" }, allowedOrigin);
     }
-    return () => window.removeEventListener("message", onMessage);
+    return () => {
+      if (fallbackTimer !== undefined) {
+        window.clearTimeout(fallbackTimer);
+      }
+      window.removeEventListener("message", onMessage);
+    };
   }, [applyCssOverrides, isEmbedded, setTheme]);
 
   const postHostAction = useCallback(
@@ -205,17 +246,51 @@ export function useHostBridge() {
     [isEmbedded],
   );
 
+  const postUnauthorized = useCallback(
+    (payload?: unknown) => {
+      if (!isEmbedded) return;
+      const now = Date.now();
+      if (now - lastUnauthPostRef.current < 1500) return;
+      lastUnauthPostRef.current = now;
+      window.parent.postMessage(
+        { type: "agentkit:unauthorized", payload },
+        allowedOriginRef.current,
+      );
+    },
+    [isEmbedded],
+  );
+
+  const postForbidden = useCallback(
+    (payload?: unknown) => {
+      if (!isEmbedded) return;
+      const now = Date.now();
+      if (now - lastForbidPostRef.current < 1500) return;
+      lastForbidPostRef.current = now;
+      window.parent.postMessage(
+        { type: "agentkit:forbidden", payload },
+        allowedOriginRef.current,
+      );
+    },
+    [isEmbedded],
+  );
+
   return {
     isEmbedded,
     theme,
     setTheme,
     applyDefaultMode,
     context,
-    hasToken,
+    token,
+    hasToken: Boolean(token),
+    authVersion,
+    initReady,
+    resetVersion,
     tokenRef,
     contextRef,
     layoutOverride,
     sidebarOverride,
     postHostAction,
+    postUnauthorized,
+    postForbidden,
   };
 }

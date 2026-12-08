@@ -11,9 +11,9 @@ import (
 	"net/http"
 	"path"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SummerTea/agentkit/internal/builtin"
@@ -23,6 +23,16 @@ import (
 )
 
 const maxVisionInlineImageBytes int64 = 4 * 1024 * 1024
+
+var monotonicIDSeq atomic.Uint64
+
+func nextAuditID() string {
+	return fmt.Sprintf("aud-%d-%d", time.Now().UnixNano(), monotonicIDSeq.Add(1))
+}
+
+func nextRunID() string {
+	return fmt.Sprintf("run-%d-%d", time.Now().UnixNano(), monotonicIDSeq.Add(1))
+}
 
 // Attachment describes a file attached to a workspace session.
 type Attachment struct {
@@ -800,7 +810,7 @@ func (a *Agent) Run(ctx context.Context, in RunInput) (*RunOutput, error) {
 
 	sessionID := strings.TrimSpace(in.SessionID)
 	if sessionID == "" {
-		sessionID = "run-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+		sessionID = nextRunID()
 	}
 
 	modelName := eng.ModelName()
@@ -874,7 +884,7 @@ func (a *Agent) Run(ctx context.Context, in RunInput) (*RunOutput, error) {
 		return nil, err
 	}
 
-	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
+	runID := nextRunID()
 	start := time.Now()
 	a.recordAuditEvent(ctx, AuditEvent{
 		SessionID: sessionID,
@@ -895,9 +905,9 @@ func (a *Agent) Run(ctx context.Context, in RunInput) (*RunOutput, error) {
 		SystemPrompt:    sysPrompt,
 		ThreadID:        sessionID,
 		Messages:        engMsgs,
-		Tools:           a.snapshotTools(),
 		Guardrails:      guard,
 		CheckpointStore: a.cfg.CheckpointStore,
+		Tools:           a.snapshotToolsForActor(ctx, in.Actor),
 		EmitToolMeta:    false,
 	}, func(ch datastream.Chunk) error {
 		switch c := ch.(type) {
@@ -1076,16 +1086,35 @@ func (e *engineMultimodalAdapter) ExecuteMultimodal(ctx context.Context, args js
 	return res, nil
 }
 
-func (a *Agent) snapshotTools() []engine.ToolSpec {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+func (a *Agent) isToolAllowed(ctx context.Context, actor Actor, t Tool) bool {
+	if t == nil {
+		return false
+	}
+	if auth, ok := t.(ToolAuthorizer); ok {
+		if !auth.Allowed(ctx, actor) {
+			return false
+		}
+	}
+	if a.cfg.ToolFilter != nil && !a.cfg.ToolFilter(ctx, actor, t) {
+		return false
+	}
+	return true
+}
 
-	specs := make([]engine.ToolSpec, len(a.tools))
-	for i, t := range a.tools {
+func (a *Agent) snapshotToolsForActor(ctx context.Context, actor Actor) []engine.ToolSpec {
+	a.mu.RLock()
+	tools := append([]Tool(nil), a.tools...)
+	a.mu.RUnlock()
+
+	specs := make([]engine.ToolSpec, 0, len(tools))
+	for _, t := range tools {
+		if !a.isToolAllowed(ctx, actor, t) {
+			continue
+		}
 		if mt, ok := t.(MultimodalTool); ok {
-			specs[i] = &engineMultimodalAdapter{mt: mt}
+			specs = append(specs, &engineMultimodalAdapter{mt: mt})
 		} else {
-			specs[i] = t
+			specs = append(specs, t)
 		}
 	}
 	return specs
@@ -1197,8 +1226,10 @@ func (a *Agent) buildSystemPrompt(ctx context.Context, actor Actor, pageCtx Page
 	extenders := append([]PromptProvider(nil), a.promptExtenders...)
 	var attachTools []string
 	for _, name := range []string{"read_file", "tail_file", "grep_search", "stat_file", "read_image", "list_dir"} {
-		if _, ok := a.toolIdx[name]; ok {
-			attachTools = append(attachTools, "`"+name+"`")
+		if idx, ok := a.toolIdx[name]; ok && idx >= 0 && idx < len(a.tools) {
+			if a.isToolAllowed(ctx, actor, a.tools[idx]) {
+				attachTools = append(attachTools, "`"+name+"`")
+			}
 		}
 	}
 	a.mu.RUnlock()
@@ -1357,7 +1388,7 @@ func (a *Agent) recordAuditEvent(ctx context.Context, ev AuditEvent) {
 		ev.Timestamp = time.Now().UTC()
 	}
 	if ev.ID == "" {
-		ev.ID = fmt.Sprintf("aud-%d", time.Now().UnixNano())
+		ev.ID = nextAuditID()
 	}
 	if ev.DurationMs == 0 && ev.Duration > 0 {
 		ev.DurationMs = ev.Duration.Milliseconds()
@@ -1436,6 +1467,9 @@ func (a *Agent) buildHandler() (http.Handler, error) {
 		resolveActor = func(ctx context.Context, r *http.Request) (server.ActorInfo, error) {
 			actor, err := a.cfg.ActorResolver(ctx, r)
 			if err != nil {
+				if errors.Is(err, ErrForbidden) {
+					return server.ActorInfo{}, server.ErrForbidden
+				}
 				return server.ActorInfo{}, err
 			}
 			return toServerActor(actor), nil
@@ -1590,9 +1624,11 @@ func (a *Agent) buildHandler() (http.Handler, error) {
 		return out, nil
 	}
 
-	guardrailsFn := func(actor server.ActorInfo, sessionID, runID string) engine.GuardrailOptions {
-		modelName, _, _, _ := a.snapshotLLMInfo()
-		return a.buildGuardrails(toPublicActor(actor), sessionID, runID, modelName, "")
+	canOverrideApprovalMode := func(ctx context.Context, actor server.ActorInfo) bool {
+		if a.cfg.ApprovalModeOverridePolicy != nil {
+			return a.cfg.ApprovalModeOverridePolicy(ctx, toPublicActor(actor))
+		}
+		return a.cfg.AllowApprovalModeOverride
 	}
 
 	getSession := func(ctx context.Context, sessionID string) (*server.SessionSummary, bool, error) {
@@ -1745,7 +1781,6 @@ func (a *Agent) buildHandler() (http.Handler, error) {
 		}
 		return wc.RootDir, wc.AgentsMDPath, preview
 	}
-	uiPayload.WorkspaceRoot, uiPayload.AgentsMDPath, uiPayload.AgentsMDPreview = getWorkspaceMeta()
 
 	return server.New(server.Dependencies{
 		AgentName:                 a.cfg.Name,
@@ -1753,6 +1788,8 @@ func (a *Agent) buildHandler() (http.Handler, error) {
 		HasAuditLogs:              a.cfg.AuditStore != nil,
 		ApprovalMode:              string(a.cfg.ApprovalMode),
 		AllowApprovalModeOverride: a.cfg.AllowApprovalModeOverride,
+		CanOverrideApprovalMode:   canOverrideApprovalMode,
+		RequireAuthForConfig:      a.cfg.RequireAuthForConfig,
 		JudgeApproval:             a.buildApprovalJudge(),
 		GetWorkspaceMeta:          getWorkspaceMeta,
 		Uploads:                   a.uploads,
@@ -1771,20 +1808,25 @@ func (a *Agent) buildHandler() (http.Handler, error) {
 		ResolveActor:              resolveActor,
 		BuildPrompt:               buildPrompt,
 		BuildWelcome:              buildWelcome,
-		GetTools:                  a.snapshotTools,
-		GetSkills:                 a.snapshotSkills,
-		GetCommands:               getCommands,
-		ExecuteCommand:            executeCommand,
-		Guardrails:                guardrailsFn,
-		Checkpoint:                a.cfg.CheckpointStore,
-		CheckpointTTL:             a.cfg.CheckpointTTL,
-		GetSession:                getSession,
-		AppendSession:             appendSession,
-		ReplaceSession:            replaceSession,
-		UpdateSessionMeta:         updateSessionMeta,
-		ListSessions:              listSessions,
-		DeleteSession:             deleteSession,
-		Audit:                     auditFn,
-		GetAuditLogs:              getAuditLogs,
+		GetTools: func(ctx context.Context, actor server.ActorInfo) []engine.ToolSpec {
+			return a.snapshotToolsForActor(ctx, toPublicActor(actor))
+		},
+		GetSkills:         a.snapshotSkills,
+		GetCommands:       getCommands,
+		ExecuteCommand:    executeCommand,
+		Guardrails: func(actor server.ActorInfo, sessionID, runID string) engine.GuardrailOptions {
+			modelName, _, _, _ := a.snapshotLLMInfo()
+			return a.buildGuardrails(toPublicActor(actor), sessionID, runID, modelName, "")
+		},
+		Checkpoint:        a.cfg.CheckpointStore,
+		CheckpointTTL:     a.cfg.CheckpointTTL,
+		GetSession:        getSession,
+		AppendSession:     appendSession,
+		ReplaceSession:    replaceSession,
+		UpdateSessionMeta: updateSessionMeta,
+		ListSessions:      listSessions,
+		DeleteSession:     deleteSession,
+		Audit:             auditFn,
+		GetAuditLogs:      getAuditLogs,
 	})
 }

@@ -127,6 +127,10 @@ func RunCmdTool(opts ExecOptions) ToolSpec {
 			allowed[c] = true
 		}
 	}
+	defaultReadOnly := make(map[string]bool, len(DefaultReadOnlyCommands))
+	for _, c := range DefaultReadOnlyCommands {
+		defaultReadOnly[c] = true
+	}
 
 	desc := fmt.Sprintf(
 		"Run an allowed command inside the workspace directory without a shell. Allowed executables: %s.",
@@ -146,6 +150,23 @@ func RunCmdTool(opts ExecOptions) ToolSpec {
 			},
 			"required": ["command"]
 		}`),
+		AutoApproveExempt: func(rawArgs json.RawMessage) (bool, string) {
+			var in struct {
+				Command string   `json:"command"`
+				Args    []string `json:"args"`
+			}
+			if err := json.Unmarshal(rawArgs, &in); err != nil {
+				return false, ""
+			}
+			cmdName := strings.TrimSpace(in.Command)
+			if cmdName == "" || strings.ContainsAny(cmdName, "/\\") || !allowed[cmdName] || !defaultReadOnly[cmdName] {
+				return false, ""
+			}
+			if err := validateReadOnlyCmdArgs(cmdName, in.Args); err != nil {
+				return false, ""
+			}
+			return true, fmt.Sprintf("read-only %s command exempt from sidecar judge", cmdName)
+		},
 		Handler: func(ctx context.Context, rawArgs json.RawMessage) (string, error) {
 			var in struct {
 				Command string   `json:"command"`

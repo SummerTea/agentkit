@@ -114,10 +114,10 @@ export function Sidebar({
           <button type="button" className="ak-sidebar-util" onClick={onOpenWorkspace}>
             <span className="ak-sidebar-util-left">
               <BookOpenIcon size={14} />
-              <span>Skills &amp; AGENTS</span>
+              <span>{skillCount === 0 && hasAgentsMD ? "AGENTS.md" : "Skills & AGENTS"}</span>
             </span>
             <span className={`ak-badge ${hasAgentsMD ? "ak-badge-ok" : ""}`}>
-              {skillCount}
+              {skillCount === 0 && hasAgentsMD ? "已加载" : skillCount}
             </span>
           </button>
           {hasAuditLogs && (

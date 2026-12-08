@@ -24,6 +24,7 @@ import {
 import { useAISDKRuntime } from "@assistant-ui/react-ai-sdk";
 
 import {
+  APIError,
   compactSessionById,
   deleteAttachment,
   deleteSessionById,
@@ -321,17 +322,23 @@ export function App() {
     setTheme,
     applyDefaultMode,
     context,
+    token,
     hasToken,
+    authVersion,
+    initReady,
+    resetVersion,
     tokenRef,
     contextRef,
     layoutOverride,
     sidebarOverride,
     postHostAction,
+    postUnauthorized,
+    postForbidden,
   } = useHostBridge();
 
   const [uiConfig, setUIConfig] = useState<UIConfig>(DEFAULT_CONFIG);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(
-    () => !isEmbedded && window.innerWidth >= 900,
+    () => (sidebarOverride !== null ? sidebarOverride : !isEmbedded && window.innerWidth >= 900),
   );
   const [isNarrow, setIsNarrow] = useState<boolean>(() => window.innerWidth < 540);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -339,10 +346,14 @@ export function App() {
 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
+  const sessionsReqIdRef = useRef(0);
   const [unauthenticated, setUnauthenticated] = useState(false);
+  const [authError, setAuthError] = useState<"unauthorized" | "forbidden" | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string>(() => {
     return sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY) || newId("thread");
   });
+  const activeSessionIdRef = useRef(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
 
   const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
   const [toolDurations, setToolDurations] = useState<Record<string, number>>({});
@@ -408,19 +419,46 @@ export function App() {
     }, 4500);
   }, []);
 
+  const handleAuthFailure = useCallback(
+    (status: number, source: string) => {
+      if (status === 401) {
+        setAuthError("unauthorized");
+        postUnauthorized({ status, source });
+      } else if (status === 403) {
+        setAuthError("forbidden");
+        postForbidden({ status, source });
+      }
+    },
+    [postForbidden, postUnauthorized],
+  );
+
   const refreshSessions = useCallback(async () => {
+    const reqId = ++sessionsReqIdRef.current;
     setSessionsLoading(true);
     try {
       const res = await fetchSessions(tokenRef.current);
+      if (reqId !== sessionsReqIdRef.current) {
+        return res.sessions;
+      }
       setUnauthenticated(res.unauthenticated);
+      if (res.authStatus === 401 || res.authStatus === 403) {
+        handleAuthFailure(res.authStatus, "sessions");
+      } else {
+        setAuthError(null);
+      }
       setSessions(res.sessions);
       return res.sessions;
-    } catch {
+    } catch (err) {
+      if (reqId === sessionsReqIdRef.current && err instanceof APIError && (err.status === 401 || err.status === 403)) {
+        handleAuthFailure(err.status, "sessions");
+      }
       return [];
     } finally {
-      setSessionsLoading(false);
+      if (reqId === sessionsReqIdRef.current) {
+        setSessionsLoading(false);
+      }
     }
-  }, [tokenRef]);
+  }, [handleAuthFailure, tokenRef]);
 
   const transport = useMemo(
     () =>
@@ -428,8 +466,15 @@ export function App() {
         api: "./api/chat",
         credentials: "same-origin",
         headers: () => {
-          const token = tokenRef.current;
-          return token ? { Authorization: `Bearer ${token}` } : ({} as Record<string, string>);
+          const curToken = tokenRef.current;
+          return curToken ? { Authorization: `Bearer ${curToken}` } : ({} as Record<string, string>);
+        },
+        fetch: async (input, init) => {
+          const res = await globalThis.fetch(input, init);
+          if (res.status === 401 || res.status === 403) {
+            handleAuthFailure(res.status, "chat");
+          }
+          return res;
         },
         body: () => {
           const ctx = contextRef.current;
@@ -443,7 +488,7 @@ export function App() {
           return extra;
         },
       }),
-    [contextRef, tokenRef],
+    [contextRef, handleAuthFailure, tokenRef],
   );
 
   const chat = useChat({
@@ -481,12 +526,15 @@ export function App() {
 
   const messagesRef = useRef<UIMessage[]>([]);
   messagesRef.current = chat.messages;
+  const chatRef = useRef(chat);
+  chatRef.current = chat;
 
   const runtime = useAISDKRuntime(chat);
   const isStreaming = chat.status === "submitted" || chat.status === "streaming" || resuming;
 
   // Refresh config on mount, auth update, or pageContext change (supports WelcomeProvider).
   useEffect(() => {
+    if (!initReady) return;
     let alive = true;
     fetchConfig(tokenRef.current, context)
       .then((cfg) => {
@@ -528,17 +576,44 @@ export function App() {
           document.title = cfg.title;
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!alive) return;
+        if (err instanceof APIError && (err.status === 401 || err.status === 403)) {
+          handleAuthFailure(err.status, "config");
+        }
+      });
     return () => {
       alive = false;
     };
-  }, [applyDefaultMode, context, hasToken, tokenRef]);
+  }, [applyDefaultMode, authVersion, context, handleAuthFailure, initReady, tokenRef]);
 
   const initialHydratedRef = useRef(false);
+  const lastAuthVersionRef = useRef(authVersion);
   useEffect(() => {
+    if (!initReady) return;
     let alive = true;
+    const authChanged = lastAuthVersionRef.current !== authVersion;
+    lastAuthVersionRef.current = authVersion;
+    if (authChanged) {
+      setErrorMessage(null);
+      setAuthError(null);
+    }
+
     refreshSessions().then((list) => {
-      if (!alive || list.length === 0 || initialHydratedRef.current) return;
+      if (!alive) return;
+      if (
+        authChanged &&
+        messagesRef.current.length > 0 &&
+        !list.some((s) => s.id === activeSessionIdRef.current)
+      ) {
+        setContextUsage(null);
+        setPendingInterrupt(null);
+        setPendingAttachments([]);
+        chatRef.current.setMessages([]);
+        setActiveSessionId(newId("thread"));
+        return;
+      }
+      if (list.length === 0 || initialHydratedRef.current) return;
       const saved = sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
       const target = list.find((s) => s.id === saved);
       if (target) {
@@ -546,17 +621,21 @@ export function App() {
         fetchSessionDetail(target.id, tokenRef.current)
           .then((detail) => {
             if (!alive) return;
-            chat.setMessages(hydrateToUIMessages(detail.messages));
+            chatRef.current.setMessages(hydrateToUIMessages(detail.messages));
             setContextUsage(detail.contextUsage ?? null);
             setPendingInterrupt(detail.pendingInterrupt ?? null);
           })
-          .catch(() => {});
+          .catch((err) => {
+            if (err instanceof APIError && (err.status === 401 || err.status === 403)) {
+              handleAuthFailure(err.status, "session-detail");
+            }
+          });
       }
     });
     return () => {
       alive = false;
     };
-  }, [hasToken, refreshSessions, tokenRef]);
+  }, [authVersion, handleAuthFailure, initReady, refreshSessions, tokenRef]);
 
   useEffect(() => {
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
@@ -566,32 +645,42 @@ export function App() {
       }
       if (e.key === "Escape" && isStreaming) {
         resumeAbortRef.current?.abort();
-        void chat.stop();
+        void chatRef.current.stop();
         void refreshSessions();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [chat, isStreaming, refreshSessions, zoomedImage]);
+  }, [isStreaming, refreshSessions, zoomedImage]);
 
   const handleNewChat = useCallback(() => {
+    resumeAbortRef.current?.abort();
     if (isStreaming) {
-      void chat.stop();
+      void chatRef.current.stop();
     }
     for (const att of pendingAttachmentsRef.current) {
       if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
     }
     setErrorMessage(null);
     setContextUsage(null);
+    setToolDurations({});
+    setAutoApprovals({});
     setPendingInterrupt(null);
     setPendingAttachments([]);
-    chat.setMessages([]);
+    chatRef.current.setMessages([]);
     setActiveSessionId(newId("thread"));
     if (window.innerWidth < 900) {
       setSidebarOpen(false);
     }
     textareaRef.current?.focus();
-  }, [chat, isStreaming]);
+  }, [isStreaming]);
+
+  const lastResetVersionRef = useRef(resetVersion);
+  useEffect(() => {
+    if (resetVersion === lastResetVersionRef.current) return;
+    lastResetVersionRef.current = resetVersion;
+    handleNewChat();
+  }, [handleNewChat, resetVersion]);
 
   const handleExportMarkdown = useCallback(() => {
     if (chat.messages.length === 0) {
@@ -635,11 +724,14 @@ export function App() {
       }
       void refreshSessions();
     } catch (err) {
+      if (err instanceof APIError && (err.status === 401 || err.status === 403)) {
+        handleAuthFailure(err.status, "compact");
+      }
       setErrorMessage(err instanceof Error ? err.message : "上下文压缩失败");
     } finally {
       setCompacting(false);
     }
-  }, [activeSessionId, chat, compacting, isStreaming, refreshSessions, showNotice, tokenRef]);
+  }, [activeSessionId, chat, compacting, handleAuthFailure, isStreaming, refreshSessions, showNotice, tokenRef]);
 
   const runClientAction = useCallback(
     (action: string) => {
@@ -755,16 +847,20 @@ export function App() {
                 role: "assistant",
                 parts: [{ type: "text", text: res.markdown }],
               };
-              chat.setMessages([...chat.messages, userMsg, asstMsg]);
+              chatRef.current.setMessages([...messagesRef.current, userMsg, asstMsg]);
               return;
             }
             if (res.prompt) {
-              if (isStreaming) await chat.stop();
-              await chat.sendMessage({ text: res.prompt });
+              resumeAbortRef.current?.abort();
+              if (isStreaming) await chatRef.current.stop();
+              await chatRef.current.sendMessage({ text: res.prompt });
               return;
             }
             return;
           } catch (err) {
+            if (err instanceof APIError && (err.status === 401 || err.status === 403)) {
+              handleAuthFailure(err.status, "command");
+            }
             setErrorMessage(err instanceof Error ? err.message : "指令执行失败");
             return;
           }
@@ -778,8 +874,9 @@ export function App() {
             ? `请先使用 load_skill 加载技能 "${matchedSkill.name}"，并按其步骤处理：${rest}`
             : `请先使用 load_skill 加载技能 "${matchedSkill.name}"，并按其说明执行检查。`;
           setInput("");
-          if (isStreaming) await chat.stop();
-          await chat.sendMessage({ text: expanded });
+          resumeAbortRef.current?.abort();
+          if (isStreaming) await chatRef.current.stop();
+          await chatRef.current.sendMessage({ text: expanded });
           return;
         }
       }
@@ -798,8 +895,9 @@ export function App() {
         textareaRef.current.style.height = "auto";
       }
 
+      resumeAbortRef.current?.abort();
       if (isStreaming) {
-        await chat.stop();
+        await chatRef.current.stop();
       }
       const filesToSend: FileUIPart[] = [];
       const workspaceAtts: WorkspaceAttachment[] = [];
@@ -839,6 +937,7 @@ export function App() {
       chat,
       contextRef,
       findRegisteredCommand,
+      handleAuthFailure,
       input,
       isStreaming,
       pendingAttachments,
@@ -852,29 +951,36 @@ export function App() {
 
   const handleSelectSession = useCallback(
     async (id: string) => {
-      if (id === activeSessionId && chat.messages.length > 0) {
+      if (id === activeSessionId && chatRef.current.messages.length > 0) {
         if (window.innerWidth < 900) setSidebarOpen(false);
         return;
       }
+      resumeAbortRef.current?.abort();
       if (isStreaming) {
-        await chat.stop();
+        await chatRef.current.stop();
       }
       setErrorMessage(null);
       setPendingInterrupt(null);
+      activeSessionIdRef.current = id;
       setActiveSessionId(id);
       if (window.innerWidth < 900) {
         setSidebarOpen(false);
       }
       try {
         const detail = await fetchSessionDetail(id, tokenRef.current);
-        chat.setMessages(hydrateToUIMessages(detail.messages));
+        if (activeSessionIdRef.current !== id) return;
+        chatRef.current.setMessages(hydrateToUIMessages(detail.messages));
         setContextUsage(detail.contextUsage ?? null);
         setPendingInterrupt(detail.pendingInterrupt ?? null);
       } catch (err) {
+        if (activeSessionIdRef.current !== id) return;
+        if (err instanceof APIError && (err.status === 401 || err.status === 403)) {
+          handleAuthFailure(err.status, "session-detail");
+        }
         setErrorMessage(err instanceof Error ? err.message : "加载历史会话失败");
       }
     },
-    [activeSessionId, chat, isStreaming, tokenRef],
+    [activeSessionId, handleAuthFailure, isStreaming, tokenRef],
   );
 
   const handleDeleteSession = useCallback(
@@ -886,15 +992,21 @@ export function App() {
           handleNewChat();
         }
       } catch (err) {
+        if (err instanceof APIError && (err.status === 401 || err.status === 403)) {
+          handleAuthFailure(err.status, "session-delete");
+        }
         setErrorMessage(err instanceof Error ? err.message : "删除会话失败");
       }
     },
-    [activeSessionId, handleNewChat, tokenRef],
+    [activeSessionId, handleAuthFailure, handleNewChat, tokenRef],
   );
 
   const handleResumeDecisions = useCallback(
     async (decisions: Record<string, ResumeDecisionPayload>) => {
       if (!pendingInterrupt || resuming) return;
+      const activeInterrupt = pendingInterrupt;
+      const targetSessionId = activeSessionId;
+      let opened = false;
       setResuming(true);
       setErrorMessage(null);
 
@@ -904,6 +1016,12 @@ export function App() {
       const reasoningPartMap = new Map<string, number>();
       const textPartMap = new Map<string, number>();
       const toolPartMap = new Map<string, number>();
+
+      const controller = new AbortController();
+      resumeAbortRef.current = controller;
+
+      const isStaleRun = () =>
+        controller.signal.aborted || activeSessionIdRef.current !== targetSessionId;
 
       const ensureLiveAssistant = (): number => {
         if (liveAssistantIdx >= 0 && working[liveAssistantIdx]) {
@@ -920,24 +1038,31 @@ export function App() {
       };
 
       const commitMessages = () => {
+        if (isStaleRun()) return;
         messagesRef.current = working;
-        chat.setMessages([...working]);
+        chatRef.current.setMessages([...working]);
       };
 
       try {
-        const controller = new AbortController();
-        resumeAbortRef.current = controller;
         await streamResume(
           {
-            sessionId: activeSessionId,
-            checkpointId: pendingInterrupt.checkpointId,
+            sessionId: targetSessionId,
+            checkpointId: activeInterrupt.checkpointId,
             approvalMode: allowOverrideRef.current ? approvalModeRef.current : undefined,
             decisions,
           },
           tokenRef.current,
           (ch) => {
+            if (isStaleRun()) return;
             if (ch.type === "data-usage" && ch.data && typeof ch.data === "object") {
               setContextUsage(ch.data as ContextUsage);
+              return;
+            }
+            if (ch.type === "data-compacted" && ch.data && typeof ch.data === "object") {
+              const d = ch.data as { beforeTokens?: number; afterTokens?: number };
+              showNotice(
+                `已触发自动压缩（>85%）：${formatTokens(d.beforeTokens ?? 0)} → ${formatTokens(d.afterTokens ?? 0)} tokens`,
+              );
               return;
             }
             if (ch.type === "data-tool-meta" && ch.data && typeof ch.data === "object") {
@@ -1103,20 +1228,36 @@ export function App() {
               }
             }
           },
-          resumeAbortRef.current?.signal,
+          controller.signal,
+          () => {
+            opened = true;
+            if (!isStaleRun()) {
+              setPendingInterrupt(null);
+            }
+          },
         );
-        setPendingInterrupt(nextInterrupt);
-        void refreshSessions();
+        if (!isStaleRun()) {
+          setPendingInterrupt(nextInterrupt);
+          void refreshSessions();
+        }
       } catch (err) {
-        if (!(err instanceof DOMException && err.name === "AbortError")) {
+        if (err instanceof APIError && (err.status === 401 || err.status === 403)) {
+          handleAuthFailure(err.status, "resume");
+        }
+        if (!(err instanceof DOMException && err.name === "AbortError") && activeSessionIdRef.current === targetSessionId) {
+          if (!opened) {
+            setPendingInterrupt(activeInterrupt);
+          }
           setErrorMessage(err instanceof Error ? err.message : "恢复执行失败");
         }
       } finally {
-        resumeAbortRef.current = null;
+        if (resumeAbortRef.current === controller) {
+          resumeAbortRef.current = null;
+        }
         setResuming(false);
       }
     },
-    [activeSessionId, chat, pendingInterrupt, refreshSessions, resuming, tokenRef],
+    [activeSessionId, handleAuthFailure, pendingInterrupt, refreshSessions, resuming, showNotice, tokenRef],
   );
 
   const handleAttachFiles = useCallback(
@@ -1196,6 +1337,9 @@ export function App() {
             );
           })
           .catch((err) => {
+            if (err instanceof APIError && (err.status === 401 || err.status === 403)) {
+              handleAuthFailure(err.status, "upload");
+            }
             for (const item of optimisticItems) {
               if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
             }
@@ -1234,7 +1378,7 @@ export function App() {
         reader.readAsDataURL(f);
       }
     },
-    [activeSessionId, showNotice, tokenRef, uiConfig.uploads],
+    [activeSessionId, handleAuthFailure, showNotice, tokenRef, uiConfig.uploads],
   );
 
   const handleRemoveAttachment = useCallback(
@@ -1384,18 +1528,36 @@ export function App() {
     }
   };
 
-  const showThinkingIndicator = useMemo(() => {
-    if (!isStreaming) return false;
+  const thinkingLabel = useMemo<string | null>(() => {
+    if (!isStreaming || pendingInterrupt) return null;
     const last = chat.messages[chat.messages.length - 1];
-    if (!last || last.role === "user") return true;
-    const hasRenderablePart = (last.parts ?? []).some((p) => {
-      if (p.type === "text" || p.type === "reasoning") {
-        return Boolean("text" in p && p.text);
+    if (resuming) {
+      const lastParts = last?.parts ?? [];
+      const tail = lastParts[lastParts.length - 1];
+      const streamingContent =
+        tail &&
+        (tail.type === "text" || tail.type === "reasoning") &&
+        Boolean("text" in tail && tail.text);
+      if (!streamingContent) {
+        return "已提交审批，正在继续执行…";
       }
-      return p.type !== "step-start";
-    });
-    return !hasRenderablePart;
-  }, [chat.messages, isStreaming]);
+    }
+    if (!last || last.role === "user") return "正在调度模型与工具…";
+    const parts = last.parts ?? [];
+    if (parts.length === 0) return "正在生成回复…";
+    const tail = parts[parts.length - 1];
+    if (tail.type === "dynamic-tool") {
+      const st = (tail as unknown as { state?: string }).state;
+      return st === "output-available"
+        ? "工具已完成，等待模型继续思考…"
+        : "正在执行工具与安全检查…";
+    }
+    if (tail.type === "step-start") return "正在生成回复…";
+    if (tail.type === "text" || tail.type === "reasoning") {
+      return "text" in tail && tail.text ? null : "正在生成回复…";
+    }
+    return null;
+  }, [chat.messages, isStreaming, pendingInterrupt, resuming]);
 
   const maxCtx = contextUsage?.maxContextTokens || uiConfig.maxContextTokens || 256000;
   const usedCtx = contextUsage?.totalTokens ?? 0;
@@ -1411,7 +1573,7 @@ export function App() {
     : "image/png,image/jpeg,image/gif,image/webp";
 
   return (
-    <AuthTokenContext.Provider value={hasToken ? tokenRef.current : null}>
+    <AuthTokenContext.Provider value={token}>
     <AssistantRuntimeProvider runtime={runtime}>
       <ToolMetaContext.Provider value={toolDurations}>
         <AutoApprovalContext.Provider value={autoApprovals}>
@@ -1538,12 +1700,20 @@ export function App() {
                 </div>
               </header>
 
-              {unauthenticated && !hasToken && (
+              {(authError === "forbidden" || authError === "unauthorized" || (unauthenticated && !hasToken)) && (
                 <div className="ak-auth-banner" role="alert">
                   <ShieldIcon size={14} />
                   <span>
-                    当前未携带认证凭据（401）：请通过宿主登录态 Cookie 或 iframe{" "}
-                    <code>postMessage</code> 注入 Bearer Token。
+                    {authError === "forbidden" ? (
+                      "当前账号无权限访问该智能体（403 Forbidden）。"
+                    ) : hasToken ? (
+                      "认证凭据已失效或被拒绝（401）：正在等待宿主刷新 Token。"
+                    ) : (
+                      <>
+                        当前未携带认证凭据（401）：请通过宿主登录态 Cookie 或 iframe{" "}
+                        <code>postMessage</code> 注入 Bearer Token。
+                      </>
+                    )}
                   </span>
                 </div>
               )}
@@ -1603,14 +1773,14 @@ export function App() {
                       />
                     )}
 
-                    {showThinkingIndicator && (
+                    {thinkingLabel && (
                       <div className="ak-thinking">
                         <span className="ak-thinking-dots" aria-hidden="true">
                           <i />
                           <i />
                           <i />
                         </span>
-                        <span>正在调度模型与工具…</span>
+                        <span>{thinkingLabel}</span>
                       </div>
                     )}
                   </div>
@@ -1813,7 +1983,7 @@ export function App() {
               agentsMDPath={uiConfig.agentsMDPath}
               agentsMDPreview={uiConfig.agentsMDPreview}
               hasAuditLogs={uiConfig.hasAuditLogs !== false}
-              token={tokenRef.current}
+              token={token}
               onClose={() => setDrawerOpen(false)}
               onTryTool={handleTryTool}
               onTrySkill={handleTrySkill}

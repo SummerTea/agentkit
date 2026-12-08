@@ -1090,6 +1090,31 @@ func formatErrorText(err error) string {
 	case errors.Is(err, context.Canceled):
 		return "[CANCELED] " + err.Error()
 	default:
-		return err.Error()
+		msg := strings.TrimSpace(err.Error())
+		for strings.HasPrefix(msg, "[NodeRunError]") {
+			msg = strings.TrimSpace(strings.TrimPrefix(msg, "[NodeRunError]"))
+		}
+		if idx := strings.Index(msg, "\n------------------------\nnode path:"); idx >= 0 {
+			msg = strings.TrimSpace(msg[:idx])
+		} else if idx := strings.Index(msg, "\nnode path:"); idx >= 0 {
+			msg = strings.TrimSpace(msg[:idx])
+		}
+		switch {
+		case strings.Contains(msg, "status code: 502"):
+			return "上游模型网关暂时不可用（HTTP 502），请稍后重试"
+		case strings.Contains(msg, "status code: 503"):
+			return "上游模型服务暂时不可用（HTTP 503），请稍后重试"
+		case strings.Contains(msg, "status code: 504"):
+			return "上游模型网关响应超时（HTTP 504），请稍后重试"
+		case strings.Contains(msg, "status code: 429"):
+			return "上游模型请求过于频繁（HTTP 429），请稍后重试"
+		case strings.Contains(msg, "status code: 401"):
+			return "上游模型鉴权失败（HTTP 401），请检查 API Key 配置"
+		case strings.Contains(msg, "status code: 403"):
+			return "上游模型访问被拒绝（HTTP 403），请检查模型权限配置"
+		case strings.Contains(msg, "status code: 500"):
+			return "上游模型服务内部错误（HTTP 500），请稍后重试"
+		}
+		return msg
 	}
 }

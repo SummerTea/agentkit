@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -374,7 +375,7 @@ func TestBuiltinsTypedToolCommandsCustomCSSWelcomeAndAuditLogs(t *testing.T) {
 	}
 
 	// 2. Verify builtin tools count: 7 FS + 1 Exec + 5 Runtime + 1 TypedTool = 14.
-	tools := a.snapshotTools()
+	tools := a.snapshotToolsForActor(context.Background(), Actor{ID: "sre"})
 	if len(tools) != 14 {
 		t.Fatalf("expected 14 registered tools, got %d", len(tools))
 	}
@@ -1497,5 +1498,822 @@ func TestCustomSystemPromptExtensionAndComposition(t *testing.T) {
 	}
 	if strings.Contains(sys3, "Per-Run-Directive") {
 		t.Fatalf("RunInput.ExtraSystemPrompt leaked to subsequent run:\n%s", sys3)
+	}
+}
+
+type toolCapturingMockModel struct {
+	mu           sync.Mutex
+	seenToolSets [][]string
+	triggerTool  string
+}
+
+func (m *toolCapturingMockModel) Generate(_ context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
+	if commonOpts := model.GetCommonOptions(nil, opts...); commonOpts != nil && len(commonOpts.Tools) > 0 {
+		names := make([]string, len(commonOpts.Tools))
+		for i, ti := range commonOpts.Tools {
+			names[i] = ti.Name
+		}
+		m.mu.Lock()
+		m.seenToolSets = append(m.seenToolSets, names)
+		m.mu.Unlock()
+	}
+	for i := len(input) - 1; i >= 0; i-- {
+		if input[i].Role == schema.Tool {
+			return schema.AssistantMessage("done:"+input[i].Content, nil), nil
+		}
+	}
+	m.mu.Lock()
+	trig := m.triggerTool
+	m.mu.Unlock()
+	if trig != "" {
+		return &schema.Message{
+			Role: schema.Assistant,
+			ToolCalls: []schema.ToolCall{
+				{
+					ID:       "tc-cap-1",
+					Type:     "function",
+					Function: schema.FunctionCall{Name: trig, Arguments: `{}`},
+				},
+			},
+		}, nil
+	}
+	return schema.AssistantMessage("ok", nil), nil
+}
+
+func (m *toolCapturingMockModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	msg, err := m.Generate(ctx, input, opts...)
+	if err != nil {
+		return nil, err
+	}
+	sr, sw := schema.Pipe[*schema.Message](2)
+	go func() {
+		defer sw.Close()
+		sw.Send(msg, nil)
+	}()
+	return sr, nil
+}
+
+func (m *toolCapturingMockModel) WithTools(tools []*schema.ToolInfo) (model.ToolCallingChatModel, error) {
+	names := make([]string, len(tools))
+	for i, ti := range tools {
+		names[i] = ti.Name
+	}
+	m.mu.Lock()
+	m.seenToolSets = append(m.seenToolSets, names)
+	m.mu.Unlock()
+	return m, nil
+}
+
+func TestPerActorToolAuthorizationForbiddenAndOverridePolicy(t *testing.T) {
+	mem := NewMemoryStore()
+	mock := &toolCapturingMockModel{triggerTool: "admin_tool"}
+
+	type emptyIn struct{}
+	publicTool := NewTypedTool("public_tool", "Public read tool", func(_ context.Context, _ emptyIn) (any, error) {
+		return "pub", nil
+	})
+	adminTool := NewTypedTool("admin_tool", "Platform admin only tool", func(_ context.Context, _ emptyIn) (any, error) {
+		return "adm", nil
+	}).Writable().WithConfirm().RequireRoles("platform_admin")
+	vipTool := NewTypedTool("vip_tool", "VIP allow tool", func(_ context.Context, _ emptyIn) (any, error) {
+		return "vip", nil
+	}).Allow(func(_ context.Context, actor Actor) bool {
+		return actor.Meta["vip"] == "1"
+	})
+	secretTool := NewTypedTool("secret_tool", "Filtered via Config.ToolFilter", func(_ context.Context, _ emptyIn) (any, error) {
+		return "sec", nil
+	})
+
+	a, err := newWithEngine(Config{
+		ApprovalMode:    ApprovalModeStrict,
+		SessionStore:    mem,
+		CheckpointStore: mem,
+		AuditStore:      mem,
+		ApprovalModeOverridePolicy: func(_ context.Context, actor Actor) bool {
+			for _, r := range actor.Roles {
+				if r == "platform_admin" {
+					return true
+				}
+			}
+			return false
+		},
+		ToolFilter: func(_ context.Context, actor Actor, tl Tool) bool {
+			if tl.Name() == "secret_tool" {
+				for _, r := range actor.Roles {
+					if r == "platform_admin" {
+						return true
+					}
+				}
+				return false
+			}
+			return true
+		},
+		ActorResolver: func(_ context.Context, r *http.Request) (Actor, error) {
+			switch r.Header.Get("X-User") {
+			case "":
+				return Actor{}, ErrUnauthenticated
+			case "denied":
+				return Actor{}, ErrForbidden
+			case "member":
+				return Actor{ID: "m1", Roles: []string{"member"}}, nil
+			case "vip":
+				return Actor{ID: "v1", Roles: []string{"member"}, Meta: map[string]string{"vip": "1"}}, nil
+			case "admin":
+				return Actor{ID: "a1", Roles: []string{"platform_admin"}}, nil
+			default:
+				return Actor{}, ErrUnauthenticated
+			}
+		},
+	}, engine.NewWithModel(mock))
+	if err != nil {
+		t.Fatalf("newWithEngine failed: %v", err)
+	}
+	a.RegisterTools(publicTool, adminTool, vipTool, secretTool)
+
+	// 1. Unauthenticated -> 401; ErrForbidden -> 403.
+	recUnauth := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recUnauth, httptest.NewRequest(http.MethodGet, "/api/sessions", nil))
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated, got %d", recUnauth.Code)
+	}
+	recForbid := httptest.NewRecorder()
+	reqForbid := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+	reqForbid.Header.Set("X-User", "denied")
+	a.Handler().ServeHTTP(recForbid, reqForbid)
+	if recForbid.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for ErrForbidden, got %d", recForbid.Code)
+	}
+
+	// 2. /api/config per-actor tools + approval override flag.
+	getCfg := func(user string) string {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+		req.Header.Set("X-User", user)
+		a.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("/api/config(%s) status=%d %s", user, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+
+	cfgMember := getCfg("member")
+	if !strings.Contains(cfgMember, "public_tool") || strings.Contains(cfgMember, "admin_tool") || strings.Contains(cfgMember, "vip_tool") || strings.Contains(cfgMember, "secret_tool") {
+		t.Fatalf("unexpected tools for member: %s", cfgMember)
+	}
+	if strings.Contains(cfgMember, `"allowApprovalModeOverride":true`) {
+		t.Fatalf("member must not be allowed to override approval mode: %s", cfgMember)
+	}
+
+	cfgVIP := getCfg("vip")
+	if !strings.Contains(cfgVIP, "public_tool") || !strings.Contains(cfgVIP, "vip_tool") || strings.Contains(cfgVIP, "admin_tool") {
+		t.Fatalf("unexpected tools for vip: %s", cfgVIP)
+	}
+
+	cfgAdmin := getCfg("admin")
+	if !strings.Contains(cfgAdmin, "public_tool") || !strings.Contains(cfgAdmin, "admin_tool") || !strings.Contains(cfgAdmin, "secret_tool") || strings.Contains(cfgAdmin, "vip_tool") {
+		t.Fatalf("unexpected tools for admin: %s", cfgAdmin)
+	}
+	if !strings.Contains(cfgAdmin, `"allowApprovalModeOverride":true`) {
+		t.Fatalf("admin should be allowed to override approval mode: %s", cfgAdmin)
+	}
+
+	// 3. Programmatic Run enforces per-actor tool filtering:
+	// even if a model hallucinates admin_tool for member, Eino refuses it because it is absent from toolsNode.
+	if _, err := a.Run(context.Background(), RunInput{
+		Actor:  Actor{ID: "m1", Roles: []string{"member"}},
+		Prompt: "check",
+	}); err == nil || !strings.Contains(err.Error(), "admin_tool not found") {
+		t.Fatalf("expected hallucinated admin_tool to be blocked for member, got err=%v", err)
+	}
+	mock.mu.Lock()
+	memberToolSet := strings.Join(mock.seenToolSets[len(mock.seenToolSets)-1], ",")
+	mock.mu.Unlock()
+	if memberToolSet != "public_tool" {
+		t.Fatalf("expected only public_tool passed to LLM for member, got %q", memberToolSet)
+	}
+
+	// 4. Admin overriding approvalMode=yolo executes admin_tool without interrupt,
+	// whereas member never receives admin_tool on HTTP /api/chat and cannot override strict mode.
+	chatAdmin := `{"id":"sess-adm","approvalMode":"yolo","messages":[{"id":"u1","role":"user","parts":[{"type":"text","text":"run admin_tool"}]}]}`
+	recAdminChat := httptest.NewRecorder()
+	reqAdminChat := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(chatAdmin))
+	reqAdminChat.Header.Set("X-User", "admin")
+	a.Handler().ServeHTTP(recAdminChat, reqAdminChat)
+	if recAdminChat.Code != http.StatusOK || !strings.Contains(recAdminChat.Body.String(), `"done:adm"`) {
+		t.Fatalf("expected admin yolo override to execute admin_tool, code=%d body=%s", recAdminChat.Code, recAdminChat.Body.String())
+	}
+
+	// Switch mock to trigger confirmTool that member IS allowed to call, and confirm member stays in strict mode (interrupted despite approvalMode=yolo).
+	confirmPubTool := NewTypedTool("pub_confirm_tool", "Public confirmable tool", func(_ context.Context, _ emptyIn) (any, error) {
+		return "pub-confirmed", nil
+	}).Writable().WithConfirm()
+	a.RegisterTools(confirmPubTool)
+	mock.mu.Lock()
+	mock.triggerTool = "pub_confirm_tool"
+	mock.mu.Unlock()
+	chatMemberConfirm := `{"id":"sess-mem-strict","approvalMode":"yolo","messages":[{"id":"u1","role":"user","parts":[{"type":"text","text":"run pub_confirm_tool"}]}]}`
+	recMemStrict := httptest.NewRecorder()
+	reqMemStrict := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(chatMemberConfirm))
+	reqMemStrict.Header.Set("X-User", "member")
+	a.Handler().ServeHTTP(recMemStrict, reqMemStrict)
+	if recMemStrict.Code != http.StatusOK || !strings.Contains(recMemStrict.Body.String(), `"type":"data-interrupt"`) {
+		t.Fatalf("expected member to remain in strict mode despite approvalMode=yolo, got code=%d body=%s", recMemStrict.Code, recMemStrict.Body.String())
+	}
+	mock.mu.Lock()
+	httpMemberTools := strings.Join(mock.seenToolSets[len(mock.seenToolSets)-1], ",")
+	mock.mu.Unlock()
+	if httpMemberTools != "public_tool,pub_confirm_tool" {
+		t.Fatalf("expected HTTP /api/chat for member to pass only public_tool,pub_confirm_tool, got %q", httpMemberTools)
+	}
+}
+
+func TestConfigAuthGatingAndUnauthenticatedRedaction(t *testing.T) {
+	dir := t.TempDir()
+	wsFS := fstest.MapFS{
+		"AGENTS.md":                 &fstest.MapFile{Data: []byte("SecretPGTableTopology")},
+		".agents/skills/db/SKILL.md": &fstest.MapFile{Data: []byte("---\nname: db\ndescription: DB triage\n---\nDetails")},
+	}
+
+	resolver := func(_ context.Context, r *http.Request) (Actor, error) {
+		switch r.Header.Get("X-Token") {
+		case "ok":
+			return Actor{ID: "ops-1", Roles: []string{"admin"}}, nil
+		case "member":
+			return Actor{}, ErrForbidden
+		default:
+			return Actor{}, ErrUnauthenticated
+		}
+	}
+
+	// Case 1: RequireAuthForConfig = false -> /api/config returns 200 to unauthenticated callers
+	// but strips workspaceRoot, agentsMDPath, agentsMDPreview, uploads, tools, skills, commands.
+	aPublicCfg, err := newWithEngine(Config{
+		UI:                        UIConfig{Title: "Public Header"},
+		AllowApprovalModeOverride: true,
+		Workspace:                 WorkspaceConfig{FS: wsFS, Dir: dir},
+		Builtins:                  BuiltinsReadOnly(dir),
+		ActorResolver:             resolver,
+	}, engine.NewWithModel(&staticMockModel{reply: "ok"}))
+	if err != nil {
+		t.Fatalf("newWithEngine(public config): %v", err)
+	}
+	defer func() { _ = aPublicCfg.Close() }()
+
+	recAnon := httptest.NewRecorder()
+	aPublicCfg.Handler().ServeHTTP(recAnon, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	if recAnon.Code != http.StatusOK {
+		t.Fatalf("expected 200 for unauth /api/config, got %d", recAnon.Code)
+	}
+	anonBody := recAnon.Body.String()
+	for _, forbidden := range []string{"SecretPGTableTopology", "AGENTS.md", "read_file", `"skills":[`, `"commands":[`, `"workspaceRoot":`, `"enabled":true`, `"allowApprovalModeOverride":true`} {
+		if strings.Contains(anonBody, forbidden) {
+			t.Fatalf("unauthenticated /api/config leaked %q in %s", forbidden, anonBody)
+		}
+	}
+
+	recAuthed := httptest.NewRecorder()
+	reqAuthed := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	reqAuthed.Header.Set("X-Token", "ok")
+	aPublicCfg.Handler().ServeHTTP(recAuthed, reqAuthed)
+	if recAuthed.Code != http.StatusOK || !strings.Contains(recAuthed.Body.String(), "SecretPGTableTopology") || !strings.Contains(recAuthed.Body.String(), "read_file") {
+		t.Fatalf("authenticated /api/config missing expected metadata: %d %s", recAuthed.Code, recAuthed.Body.String())
+	}
+
+	// Case 2: RequireAuthForConfig = true -> 401 when missing, 403 when forbidden, 200 when authorized.
+	aStrictCfg, err := newWithEngine(Config{
+		RequireAuthForConfig: true,
+		Workspace:            WorkspaceConfig{FS: wsFS, Dir: dir},
+		Builtins:             BuiltinsReadOnly(dir),
+		ActorResolver:        resolver,
+	}, engine.NewWithModel(&staticMockModel{reply: "ok"}))
+	if err != nil {
+		t.Fatalf("newWithEngine(strict config): %v", err)
+	}
+	defer func() { _ = aStrictCfg.Close() }()
+
+	rec401 := httptest.NewRecorder()
+	aStrictCfg.Handler().ServeHTTP(rec401, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	if rec401.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for strict config, got %d", rec401.Code)
+	}
+
+	rec403 := httptest.NewRecorder()
+	req403 := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	req403.Header.Set("X-Token", "member")
+	aStrictCfg.Handler().ServeHTTP(rec403, req403)
+	if rec403.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for strict config, got %d", rec403.Code)
+	}
+
+	rec200 := httptest.NewRecorder()
+	req200 := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	req200.Header.Set("X-Token", "ok")
+	aStrictCfg.Handler().ServeHTTP(rec200, req200)
+	if rec200.Code != http.StatusOK || !strings.Contains(rec200.Body.String(), "SecretPGTableTopology") {
+		t.Fatalf("expected 200 for authorized strict config, got %d %s", rec200.Code, rec200.Body.String())
+	}
+}
+
+func TestProductUXAllNineScenarios(t *testing.T) {
+	wsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wsDir, "sample.txt"), []byte("line1\nKEY=GREEN_OK\n"), 0o600); err != nil {
+		t.Fatalf("seed sample.txt: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsDir, "logs"), 0o755); err != nil {
+		t.Fatalf("mkdir logs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "logs", "app.log"), []byte("INFO boot\nERROR upstream_timeout id=7\n"), 0o600); err != nil {
+		t.Fatalf("seed app.log: %v", err)
+	}
+
+	type tcSpec struct {
+		id, name, args string
+	}
+	writeMockOpenAI := func(w http.ResponseWriter, stream bool, id string, calls []tcSpec, content string) {
+		if !stream {
+			w.Header().Set("Content-Type", "application/json")
+			msg := map[string]any{"role": "assistant", "content": content}
+			finish := "stop"
+			if len(calls) > 0 {
+				finish = "tool_calls"
+				tcs := make([]map[string]any, 0, len(calls))
+				for _, tc := range calls {
+					tcs = append(tcs, map[string]any{
+						"id":       tc.id,
+						"type":     "function",
+						"function": map[string]any{"name": tc.name, "arguments": tc.args},
+					})
+				}
+				msg = map[string]any{"role": "assistant", "tool_calls": tcs}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": id, "object": "chat.completion", "created": 1733600000, "model": "ux-mock",
+				"choices": []map[string]any{{"index": 0, "finish_reason": finish, "message": msg}},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		var chunk map[string]any
+		if len(calls) > 0 {
+			tcs := make([]map[string]any, 0, len(calls))
+			for i, tc := range calls {
+				tcs = append(tcs, map[string]any{
+					"index":    i,
+					"id":       tc.id,
+					"type":     "function",
+					"function": map[string]any{"name": tc.name, "arguments": tc.args},
+				})
+			}
+			chunk = map[string]any{
+				"id": id, "object": "chat.completion.chunk", "created": 1733600000, "model": "ux-mock",
+				"choices": []map[string]any{{"index": 0, "finish_reason": "tool_calls", "delta": map[string]any{"role": "assistant", "tool_calls": tcs}}},
+			}
+		} else {
+			chunk = map[string]any{
+				"id": id, "object": "chat.completion.chunk", "created": 1733600000, "model": "ux-mock",
+				"choices": []map[string]any{{"index": 0, "finish_reason": "stop", "delta": map[string]any{"role": "assistant", "content": content}}},
+			}
+		}
+		raw, _ := json.Marshal(chunk)
+		_, _ = w.Write([]byte("data: " + string(raw) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}
+
+	var mu sync.Mutex
+	var judgeCalls int
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawBody, _ := io.ReadAll(r.Body)
+		bodyStr := string(rawBody)
+		var req struct {
+			Stream   bool `json:"stream"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(rawBody, &req)
+
+		var sysText, lastUser string
+		hasTool := false
+		for _, m := range req.Messages {
+			switch m.Role {
+			case "system":
+				if s, ok := m.Content.(string); ok {
+					sysText += s
+				}
+			case "user":
+				if s, ok := m.Content.(string); ok {
+					lastUser = s
+				}
+			case "tool":
+				hasTool = true
+			}
+		}
+
+		// Sidecar auto-approval judge
+		if strings.Contains(sysText, "security gatekeeper") {
+			mu.Lock()
+			judgeCalls++
+			mu.Unlock()
+			if strings.Contains(bodyStr, "SAFE_SHELL_OK") {
+				writeMockOpenAI(w, req.Stream, "j-ok", nil, `{"requireHuman":false,"riskLevel":"low","reason":"safe echo"}`)
+				return
+			}
+			writeMockOpenAI(w, req.Stream, "j-deny", nil, `{"requireHuman":true,"riskLevel":"high","reason":"needs human"}`)
+			return
+		}
+		// Session compactor summary
+		if strings.Contains(sysText, "conversation compactor") {
+			writeMockOpenAI(w, req.Stream, "sum-1", nil, "* Compacted UX summary cleanly.")
+			return
+		}
+
+		switch {
+		case strings.Contains(lastUser, "scenario1_readonly_cmd"):
+			if !hasTool {
+				writeMockOpenAI(w, req.Stream, "s1-calls", []tcSpec{
+					{id: "c1", name: "run_cmd", args: `{"command":"pwd"}`},
+					{id: "c2", name: "run_cmd", args: `{"command":"uname","args":["-a"]}`},
+					{id: "c3", name: "run_cmd", args: `{"command":"date"}`},
+				}, "")
+				return
+			}
+			writeMockOpenAI(w, req.Stream, "s1-done", nil, "Scenario 1 complete.")
+
+		case strings.Contains(lastUser, "scenario2_fs_search"):
+			if !hasTool {
+				writeMockOpenAI(w, req.Stream, "s2-calls", []tcSpec{
+					{id: "c2a", name: "find_files", args: `{"pattern":"*"}`},
+					{id: "c2b", name: "grep_search", args: `{"query":"upstream_timeout"}`},
+					{id: "c2c", name: "read_file", args: `{"path":"sample.txt"}`},
+					{id: "c2d", name: "tail_file", args: `{"path":"logs/app.log","lines":2}`},
+				}, "")
+				return
+			}
+			if !strings.Contains(bodyStr, "GREEN_OK") || !strings.Contains(bodyStr, "upstream_timeout") {
+				t.Errorf("Scenario 2 tool outputs missing expected workspace contents: %s", bodyStr)
+			}
+			writeMockOpenAI(w, req.Stream, "s2-done", nil, "Scenario 2 verified GREEN_OK.")
+
+		case strings.Contains(lastUser, "scenario2_extra"):
+			writeMockOpenAI(w, req.Stream, "s2-extra", nil, "Extra turn for compaction.")
+
+		case strings.Contains(lastUser, "scenario3_approve_write"):
+			if !hasTool {
+				writeMockOpenAI(w, req.Stream, "s3-call", []tcSpec{{id: "c3", name: "write_file", args: `{"path":"approved.txt","content":"WRITTEN_OK\n"}`}}, "")
+				return
+			}
+			writeMockOpenAI(w, req.Stream, "s3-done", nil, "Scenario 3 write approved and saved.")
+
+		case strings.Contains(lastUser, "scenario4_reject_delete"):
+			if !hasTool {
+				writeMockOpenAI(w, req.Stream, "s4-call", []tcSpec{{id: "c4", name: "delete_file", args: `{"path":"sample.txt"}`}}, "")
+				return
+			}
+			if !strings.Contains(bodyStr, "keep-file") {
+				t.Errorf("Scenario 4 rejection comment missing in resumed tool result: %s", bodyStr)
+			}
+			writeMockOpenAI(w, req.Stream, "s4-done", nil, "Scenario 4 delete rejected; sample.txt preserved.")
+
+		case strings.Contains(lastUser, "scenario5_safe_shell"):
+			if !hasTool {
+				writeMockOpenAI(w, req.Stream, "s5a", []tcSpec{{id: "c5a", name: "run_shell", args: `{"script":"echo SAFE_SHELL_OK"}`}}, "")
+				return
+			}
+			writeMockOpenAI(w, req.Stream, "s5a-done", nil, "Safe shell ran.")
+
+		case strings.Contains(lastUser, "scenario5_deny_shell"):
+			if !hasTool {
+				writeMockOpenAI(w, req.Stream, "s5b", []tcSpec{{id: "c5b", name: "run_shell", args: `{"script":"rm -rf /"}`}}, "")
+				return
+			}
+			if !strings.Contains(bodyStr, "blocked by security policy") {
+				t.Errorf("Scenario 5 expected denylist block error, got: %s", bodyStr)
+			}
+			writeMockOpenAI(w, req.Stream, "s5b-done", nil, "Dangerous command was blocked.")
+
+		case strings.Contains(lastUser, "scenario6_ask_form"):
+			if !hasTool {
+				writeMockOpenAI(w, req.Stream, "s6", []tcSpec{{
+					id:   "c6",
+					name: "ask_user",
+					args: `{"title":"Target Env","fields":[{"name":"env","label":"Env","type":"text","required":true}]}`,
+				}}, "")
+				return
+			}
+			if !strings.Contains(bodyStr, "prod-east") {
+				t.Errorf("Scenario 6 missing form submission value: %s", bodyStr)
+			}
+			writeMockOpenAI(w, req.Stream, "s6-done", nil, "Confirmed target env=prod-east.")
+
+		case strings.Contains(lastUser, "scenario8_upload_read"):
+			if !hasTool {
+				var uploadPath string
+				for _, m := range req.Messages {
+					if m.Role == "user" {
+						if s, ok := m.Content.(string); ok {
+							for _, tok := range strings.Fields(s) {
+								if strings.Contains(tok, ".agentkit/uploads/") {
+									uploadPath = strings.Trim(tok, "`\"',.")
+									break
+								}
+							}
+						}
+					}
+				}
+				argsJSON, _ := json.Marshal(map[string]any{"path": uploadPath, "query": "UPLOAD_SIG_88"})
+				writeMockOpenAI(w, req.Stream, "s8", []tcSpec{{id: "c8", name: "grep_search", args: string(argsJSON)}}, "")
+				return
+			}
+			if !strings.Contains(bodyStr, "UPLOAD_SIG_88") {
+				t.Errorf("Scenario 8 grep_search did not find upload marker: %s", bodyStr)
+			}
+			writeMockOpenAI(w, req.Stream, "s8-done", nil, "Analyzed upload UPLOAD_SIG_88.")
+
+		case strings.Contains(lastUser, "scenario9_slow_cancel"):
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(2 * time.Second):
+				writeMockOpenAI(w, req.Stream, "s9-slow", nil, "too slow")
+			}
+
+		case strings.Contains(lastUser, "scenario9_upstream_502"):
+			w.WriteHeader(http.StatusBadGateway)
+			return
+
+		default:
+			writeMockOpenAI(w, req.Stream, "ok", nil, "FOLLOWUP_OK")
+		}
+	}))
+	defer mockSrv.Close()
+
+	store := NewMemoryStore()
+	ag, err := New(Config{
+		Name:                      "ux-ops",
+		LLM:                       LLMConfig{BaseURL: mockSrv.URL + "/v1", APIKey: "sk-mock", Model: "ux-mock", SupportsReasoning: true, ReasoningEffort: "low"},
+		Builtins:                  BuiltinsStandard(wsDir),
+		Workspace:                 WorkspaceConfig{Dir: wsDir},
+		SessionStore:              store,
+		CheckpointStore:           store,
+		AuditStore:                store,
+		ApprovalMode:              ApprovalModeAuto,
+		AllowApprovalModeOverride: true,
+		ActorResolver: func(_ context.Context, r *http.Request) (Actor, error) {
+			if r.Header.Get("X-User") == "ops" {
+				return Actor{ID: "ops-1", Name: "Ops", Roles: []string{"platform_admin"}}, nil
+			}
+			return Actor{}, ErrUnauthenticated
+		},
+	})
+	if err != nil {
+		t.Fatalf("agentkit.New: %v", err)
+	}
+	defer func() { _ = ag.Close() }()
+	h := ag.HandlerAt("/_ops")
+
+	doJSON := func(method, p string, payload any) *httptest.ResponseRecorder {
+		var body io.Reader
+		if payload != nil {
+			raw, _ := json.Marshal(payload)
+			body = bytes.NewReader(raw)
+		}
+		req := httptest.NewRequest(method, "/_ops"+p, body)
+		req.Header.Set("X-User", "ops")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Parallel read-only run_cmd -> 0 judge calls, 3/3 distinct auto audit records
+	w1 := doJSON(http.MethodPost, "/api/chat", map[string]any{
+		"id": "ux-1", "approvalMode": "auto",
+		"messages": []map[string]any{{"id": "u1", "role": "user", "parts": []map[string]any{{"type": "text", "text": "scenario1_readonly_cmd"}}}},
+	})
+	if w1.Code != http.StatusOK || !strings.Contains(w1.Body.String(), "Scenario 1 complete.") {
+		t.Fatalf("S1 failed: %d %s", w1.Code, w1.Body.String())
+	}
+	mu.Lock()
+	if judgeCalls != 0 {
+		mu.Unlock()
+		t.Fatalf("S1 expected 0 judge calls for exempt read-only commands, got %d", judgeCalls)
+	}
+	mu.Unlock()
+	auds1, _ := store.ListAudits(context.Background(), AuditQuery{SessionID: "ux-1", Action: "approval.auto", Limit: 20})
+	if len(auds1) != 3 {
+		t.Fatalf("S1 expected 3/3 approval.auto audit logs, got %d", len(auds1))
+	}
+
+	// 2. FS search & read + extra turn for Scenario 7 compaction
+	w2 := doJSON(http.MethodPost, "/api/chat", map[string]any{
+		"id": "ux-2", "approvalMode": "auto",
+		"messages": []map[string]any{{"id": "u2", "role": "user", "parts": []map[string]any{{"type": "text", "text": "scenario2_fs_search"}}}},
+	})
+	if w2.Code != http.StatusOK || !strings.Contains(w2.Body.String(), "Scenario 2 verified GREEN_OK.") {
+		t.Fatalf("S2 failed: %d %s", w2.Code, w2.Body.String())
+	}
+	w2b := doJSON(http.MethodPost, "/api/chat", map[string]any{
+		"id": "ux-2", "approvalMode": "auto",
+		"messages": []map[string]any{
+			{"id": "u2", "role": "user", "parts": []map[string]any{{"type": "text", "text": "scenario2_fs_search"}}},
+			{"id": "u2b", "role": "user", "parts": []map[string]any{{"type": "text", "text": "scenario2_extra"}}},
+		},
+	})
+	if w2b.Code != http.StatusOK {
+		t.Fatalf("S2 extra turn failed: %d %s", w2b.Code, w2b.Body.String())
+	}
+
+	// 3. Strict HITL Approve (write_file)
+	w3 := doJSON(http.MethodPost, "/api/chat", map[string]any{
+		"id": "ux-3", "approvalMode": "strict",
+		"messages": []map[string]any{{"id": "u3", "role": "user", "parts": []map[string]any{{"type": "text", "text": "scenario3_approve_write"}}}},
+	})
+	if w3.Code != http.StatusOK || !strings.Contains(w3.Body.String(), `"type":"data-interrupt"`) {
+		t.Fatalf("S3 expected interrupt: %d %s", w3.Code, w3.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "approved.txt")); !os.IsNotExist(err) {
+		t.Fatal("S3 file must not exist before approval")
+	}
+	var s3Sess struct {
+		PendingInterrupt *struct {
+			CheckpointID string `json:"checkpointId"`
+			Requests     []struct {
+				InterruptID string `json:"interruptId"`
+			} `json:"requests"`
+		} `json:"pendingInterrupt"`
+	}
+	_ = json.Unmarshal(doJSON(http.MethodGet, "/api/sessions/ux-3", nil).Body.Bytes(), &s3Sess)
+	if s3Sess.PendingInterrupt == nil || len(s3Sess.PendingInterrupt.Requests) != 1 {
+		t.Fatalf("S3 missing pendingInterrupt on GET session")
+	}
+	w3Res := doJSON(http.MethodPost, "/api/chat/resume", map[string]any{
+		"sessionId": "ux-3", "checkpointId": s3Sess.PendingInterrupt.CheckpointID, "approvalMode": "strict",
+		"decisions": map[string]any{s3Sess.PendingInterrupt.Requests[0].InterruptID: map[string]any{"approved": true}},
+	})
+	if w3Res.Code != http.StatusOK || !strings.Contains(w3Res.Body.String(), "Scenario 3 write approved and saved.") {
+		t.Fatalf("S3 resume failed: %d %s", w3Res.Code, w3Res.Body.String())
+	}
+	if data, err := os.ReadFile(filepath.Join(wsDir, "approved.txt")); err != nil || string(data) != "WRITTEN_OK\n" {
+		t.Fatalf("S3 file content mismatch: err=%v data=%q", err, string(data))
+	}
+
+	// 4. Strict HITL Reject (delete_file)
+	doJSON(http.MethodPost, "/api/chat", map[string]any{
+		"id": "ux-4", "approvalMode": "strict",
+		"messages": []map[string]any{{"id": "u4", "role": "user", "parts": []map[string]any{{"type": "text", "text": "scenario4_reject_delete"}}}},
+	})
+	var s4Sess struct {
+		PendingInterrupt *struct {
+			CheckpointID string `json:"checkpointId"`
+			Requests     []struct {
+				InterruptID string `json:"interruptId"`
+			} `json:"requests"`
+		} `json:"pendingInterrupt"`
+	}
+	_ = json.Unmarshal(doJSON(http.MethodGet, "/api/sessions/ux-4", nil).Body.Bytes(), &s4Sess)
+	w4Res := doJSON(http.MethodPost, "/api/chat/resume", map[string]any{
+		"sessionId": "ux-4", "checkpointId": s4Sess.PendingInterrupt.CheckpointID, "approvalMode": "strict",
+		"decisions": map[string]any{s4Sess.PendingInterrupt.Requests[0].InterruptID: map[string]any{"approved": false, "comment": "keep-file"}},
+	})
+	if w4Res.Code != http.StatusOK || !strings.Contains(w4Res.Body.String(), "sample.txt preserved.") {
+		t.Fatalf("S4 reject resume failed: %d %s", w4Res.Code, w4Res.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "sample.txt")); err != nil {
+		t.Fatalf("S4 sample.txt should still exist after rejection: %v", err)
+	}
+
+	// 5. run_shell Auto judge + YOLO denylist protection
+	w5a := doJSON(http.MethodPost, "/api/chat", map[string]any{
+		"id": "ux-5a", "approvalMode": "auto",
+		"messages": []map[string]any{{"id": "u5a", "role": "user", "parts": []map[string]any{{"type": "text", "text": "scenario5_safe_shell"}}}},
+	})
+	if w5a.Code != http.StatusOK || !strings.Contains(w5a.Body.String(), "SAFE_SHELL_OK") {
+		t.Fatalf("S5 safe shell failed: %d %s", w5a.Code, w5a.Body.String())
+	}
+	w5b := doJSON(http.MethodPost, "/api/chat", map[string]any{
+		"id": "ux-5b", "approvalMode": "yolo",
+		"messages": []map[string]any{{"id": "u5b", "role": "user", "parts": []map[string]any{{"type": "text", "text": "scenario5_deny_shell"}}}},
+	})
+	if w5b.Code != http.StatusOK || !strings.Contains(w5b.Body.String(), "blocked by safety policy") {
+		t.Fatalf("S5 deny pattern failed: %d %s", w5b.Code, w5b.Body.String())
+	}
+
+	// 6. Interactive form (ask_user)
+	doJSON(http.MethodPost, "/api/chat", map[string]any{
+		"id": "ux-6", "approvalMode": "auto",
+		"messages": []map[string]any{{"id": "u6", "role": "user", "parts": []map[string]any{{"type": "text", "text": "scenario6_ask_form"}}}},
+	})
+	var s6Sess struct {
+		PendingInterrupt *struct {
+			CheckpointID string `json:"checkpointId"`
+			Requests     []struct {
+				InterruptID string `json:"interruptId"`
+				Kind        string `json:"kind"`
+			} `json:"requests"`
+		} `json:"pendingInterrupt"`
+	}
+	_ = json.Unmarshal(doJSON(http.MethodGet, "/api/sessions/ux-6", nil).Body.Bytes(), &s6Sess)
+	if s6Sess.PendingInterrupt == nil || s6Sess.PendingInterrupt.Requests[0].Kind != "form" {
+		t.Fatalf("S6 expected form interrupt")
+	}
+	w6Res := doJSON(http.MethodPost, "/api/chat/resume", map[string]any{
+		"sessionId": "ux-6", "checkpointId": s6Sess.PendingInterrupt.CheckpointID,
+		"decisions": map[string]any{s6Sess.PendingInterrupt.Requests[0].InterruptID: map[string]any{"approved": true, "formData": map[string]any{"env": "prod-east"}}},
+	})
+	if w6Res.Code != http.StatusOK || !strings.Contains(w6Res.Body.String(), "Confirmed target env=prod-east.") {
+		t.Fatalf("S6 form resume failed: %d %s", w6Res.Code, w6Res.Body.String())
+	}
+
+	// 7. Slash commands + Session list + Compact + Delete
+	if w := doJSON(http.MethodPost, "/api/commands/help", map[string]any{}); w.Code != http.StatusOK {
+		t.Fatalf("S7 /help failed: %d", w.Code)
+	}
+	if w := doJSON(http.MethodPost, "/api/commands/status", map[string]any{}); w.Code != http.StatusOK {
+		t.Fatalf("S7 /status failed: %d", w.Code)
+	}
+	if w := doJSON(http.MethodPost, "/api/sessions/ux-2/compact", map[string]any{}); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"compacted":`) {
+		t.Fatalf("S7 compact failed: %d %s", w.Code, w.Body.String())
+	}
+	if w := doJSON(http.MethodDelete, "/api/sessions/ux-1", nil); w.Code != http.StatusNoContent {
+		t.Fatalf("S7 delete expected 204, got %d", w.Code)
+	}
+
+	// 8. Upload >64 KiB + chat grep_search + /api/logs distinct audit IDs
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	_ = mw.WriteField("sessionId", "ux-8")
+	fw, _ := mw.CreateFormFile("files", "big.log")
+	_, _ = fw.Write(bytes.Repeat([]byte("INFO line\n"), 8000))
+	_, _ = fw.Write([]byte("ERROR UPLOAD_SIG_88\n"))
+	_ = mw.Close()
+	upReq := httptest.NewRequest(http.MethodPost, "/_ops/api/uploads", &mp)
+	upReq.Header.Set("X-User", "ops")
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	wUp := httptest.NewRecorder()
+	h.ServeHTTP(wUp, upReq)
+	if wUp.Code != http.StatusOK {
+		t.Fatalf("S8 upload failed: %d %s", wUp.Code, wUp.Body.String())
+	}
+	var upResp struct {
+		Attachments []struct {
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			Path      string `json:"path"`
+			MediaType string `json:"mediaType"`
+			URL       string `json:"url"`
+		} `json:"attachments"`
+	}
+	_ = json.Unmarshal(wUp.Body.Bytes(), &upResp)
+	att := upResp.Attachments[0]
+	w8 := doJSON(http.MethodPost, "/api/chat", map[string]any{
+		"id": "ux-8", "attachments": []any{att},
+		"messages": []map[string]any{{"id": "u8", "role": "user", "parts": []map[string]any{
+			{"type": "file", "mediaType": att.MediaType, "filename": att.Name, "url": att.URL},
+			{"type": "text", "text": "scenario8_upload_read"},
+		}}},
+	})
+	if w8.Code != http.StatusOK || !strings.Contains(w8.Body.String(), "UPLOAD_SIG_88") {
+		t.Fatalf("S8 upload analysis failed: %d %s", w8.Code, w8.Body.String())
+	}
+	wLogs := doJSON(http.MethodGet, "/api/logs?limit=200", nil)
+	if wLogs.Code != http.StatusOK || !strings.Contains(wLogs.Body.String(), "workspace.upload") {
+		t.Fatalf("S8 /api/logs failed: %d", wLogs.Code)
+	}
+	allAudits, _ := store.ListAudits(context.Background(), AuditQuery{Limit: 500})
+	seenIDs := make(map[string]bool, len(allAudits))
+	for _, a := range allAudits {
+		if a.ID == "" || seenIDs[a.ID] {
+			t.Fatalf("duplicate or empty audit ID detected: %q", a.ID)
+		}
+		seenIDs[a.ID] = true
+	}
+
+	// 9. Mid-stream cancel persists run.error(canceled) + follow-up + clean HTTP 502 error text
+	cancelCtx, cancelFn := context.WithCancel(context.Background())
+	req9c, _ := http.NewRequestWithContext(cancelCtx, http.MethodPost, "/_ops/api/chat",
+		strings.NewReader(`{"id":"ux-9","messages":[{"id":"u9","role":"user","parts":[{"type":"text","text":"scenario9_slow_cancel"}]}]}`))
+	req9c.Header.Set("X-User", "ops")
+	req9c.Header.Set("Content-Type", "application/json")
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancelFn()
+	}()
+	h.ServeHTTP(httptest.NewRecorder(), req9c)
+	cancelAuds, _ := store.ListAudits(context.Background(), AuditQuery{SessionID: "ux-9", Action: "run.error", Limit: 5})
+	if len(cancelAuds) == 0 || cancelAuds[0].Status != "canceled" {
+		t.Fatalf("S9 expected canceled audit persisted via WithoutCancel, got %+v", cancelAuds)
+	}
+	w9Follow := doJSON(http.MethodPost, "/api/chat", map[string]any{
+		"id": "ux-9", "messages": []map[string]any{{"id": "u9b", "role": "user", "parts": []map[string]any{{"type": "text", "text": "ping"}}}},
+	})
+	if w9Follow.Code != http.StatusOK || !strings.Contains(w9Follow.Body.String(), "FOLLOWUP_OK") {
+		t.Fatalf("S9 follow-up after cancel failed: %d %s", w9Follow.Code, w9Follow.Body.String())
+	}
+	w9Err := doJSON(http.MethodPost, "/api/chat", map[string]any{
+		"id": "ux-9-502", "messages": []map[string]any{{"id": "u9e", "role": "user", "parts": []map[string]any{{"type": "text", "text": "scenario9_upstream_502"}}}},
+	})
+	if w9Err.Code != http.StatusOK || !strings.Contains(w9Err.Body.String(), "上游模型网关暂时不可用（HTTP 502）") || strings.Contains(w9Err.Body.String(), "[NodeRunError]") {
+		t.Fatalf("S9 formatted 502 error failed: %d %s", w9Err.Code, w9Err.Body.String())
 	}
 }

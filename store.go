@@ -345,7 +345,7 @@ func (m *MemoryStore) AppendAudit(_ context.Context, event AuditEvent) error {
 		event.Timestamp = time.Now().UTC()
 	}
 	if event.ID == "" {
-		event.ID = fmt.Sprintf("aud-%d", time.Now().UnixNano())
+		event.ID = nextAuditID()
 	}
 	if event.DurationMs == 0 && event.Duration > 0 {
 		event.DurationMs = event.Duration.Milliseconds()
@@ -906,7 +906,7 @@ func (s *SQLStore) AppendAudit(ctx context.Context, event AuditEvent) error {
 	}
 	id := event.ID
 	if id == "" {
-		id = fmt.Sprintf("aud-%d", time.Now().UnixNano())
+		id = nextAuditID()
 	}
 	durMs := event.DurationMs
 	if durMs == 0 && event.Duration > 0 {

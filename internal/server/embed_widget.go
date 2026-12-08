@@ -57,14 +57,16 @@ const embedWidgetJS = `(function (global) {
       targetOrigin = new URL(rawBase + "/", global.location.href).origin;
     } catch (_) {}
 
+    var defaultLayout = opts && opts._inline ? "console" : "compact";
+    var defaultSidebar = opts && typeof opts.sidebarOpen === "boolean" ? opts.sidebarOpen : Boolean(opts && opts._inline);
     var state = {
       token: opts && opts.token ? opts.token : null,
       theme: opts && opts.theme ? opts.theme : undefined,
       cssVars: opts && opts.cssVars ? opts.cssVars : undefined,
       customCSS: opts && opts.customCSS ? opts.customCSS : undefined,
       context: opts && opts.context ? opts.context : undefined,
-      layout: opts && opts.layout ? opts.layout : "compact",
-      sidebarOpen: opts && typeof opts.sidebarOpen === "boolean" ? opts.sidebarOpen : false
+      layout: opts && opts.layout ? opts.layout : defaultLayout,
+      sidebarOpen: defaultSidebar
     };
 
     var iframe = document.createElement("iframe");
@@ -75,6 +77,10 @@ const embedWidgetJS = `(function (global) {
     if (state.theme === "dark" || state.theme === "light") {
       qs.set("theme", state.theme);
     }
+    if (state.layout) {
+      qs.set("layout", state.layout);
+    }
+    qs.set("sidebar", state.sidebarOpen ? "1" : "0");
     iframe.src = rawBase + "/?" + qs.toString();
     mountEl.appendChild(iframe);
 
@@ -106,6 +112,10 @@ const embedWidgetJS = `(function (global) {
         sendInit();
       } else if (msg.type === "agentkit:action" && opts && typeof opts.onAction === "function") {
         opts.onAction(msg.action, msg.payload);
+      } else if (msg.type === "agentkit:unauthorized" && opts && typeof opts.onUnauthorized === "function") {
+        opts.onUnauthorized(msg.payload);
+      } else if (msg.type === "agentkit:forbidden" && opts && typeof opts.onForbidden === "function") {
+        opts.onForbidden(msg.payload);
       }
     }
     global.addEventListener("message", onMessage);
@@ -144,6 +154,9 @@ const embedWidgetJS = `(function (global) {
           });
         }
       },
+      resetSession: function () {
+        if (ready) postToFrame({ type: "agentkit:reset" });
+      },
       destroy: function () {
         global.removeEventListener("message", onMessage);
         if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
@@ -157,7 +170,25 @@ const embedWidgetJS = `(function (global) {
     if (!el) {
       throw new Error("AgentKit.mountInline: target container not found");
     }
-    return createFrameController(el, opts || {});
+    var inlineOpts = {};
+    if (opts && typeof opts === "object") {
+      for (var k in opts) {
+        if (Object.prototype.hasOwnProperty.call(opts, k)) {
+          inlineOpts[k] = opts[k];
+        }
+      }
+    }
+    inlineOpts._inline = true;
+    return createFrameController(el, inlineOpts);
+  }
+
+  function appendDotAndLabel(parent, label) {
+    var dot = document.createElement("span");
+    dot.className = "akw-dot";
+    var span = document.createElement("span");
+    span.textContent = label;
+    parent.appendChild(dot);
+    parent.appendChild(span);
   }
 
   function mountDrawer(opts) {
@@ -165,10 +196,14 @@ const embedWidgetJS = `(function (global) {
     injectStyles();
 
     var isLeft = opts.position === "left";
-    var trigger = document.createElement("button");
-    trigger.type = "button";
-    trigger.className = "akw-trigger" + (isLeft ? " is-left" : "");
-    trigger.innerHTML = "<span class=\"akw-dot\"></span><span>" + (opts.buttonLabel || "Ops Copilot") + "</span>";
+    var hideTrigger = Boolean(opts.hideTrigger);
+    var trigger = null;
+    if (!hideTrigger) {
+      trigger = document.createElement("button");
+      trigger.type = "button";
+      trigger.className = "akw-trigger" + (isLeft ? " is-left" : "");
+      appendDotAndLabel(trigger, opts.buttonLabel || "Ops Copilot");
+    }
 
     var backdrop = document.createElement("div");
     backdrop.className = "akw-backdrop";
@@ -183,7 +218,7 @@ const embedWidgetJS = `(function (global) {
     bar.className = "akw-drawer-bar";
     var titleEl = document.createElement("span");
     titleEl.className = "akw-drawer-title";
-    titleEl.innerHTML = "<span class=\"akw-dot\"></span><span>" + (opts.title || "AgentKit Copilot") + "</span>";
+    appendDotAndLabel(titleEl, opts.title || "AgentKit Copilot");
     var closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "akw-close-btn";
@@ -197,19 +232,25 @@ const embedWidgetJS = `(function (global) {
 
     document.body.appendChild(backdrop);
     document.body.appendChild(drawer);
-    document.body.appendChild(trigger);
+    if (trigger) {
+      document.body.appendChild(trigger);
+    }
 
     var isOpen = Boolean(opts.defaultOpen);
     function syncOpen() {
       drawer.classList.toggle("is-open", isOpen);
       backdrop.classList.toggle("is-open", isOpen);
-      trigger.classList.toggle("is-hidden", isOpen);
+      if (trigger) {
+        trigger.classList.toggle("is-hidden", isOpen);
+      }
     }
     function open() { isOpen = true; syncOpen(); }
     function close() { isOpen = false; syncOpen(); }
     function toggle() { isOpen = !isOpen; syncOpen(); }
 
-    trigger.addEventListener("click", open);
+    if (trigger) {
+      trigger.addEventListener("click", open);
+    }
     closeBtn.addEventListener("click", close);
     if (opts.closeOnBackdrop !== false) {
       backdrop.addEventListener("click", close);
@@ -232,10 +273,11 @@ const embedWidgetJS = `(function (global) {
       setTheme: frameCtrl.setTheme,
       setContext: frameCtrl.setContext,
       setLayout: frameCtrl.setLayout,
+      resetSession: frameCtrl.resetSession,
       destroy: function () {
         global.removeEventListener("keydown", onKeyDown);
         frameCtrl.destroy();
-        if (trigger.parentNode) trigger.parentNode.removeChild(trigger);
+        if (trigger && trigger.parentNode) trigger.parentNode.removeChild(trigger);
         if (drawer.parentNode) drawer.parentNode.removeChild(drawer);
         if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
       }

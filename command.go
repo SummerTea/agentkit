@@ -64,7 +64,7 @@ func defaultSlashCommands(a *Agent) []SlashCommand {
 			Kind:        CommandKindAction,
 			Handler: func(ctx context.Context, req CommandRequest) (CommandResult, error) {
 				cmds := a.listVisibleCommands(ctx, req.Actor)
-				tools := a.snapshotTools()
+				tools := a.snapshotToolsForActor(ctx, req.Actor)
 				skills := a.snapshotSkills()
 
 				var sb strings.Builder
@@ -111,12 +111,13 @@ func defaultSlashCommands(a *Agent) []SlashCommand {
 			Category:    "基础指令",
 			Description: "查看当前模型、上下文窗口、存储与会话状态",
 			Kind:        CommandKindAction,
-			Handler: func(_ context.Context, req CommandRequest) (CommandResult, error) {
+			Handler: func(ctx context.Context, req CommandRequest) (CommandResult, error) {
 				a.mu.RLock()
 				cfg := a.cfg
-				toolCount := len(a.tools)
-				cmdCount := len(a.commands)
 				a.mu.RUnlock()
+
+				toolCount := len(a.snapshotToolsForActor(ctx, req.Actor))
+				cmdCount := len(a.listVisibleCommands(ctx, req.Actor))
 
 				skillCount := len(a.snapshotSkills())
 				storeLabel := "MemoryStore (内存)"

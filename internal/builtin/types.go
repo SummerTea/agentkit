@@ -45,12 +45,13 @@ type MultimodalToolSpec interface {
 
 // FuncTool is a standard implementation of ToolSpec backed by a Go function.
 type FuncTool struct {
-	ToolName     string
-	ToolDesc     string
-	Schema       json.RawMessage
-	IsReadOnly   bool
-	NeedsConfirm bool
-	Handler      func(ctx context.Context, args json.RawMessage) (string, error)
+	ToolName          string
+	ToolDesc          string
+	Schema            json.RawMessage
+	IsReadOnly        bool
+	NeedsConfirm      bool
+	AutoApproveExempt func(args json.RawMessage) (bool, string)
+	Handler           func(ctx context.Context, args json.RawMessage) (string, error)
 }
 
 func (f *FuncTool) Name() string                      { return f.ToolName }
@@ -58,6 +59,15 @@ func (f *FuncTool) Description() string               { return f.ToolDesc }
 func (f *FuncTool) ParametersSchema() json.RawMessage { return f.Schema }
 func (f *FuncTool) ReadOnly() bool                    { return f.IsReadOnly }
 func (f *FuncTool) RequireConfirm() bool              { return f.NeedsConfirm }
+
+// ExemptAutoApproval checks whether a specific call's arguments statically qualify for
+// bypassing the sidecar LLM judge in ApprovalModeAuto.
+func (f *FuncTool) ExemptAutoApproval(args json.RawMessage) (bool, string) {
+	if f.AutoApproveExempt == nil {
+		return false, ""
+	}
+	return f.AutoApproveExempt(args)
+}
 
 func (f *FuncTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
 	if f.Handler == nil {

@@ -76,17 +76,25 @@ func AskUserTool() FormTool {
 	return builtin.AskUserTool()
 }
 
+// ToolAuthorizer is an optional interface that a Tool can implement to restrict visibility
+// and execution to authorized Actors.
+type ToolAuthorizer interface {
+	Allowed(ctx context.Context, actor Actor) bool
+}
+
 // ToolFunc is a function signature for executing a tool.
 type ToolFunc func(ctx context.Context, args json.RawMessage) (string, error)
 
 // FuncTool is a convenience implementation of Tool backed by a Go function.
 type FuncTool struct {
-	ToolName     string
-	ToolDesc     string
-	Schema       json.RawMessage
-	IsReadOnly   bool
-	NeedsConfirm bool
-	Handler      ToolFunc
+	ToolName      string
+	ToolDesc      string
+	Schema        json.RawMessage
+	IsReadOnly    bool
+	NeedsConfirm  bool
+	RequiredRoles []string
+	AllowFunc     func(ctx context.Context, actor Actor) bool
+	Handler       ToolFunc
 }
 
 // NewFuncTool constructs a read-only FuncTool with the given name, description, JSON schema, and handler.
@@ -136,6 +144,49 @@ func (f *FuncTool) WithoutConfirm() *FuncTool {
 		f.NeedsConfirm = false
 	}
 	return f
+}
+
+// RequireRoles restricts this tool to Actors holding at least one of the listed roles (case-insensitive).
+func (f *FuncTool) RequireRoles(roles ...string) *FuncTool {
+	if f != nil {
+		var cleaned []string
+		for _, r := range roles {
+			if tr := strings.TrimSpace(r); tr != "" {
+				cleaned = append(cleaned, tr)
+			}
+		}
+		f.RequiredRoles = cleaned
+	}
+	return f
+}
+
+// Allow attaches a custom per-actor authorization predicate to this tool.
+func (f *FuncTool) Allow(fn func(ctx context.Context, actor Actor) bool) *FuncTool {
+	if f != nil {
+		f.AllowFunc = fn
+	}
+	return f
+}
+
+// Allowed implements ToolAuthorizer, checking AllowFunc and RequiredRoles against actor.
+func (f *FuncTool) Allowed(ctx context.Context, actor Actor) bool {
+	if f == nil {
+		return false
+	}
+	if f.AllowFunc != nil && !f.AllowFunc(ctx, actor) {
+		return false
+	}
+	if len(f.RequiredRoles) == 0 {
+		return true
+	}
+	for _, need := range f.RequiredRoles {
+		for _, have := range actor.Roles {
+			if strings.EqualFold(strings.TrimSpace(have), need) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // NewMutationTool constructs a typed mutating *FuncTool that defaults to ReadOnly=false and RequireConfirm=true.

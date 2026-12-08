@@ -22,7 +22,7 @@ const (
 	// DefaultLLMTimeout is the default HTTP timeout for LLM calls.
 	DefaultLLMTimeout = 120 * time.Second
 	// DefaultJudgeTimeout is the default timeout for the sidecar ApprovalModeAuto judge call.
-	DefaultJudgeTimeout = 15 * time.Second
+	DefaultJudgeTimeout = 30 * time.Second
 	// DefaultMaxConcurrentRunsPerActor caps simultaneous in-flight runs per authenticated actor.
 	DefaultMaxConcurrentRunsPerActor = 4
 	// DefaultRateLimitPerMinute caps chat run requests per minute per authenticated actor.
@@ -77,7 +77,16 @@ type Config struct {
 
 	// ActorResolver authenticates every API request.
 	// Security default is fail-closed: if nil or returning an error, API requests are rejected with 401.
+	// Returning ErrForbidden rejects the authenticated caller with 403 Forbidden.
 	ActorResolver ActorResolver
+	// RequireAuthForConfig enforces ActorResolver authentication on GET /api/config as well.
+	// Even when false, unauthenticated callers never receive tools, skills, uploads, or workspace metadata.
+	RequireAuthForConfig bool
+	// ToolFilter optionally restricts which registered tools are visible and executable for each Actor.
+	ToolFilter func(ctx context.Context, actor Actor, t Tool) bool
+	// ApprovalModeOverridePolicy optionally governs per-actor approval mode override permission.
+	// When nil, AllowApprovalModeOverride is used globally.
+	ApprovalModeOverridePolicy func(ctx context.Context, actor Actor) bool
 	// Redactor sanitizes tool outputs before they reach the LLM or SessionStore.
 	// If nil, DefaultRedactor() is applied automatically.
 	Redactor Redactor

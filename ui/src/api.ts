@@ -229,6 +229,33 @@ export interface CompactResponse {
 export interface SessionsResult {
   sessions: SessionSummary[];
   unauthenticated: boolean;
+  authStatus?: 401 | 403;
+}
+
+export class APIError extends Error {
+  status: number;
+  body?: unknown;
+
+  constructor(message: string, status: number, body?: unknown) {
+    super(message);
+    this.name = "APIError";
+    this.status = status;
+    this.body = body;
+  }
+}
+
+async function throwAPIError(res: Response, fallbackMessage: string): Promise<never> {
+  let errText = `${fallbackMessage} (${res.status})`;
+  let body: unknown;
+  try {
+    body = await res.json();
+    if (body && typeof body === "object" && "error" in body && typeof (body as { error?: unknown }).error === "string") {
+      errText = (body as { error: string }).error;
+    }
+  } catch {
+    // ignore non-JSON body
+  }
+  throw new APIError(errText, res.status, body);
 }
 
 function authHeaders(token: string | null): Record<string, string> {
@@ -252,7 +279,7 @@ export async function fetchConfig(
     headers: authHeaders(token),
   });
   if (!res.ok) {
-    throw new Error(`Failed to load config (${res.status})`);
+    await throwAPIError(res, "Failed to load config");
   }
   return res.json();
 }
@@ -262,11 +289,11 @@ export async function fetchSessions(token: string | null): Promise<SessionsResul
     credentials: "same-origin",
     headers: authHeaders(token),
   });
-  if (res.status === 401) {
-    return { sessions: [], unauthenticated: true };
+  if (res.status === 401 || res.status === 403) {
+    return { sessions: [], unauthenticated: true, authStatus: res.status };
   }
   if (!res.ok) {
-    throw new Error(`Failed to load sessions (${res.status})`);
+    await throwAPIError(res, "Failed to load sessions");
   }
   const data = await res.json();
   return { sessions: Array.isArray(data) ? data : [], unauthenticated: false };
@@ -281,7 +308,7 @@ export async function fetchSessionDetail(
     headers: authHeaders(token),
   });
   if (!res.ok) {
-    throw new Error(`Failed to load session (${res.status})`);
+    await throwAPIError(res, "Failed to load session");
   }
   return res.json();
 }
@@ -296,14 +323,7 @@ export async function compactSessionById(
     headers: authHeaders(token),
   });
   if (!res.ok) {
-    let errText = `压缩失败 (${res.status})`;
-    try {
-      const data = await res.json();
-      if (data?.error) errText = data.error;
-    } catch {
-      // ignore
-    }
-    throw new Error(errText);
+    await throwAPIError(res, "压缩失败");
   }
   return res.json();
 }
@@ -315,7 +335,7 @@ export async function deleteSessionById(id: string, token: string | null): Promi
     headers: authHeaders(token),
   });
   if (!res.ok && res.status !== 204) {
-    throw new Error(`Failed to delete session (${res.status})`);
+    await throwAPIError(res, "Failed to delete session");
   }
 }
 
@@ -346,14 +366,7 @@ export async function uploadAttachments(
     body: form,
   });
   if (!res.ok) {
-    let errText = `附件上传失败 (${res.status})`;
-    try {
-      const data = await res.json();
-      if (data?.error) errText = data.error;
-    } catch {
-      // ignore
-    }
-    throw new Error(errText);
+    await throwAPIError(res, "附件上传失败");
   }
   const data = await res.json();
   return Array.isArray(data?.attachments) ? data.attachments : [];
@@ -368,7 +381,7 @@ export async function deleteAttachment(relPath: string, token: string | null): P
     headers: authHeaders(token),
   });
   if (!res.ok && res.status !== 204 && res.status !== 404) {
-    throw new Error(`Failed to delete attachment (${res.status})`);
+    await throwAPIError(res, "Failed to delete attachment");
   }
 }
 
@@ -387,14 +400,7 @@ export async function executeCommand(
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    let errText = `指令执行失败 (${res.status})`;
-    try {
-      const data = await res.json();
-      if (data?.error) errText = data.error;
-    } catch {
-      // ignore
-    }
-    throw new Error(errText);
+    await throwAPIError(res, "指令执行失败");
   }
   return res.json();
 }
@@ -414,14 +420,7 @@ export async function fetchAuditLogs(
     headers: authHeaders(token),
   });
   if (!res.ok) {
-    let errText = `日志加载失败 (${res.status})`;
-    try {
-      const data = await res.json();
-      if (data?.error) errText = data.error;
-    } catch {
-      // ignore
-    }
-    throw new Error(errText);
+    await throwAPIError(res, "日志加载失败");
   }
   const data = await res.json();
   return Array.isArray(data) ? data : [];
@@ -445,6 +444,7 @@ export async function streamResume(
   token: string | null,
   onChunk: (chunk: ResumeStreamChunk) => void,
   signal?: AbortSignal,
+  onOpen?: () => void,
 ): Promise<void> {
   const res = await fetch("./api/chat/resume", {
     method: "POST",
@@ -457,15 +457,9 @@ export async function streamResume(
     signal,
   });
   if (!res.ok) {
-    let errText = `恢复执行失败 (${res.status})`;
-    try {
-      const data = await res.json();
-      if (data?.error) errText = data.error;
-    } catch {
-      // ignore
-    }
-    throw new Error(errText);
+    await throwAPIError(res, "恢复执行失败");
   }
+  onOpen?.();
   if (!res.body) {
     return;
   }
