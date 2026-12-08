@@ -17,6 +17,7 @@ const (
 	EventToolCallResult     = "TOOL_CALL_RESULT"
 	EventRunFinished        = "RUN_FINISHED"
 	EventRunError           = "RUN_ERROR"
+	EventCustom             = "CUSTOM"
 )
 
 // RunAgentInput represents the AG-UI HTTP POST request payload.
@@ -147,10 +148,26 @@ type ToolCallResultEvent struct {
 	Role       string `json:"role,omitempty"`
 }
 
+type ContextUsage struct {
+	PromptTokens     int     `json:"promptTokens,omitempty"`
+	CompletionTokens int     `json:"completionTokens,omitempty"`
+	TotalTokens      int     `json:"totalTokens"`
+	MaxContextTokens int     `json:"maxContextTokens"`
+	Percent          float64 `json:"percent"`
+	Source           string  `json:"source,omitempty"` // "model" or "estimated"
+}
+
 type RunFinishedEvent struct {
-	Type     string `json:"type"`
-	ThreadID string `json:"threadId"`
-	RunID    string `json:"runId"`
+	Type     string        `json:"type"`
+	ThreadID string        `json:"threadId"`
+	RunID    string        `json:"runId"`
+	Usage    *ContextUsage `json:"usage,omitempty"`
+}
+
+type CustomEvent struct {
+	Type  string `json:"type"`
+	Name  string `json:"name"`
+	Value any    `json:"value,omitempty"`
 }
 
 type RunErrorEvent struct {

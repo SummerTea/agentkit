@@ -57,6 +57,7 @@ func truncateTitle(s string) string {
 type SessionStore interface {
 	GetSession(ctx context.Context, sessionID string) (*Session, bool, error)
 	AppendMessages(ctx context.Context, sessionID, actorID string, msgs ...StoredMessage) error
+	ReplaceMessages(ctx context.Context, sessionID, actorID string, msgs ...StoredMessage) error
 	ListSessions(ctx context.Context, actorID string) ([]*Session, error)
 	DeleteSession(ctx context.Context, sessionID, actorID string) error
 	Close() error
@@ -121,6 +122,38 @@ func (m *MemoryStore) AppendMessages(_ context.Context, sessionID, actorID strin
 		}
 		s.Messages = append(s.Messages, msg)
 	}
+	s.UpdatedAt = now
+	return nil
+}
+
+func (m *MemoryStore) ReplaceMessages(_ context.Context, sessionID, actorID string, msgs ...StoredMessage) error {
+	if sessionID == "" {
+		return errors.New("agentkit: sessionID is required")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := time.Now().UTC()
+	s, ok := m.sessions[sessionID]
+	if ok && actorID != "" && s.ActorID != actorID {
+		return ErrForbidden
+	}
+	if !ok {
+		s = &Session{
+			ID:        sessionID,
+			ActorID:   actorID,
+			CreatedAt: now,
+		}
+		m.sessions[sessionID] = s
+	}
+	replaced := make([]StoredMessage, len(msgs))
+	for i, msg := range msgs {
+		if msg.CreatedAt.IsZero() {
+			msg.CreatedAt = now
+		}
+		replaced[i] = msg
+	}
+	s.Messages = replaced
 	s.UpdatedAt = now
 	return nil
 }
@@ -367,6 +400,71 @@ func (s *SQLStore) AppendMessages(ctx context.Context, sessionID, actorID string
 		ts := msg.CreatedAt
 		if ts.IsZero() {
 			ts = now
+		}
+		if _, err := tx.ExecContext(ctx, insertMsg, id, sessionID, msg.Role, msg.Content, msg.ToolCallID, msg.ToolName, ts); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *SQLStore) ReplaceMessages(ctx context.Context, sessionID, actorID string, msgs ...StoredMessage) error {
+	if sessionID == "" {
+		return errors.New("agentkit: sessionID is required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC()
+	var owner string
+	err = tx.QueryRowContext(
+		ctx,
+		s.rebind(fmt.Sprintf(`SELECT actor_id FROM %ssessions WHERE id = ?`, s.tablePrefix)),
+		sessionID,
+	).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err := tx.ExecContext(
+			ctx,
+			s.rebind(fmt.Sprintf(`INSERT INTO %ssessions (id, actor_id, created_at, updated_at) VALUES (?, ?, ?, ?)`, s.tablePrefix)),
+			sessionID, actorID, now, now,
+		); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else {
+		if actorID != "" && owner != actorID {
+			return ErrForbidden
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			s.rebind(fmt.Sprintf(`UPDATE %ssessions SET updated_at = ? WHERE id = ?`, s.tablePrefix)),
+			now, sessionID,
+		); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		s.rebind(fmt.Sprintf(`DELETE FROM %smessages WHERE session_id = ?`, s.tablePrefix)),
+		sessionID,
+	); err != nil {
+		return err
+	}
+
+	insertMsg := s.rebind(fmt.Sprintf(`INSERT INTO %smessages (id, session_id, role, content, tool_call_id, tool_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, s.tablePrefix))
+	for i, msg := range msgs {
+		id := msg.ID
+		if id == "" {
+			id = fmt.Sprintf("%s-c-%d-%d", sessionID, now.UnixNano(), i)
+		}
+		ts := msg.CreatedAt
+		if ts.IsZero() {
+			ts = now.Add(time.Duration(i) * time.Millisecond)
 		}
 		if _, err := tx.ExecContext(ctx, insertMsg, id, sessionID, msg.Role, msg.Content, msg.ToolCallID, msg.ToolName, ts); err != nil {
 			return err

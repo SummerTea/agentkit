@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"agentkit"
+	exectools "agentkit/tools/exec"
+	fstools "agentkit/tools/fs"
 	runtimetools "agentkit/tools/runtime"
 
 	_ "github.com/lib/pq"
@@ -23,6 +25,7 @@ func main() {
 	modelName := envOrDefault("AGENTKIT_LLM_MODEL", "gpt-4o-mini")
 	demoToken := envOrDefault("AGENTKIT_DEMO_TOKEN", "demo-token-123")
 	listenAddr := envOrDefault("AGENTKIT_ADDR", ":8080")
+	workspaceDir := envOrDefault("AGENTKIT_WORKSPACE_DIR", ".")
 	pgDSN := strings.TrimSpace(os.Getenv("AGENTKIT_PG_DSN"))
 
 	var sessionStore agentkit.SessionStore
@@ -58,8 +61,11 @@ func main() {
 	}
 
 	agent, err := agentkit.New(agentkit.Config{
-		Name:        "ops-copilot",
-		Description: "Demo embedded operations assistant",
+		Name:                 "ops-copilot",
+		Description:          "Turnkey embedded operations & workspace assistant",
+		WorkspaceDir:         workspaceDir,
+		MaxContextTokens:     256000,
+		AutoCompactThreshold: 0.85,
 		LLM: agentkit.LLMConfig{
 			BaseURL: baseURL,
 			APIKey:  apiKey,
@@ -67,18 +73,17 @@ func main() {
 		},
 		UI: agentkit.UIConfig{
 			Title:   "AgentKit Ops Copilot",
-			Welcome: "可以排查 Go 运行时指标、查询业务服务状态或查看近期告警。",
+			Welcome: "开箱即用的嵌入式 Agent 样板：支持运行时诊断、工作区文件检索、受限命令执行、Skills / AGENTS.md 与 256k 自动压缩。",
 			Suggestions: []string{
-				"检查当前 Go 运行时内存和 goroutine 数量",
-				"查询 payments 服务的当前状态和延迟",
-				"查看最近有哪些严重告警，并给出排查建议",
+				"/go-diagnostics 检查当前服务健康和仓库状态",
+				"列出当前工程根目录结构，并读取 go.mod 的核心依赖",
+				"查询 payments 服务的当前状态和近期严重告警",
 			},
 		},
 		PromptProvider: agentkit.DefaultPromptProvider(
-			"You are an embedded operations assistant. Always call registered tools to gather live facts before answering runtime, service, or alert questions. Reply concisely in the user's language.",
+			"You are an embedded operations and engineering assistant. Always call registered tools to gather live facts before answering runtime, codebase, service, or alert questions. Reply concisely in the user's language.",
 		),
 		ActorResolver: func(_ context.Context, r *http.Request) (agentkit.Actor, error) {
-			// Accept either Bearer token (from iframe postMessage) or demo cookie (same-origin standalone).
 			if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
 				if strings.TrimPrefix(auth, "Bearer ") == demoToken {
 					return agentkit.Actor{ID: "operator-1", Name: "Demo Operator", Roles: []string{"sre"}}, nil
@@ -95,16 +100,18 @@ func main() {
 			log.Printf("[audit] action=%s actor=%s tool=%s status=%s dur=%s err=%q",
 				ev.Action, ev.Actor.ID, ev.ToolName, ev.Status, ev.Duration, ev.Err)
 		},
-		MaxSteps:           6,
-		ToolTimeout:        10 * time.Second,
-		MaxToolOutputBytes: 16 * 1024,
+		MaxSteps:           8,
+		ToolTimeout:        12 * time.Second,
+		MaxToolOutputBytes: 24 * 1024,
 	})
 	if err != nil {
 		log.Fatalf("init agentkit: %v", err)
 	}
 
-	// Register built-in Go runtime diagnostic tools + sample domain tools.
+	// Register turnkey built-in toolkits: runtime diagnostics + sandboxed fs + allowlisted run_cmd + domain tools.
 	agent.RegisterTools(runtimetools.All()...)
+	agent.RegisterTools(fstools.ReadOnlyTools(workspaceDir)...)
+	agent.RegisterTools(exectools.ReadOnlyCmdTool(workspaceDir))
 	agent.RegisterTools(
 		agentkit.NewFuncTool(
 			"query_service_status",
@@ -170,12 +177,10 @@ func main() {
 
 	mux := http.NewServeMux()
 
-	// Mount AgentKit under /_agent (both /_agent and /_agent/ work cleanly).
 	agentHandler := http.StripPrefix("/_agent", agent.Handler())
 	mux.Handle("/_agent", agentHandler)
 	mux.Handle("/_agent/", agentHandler)
 
-	// Convenience login endpoint that sets a same-origin cookie for standalone demo browsing.
 	mux.HandleFunc("/login-demo", func(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{
 			Name:     "agentkit_demo_auth",
@@ -187,10 +192,8 @@ func main() {
 		http.Redirect(w, r, "/_agent/", http.StatusFound)
 	})
 
-	// Serve the iframe host demo page on the same origin.
 	mux.Handle("/iframe-host/", http.StripPrefix("/iframe-host/", http.FileServer(http.Dir("examples/iframe-host"))))
 
-	// Root landing page for quick navigation.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -198,27 +201,22 @@ func main() {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		fmt.Fprintf(w, `<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>AgentKit Integration Demo</title>
-<style>body{font-family:-apple-system,sans-serif;max-width:640px;margin:48px auto;padding:0 20px;line-height:1.7;color:#0f172a}
+<html lang="zh-CN"><head><meta charset="utf-8"><title>AgentKit Turnkey Demo</title>
+<style>body{font-family:-apple-system,sans-serif;max-width:680px;margin:48px auto;padding:0 20px;line-height:1.7;color:#0f172a}
 a{color:#2563eb;font-weight:600}code{background:#f1f5f9;padding:2px 6px;border-radius:6px}</style></head>
 <body>
-<h1>AgentKit 集成演示</h1>
-<p>当前存储模式：<code>%s</code>，模型：<code>%s</code></p>
+<h1>AgentKit 开箱即用样板工程</h1>
+<p>存储：<code>%s</code> · 模型：<code>%s</code> · 工作区：<code>%s</code> · 上下文上限：<code>256k (>85%% 自动压缩)</code></p>
 <ul>
   <li><a href="/login-demo">独立页直开（自动写入同源 Cookie 并跳转 /_agent/）</a></li>
   <li><a href="/iframe-host/">iframe 嵌入宿主演示（postMessage 动态推送 Bearer Token / 主题 / PageContext）</a></li>
-  <li><a href="/_agent/api/config">查看 UI 配置接口 (/_agent/api/config)</a></li>
+  <li><a href="/_agent/api/config">查看配置、已绑定工具与 Skills 清单 (/_agent/api/config)</a></li>
   <li><a href="/_agent/api/health">健康检查 (/_agent/api/health)</a></li>
 </ul>
-</body></html>`, storeMode, modelName)
+</body></html>`, storeMode, modelName, workspaceDir)
 	})
 
-	fmt.Printf("AgentKit demo listening on %s (store=%s, model=%s)\n", listenAddr, storeMode, modelName)
-	fmt.Printf("  Landing page:                 http://localhost%s/\n", listenAddr)
-	fmt.Printf("  Standalone UI (cookie login): http://localhost%s/login-demo\n", listenAddr)
-	fmt.Printf("  Standalone UI (direct):       http://localhost%s/_agent/\n", listenAddr)
-	fmt.Printf("  Iframe host demo:             http://localhost%s/iframe-host/\n", listenAddr)
-
+	fmt.Printf("AgentKit demo listening on %s (store=%s, model=%s, workspace=%s)\n", listenAddr, storeMode, modelName, workspaceDir)
 	log.Fatal(http.ListenAndServe(listenAddr, mux))
 }
 

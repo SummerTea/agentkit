@@ -5,12 +5,33 @@ export interface ToolSummary {
   requireConfirm: boolean;
 }
 
+export interface SkillSummary {
+  name: string;
+  description: string;
+  path: string;
+  references?: string[];
+}
+
+export interface ContextUsage {
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens: number;
+  maxContextTokens: number;
+  percent: number;
+  source?: string;
+}
+
 export interface UIConfig {
   title: string;
   welcome: string;
   suggestions?: string[];
   disableUI?: boolean;
+  maxContextTokens?: number;
+  autoCompactThreshold?: number;
+  agentsMDPath?: string;
+  agentsMDPreview?: string;
   tools?: ToolSummary[];
+  skills?: SkillSummary[];
 }
 
 export interface StoredMessage {
@@ -29,6 +50,14 @@ export interface SessionSummary {
   createdAt: string;
   updatedAt: string;
   messages?: StoredMessage[];
+  contextUsage?: ContextUsage;
+}
+
+export interface CompactResponse {
+  compacted: boolean;
+  beforeTokens: number;
+  afterTokens: number;
+  session: SessionSummary;
 }
 
 export interface ToolCallItem {
@@ -61,6 +90,9 @@ export interface AgUiEvent {
   content?: string;
   message?: string;
   code?: string;
+  usage?: ContextUsage;
+  name?: string;
+  value?: Record<string, unknown>;
 }
 
 function authHeaders(token: string | null): Record<string, string> {
@@ -111,6 +143,28 @@ export async function fetchSessionDetail(
   return res.json();
 }
 
+export async function compactSessionById(
+  id: string,
+  token: string | null,
+): Promise<CompactResponse> {
+  const res = await fetch(`./api/sessions/${encodeURIComponent(id)}/compact`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: authHeaders(token),
+  });
+  if (!res.ok) {
+    let errText = `压缩失败 (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.error) errText = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(errText);
+  }
+  return res.json();
+}
+
 export async function deleteSessionById(id: string, token: string | null): Promise<void> {
   const res = await fetch(`./api/sessions/${encodeURIComponent(id)}`, {
     method: "DELETE",
@@ -122,9 +176,6 @@ export async function deleteSessionById(id: string, token: string | null): Promi
   }
 }
 
-/**
- * Converts persisted backend messages (user / tool / assistant) into grouped UI ChatMessages.
- */
 export function hydrateStoredMessages(stored: StoredMessage[] = []): ChatMessage[] {
   const out: ChatMessage[] = [];
   let pendingTools: ToolCallItem[] = [];
@@ -254,7 +305,6 @@ export async function streamAgUiRun({
       }
       buffer += decoder.decode(value, { stream: true });
 
-      // Parse standard SSE frames separated by blank lines (\n\n or \r\n\r\n).
       const frames = buffer.split(/\r?\n\r?\n/);
       buffer = frames.pop() ?? "";
 

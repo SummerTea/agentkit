@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 
 import {
+  compactSessionById,
   deleteSessionById,
   fetchConfig,
   fetchSessionDetail,
@@ -8,7 +9,9 @@ import {
   hydrateStoredMessages,
   streamAgUiRun,
   type ChatMessage,
+  type ContextUsage,
   type SessionSummary,
+  type SkillSummary,
   type ToolSummary,
   type UIConfig,
 } from "./api";
@@ -22,7 +25,10 @@ const DEFAULT_CONFIG: UIConfig = {
   title: "AgentKit Assistant",
   welcome: "可以排查系统状态、调用已绑定工具或进行多轮对话。",
   suggestions: [],
+  maxContextTokens: 256000,
+  autoCompactThreshold: 0.85,
   tools: [],
+  skills: [],
 };
 
 const ACTIVE_SESSION_STORAGE_KEY = "agentkit:activeSessionId";
@@ -34,12 +40,20 @@ function newId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function formatTokens(n: number): string {
+  if (n >= 1000) {
+    return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k`;
+  }
+  return String(n);
+}
+
 export function App() {
   const { isEmbedded, theme, setTheme, context, hasToken, tokenRef, contextRef } = useHostBridge();
 
   const [uiConfig, setUIConfig] = useState<UIConfig>(DEFAULT_CONFIG);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => !isEmbedded && window.innerWidth >= 900);
-  const [toolsOpen, setToolsOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<"tools" | "workspace">("tools");
 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
@@ -48,6 +62,10 @@ export function App() {
   });
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
+  const [compacting, setCompacting] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -68,6 +86,13 @@ export function App() {
   useEffect(() => {
     sessionStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, activeSessionId);
   }, [activeSessionId]);
+
+  const showNotice = useCallback((msg: string) => {
+    setNotice(msg);
+    setTimeout(() => {
+      setNotice((cur) => (cur === msg ? null : cur));
+    }, 4500);
+  }, []);
 
   const scrollToBottom = useCallback((smooth = false) => {
     const el = viewportRef.current;
@@ -92,7 +117,6 @@ export function App() {
     setShowScrollBtn(distance > 160);
   };
 
-  // Load UI config + registered tools metadata.
   useEffect(() => {
     let alive = true;
     fetchConfig(tokenRef.current)
@@ -102,15 +126,18 @@ export function App() {
           title: cfg.title || DEFAULT_CONFIG.title,
           welcome: cfg.welcome || DEFAULT_CONFIG.welcome,
           suggestions: Array.isArray(cfg.suggestions) ? cfg.suggestions : [],
+          maxContextTokens: cfg.maxContextTokens || DEFAULT_CONFIG.maxContextTokens,
+          autoCompactThreshold: cfg.autoCompactThreshold ?? DEFAULT_CONFIG.autoCompactThreshold,
+          agentsMDPath: cfg.agentsMDPath,
+          agentsMDPreview: cfg.agentsMDPreview,
           tools: Array.isArray(cfg.tools) ? cfg.tools : [],
+          skills: Array.isArray(cfg.skills) ? cfg.skills : [],
         });
         if (cfg.title) {
           document.title = cfg.title;
         }
       })
-      .catch(() => {
-        // Keep defaults on transient error.
-      });
+      .catch(() => {});
     return () => {
       alive = false;
     };
@@ -129,7 +156,6 @@ export function App() {
     }
   }, [tokenRef]);
 
-  // Initial session load (and reload when iframe Bearer token arrives).
   useEffect(() => {
     let alive = true;
     refreshSessions().then((list) => {
@@ -141,6 +167,7 @@ export function App() {
           .then((detail) => {
             if (!alive) return;
             setMessages(hydrateStoredMessages(detail.messages));
+            if (detail.contextUsage) setContextUsage(detail.contextUsage);
           })
           .catch(() => {});
       }
@@ -150,7 +177,6 @@ export function App() {
     };
   }, [hasToken, refreshSessions, tokenRef]);
 
-  // Abort active stream helper (used by Stop, Steer/插话, New Chat, Switch Session).
   const abortActiveRun = useCallback((markInterrupted: boolean) => {
     if (abortRef.current) {
       abortRef.current.abort();
@@ -165,7 +191,7 @@ export function App() {
             ...m,
             interrupted: true,
             toolCalls: m.toolCalls?.map((tc) =>
-              tc.status === "running" ? { ...tc, status: "complete" } : tc,
+              tc.status === "running" ? { ...tc, status: "complete" as const } : tc,
             ),
           };
         }),
@@ -173,7 +199,6 @@ export function App() {
     }
   }, []);
 
-  // Keyboard shortcut: Esc stops streaming immediately.
   useEffect(() => {
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape" && abortRef.current) {
@@ -184,6 +209,37 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [abortActiveRun, refreshSessions]);
+
+  const handleCompact = useCallback(async () => {
+    if (compacting || isStreaming) return;
+    if (messagesRef.current.length <= 4) {
+      showNotice("当前对话轮数较少（≤ 4 条），暂无需压缩");
+      return;
+    }
+    setCompacting(true);
+    setErrorMessage(null);
+    try {
+      const resp = await compactSessionById(activeSessionId, tokenRef.current);
+      if (resp.session?.messages) {
+        setMessages(hydrateStoredMessages(resp.session.messages));
+      }
+      if (resp.session?.contextUsage) {
+        setContextUsage(resp.session.contextUsage);
+      }
+      if (resp.compacted) {
+        showNotice(
+          `上下文已压缩：${formatTokens(resp.beforeTokens)} → ${formatTokens(resp.afterTokens)} tokens`,
+        );
+      } else {
+        showNotice("当前历史无需进一步压缩");
+      }
+      void refreshSessions();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "上下文压缩失败");
+    } finally {
+      setCompacting(false);
+    }
+  }, [activeSessionId, compacting, isStreaming, refreshSessions, showNotice, tokenRef]);
 
   const startRun = useCallback(
     async (threadId: string, conversation: ChatMessage[]) => {
@@ -222,6 +278,16 @@ export function App() {
           onEvent: (ev) => {
             if (runEpochRef.current !== epoch) return;
             switch (ev.type) {
+              case "CUSTOM": {
+                if (ev.name === "CONTEXT_COMPACTED" && ev.value) {
+                  const before = Number(ev.value.beforeTokens ?? 0);
+                  const after = Number(ev.value.afterTokens ?? 0);
+                  showNotice(
+                    `已触发自动压缩（>85%）：${formatTokens(before)} → ${formatTokens(after)} tokens`,
+                  );
+                }
+                break;
+              }
               case "TEXT_MESSAGE_CONTENT": {
                 if (ev.delta) {
                   updateAssistant((m) => ({ ...m, content: m.content + ev.delta }));
@@ -280,6 +346,9 @@ export function App() {
                 break;
               }
               case "RUN_FINISHED": {
+                if (ev.usage) {
+                  setContextUsage(ev.usage);
+                }
                 updateAssistant((m) => ({
                   ...m,
                   toolCalls: (m.toolCalls ?? []).map((t) =>
@@ -297,7 +366,6 @@ export function App() {
         }
         const msg = err instanceof Error ? err.message : String(err);
         setErrorMessage(msg);
-        // Remove empty assistant placeholder if request failed before any output.
         if (runEpochRef.current === epoch) {
           setMessages((prev) =>
             prev.filter(
@@ -316,18 +384,68 @@ export function App() {
         }
       }
     },
-    [contextRef, refreshSessions, tokenRef],
+    [contextRef, refreshSessions, showNotice, tokenRef],
   );
 
-  // Send message (also supports 插话 / Interrupt-and-Steer directly while streaming!).
+  const handleNewChat = useCallback(() => {
+    abortActiveRun(false);
+    setErrorMessage(null);
+    setMessages([]);
+    setContextUsage(null);
+    setActiveSessionId(newId("thread"));
+    if (window.innerWidth < 900) {
+      setSidebarOpen(false);
+    }
+    textareaRef.current?.focus();
+  }, [abortActiveRun]);
+
   const handleSend = useCallback(
     (overrideText?: string) => {
       const text = (overrideText ?? input).trim();
       if (!text) return;
 
+      if (text.startsWith("/")) {
+        const [cmdRaw, ...restParts] = text.split(/\s+/);
+        const cmd = cmdRaw.toLowerCase();
+        const rest = restParts.join(" ").trim();
+
+        if (cmd === "/compact") {
+          setInput("");
+          void handleCompact();
+          return;
+        }
+        if (cmd === "/new" || cmd === "/clear") {
+          setInput("");
+          handleNewChat();
+          return;
+        }
+        if (cmd === "/tools") {
+          setInput("");
+          setDrawerTab("tools");
+          setDrawerOpen(true);
+          return;
+        }
+        if (cmd === "/skills" || cmd === "/agents") {
+          setInput("");
+          setDrawerTab("workspace");
+          setDrawerOpen(true);
+          return;
+        }
+        const matchedSkill = (uiConfig.skills ?? []).find(
+          (s) => `/${s.name.toLowerCase()}` === cmd,
+        );
+        if (matchedSkill) {
+          const expanded = rest
+            ? `请先使用 load_skill 加载技能 "${matchedSkill.name}"，并按其步骤处理：${rest}`
+            : `请先使用 load_skill 加载技能 "${matchedSkill.name}"，并按其说明执行检查。`;
+          setInput("");
+          void handleSend(expanded);
+          return;
+        }
+      }
+
       let baseMessages = messagesRef.current;
 
-      // If AI is currently generating, interrupt cleanly and keep partial output before steering.
       if (abortRef.current) {
         abortRef.current.abort();
         abortRef.current = null;
@@ -362,7 +480,7 @@ export function App() {
       }
       void startRun(activeSessionId, nextConversation);
     },
-    [activeSessionId, input, startRun],
+    [activeSessionId, handleCompact, handleNewChat, input, startRun, uiConfig.skills],
   );
 
   const handleRegenerate = useCallback(() => {
@@ -382,17 +500,6 @@ export function App() {
     void startRun(activeSessionId, trimmed);
   }, [abortActiveRun, activeSessionId, isStreaming, startRun]);
 
-  const handleNewChat = useCallback(() => {
-    abortActiveRun(false);
-    setErrorMessage(null);
-    setMessages([]);
-    setActiveSessionId(newId("thread"));
-    if (window.innerWidth < 900) {
-      setSidebarOpen(false);
-    }
-    textareaRef.current?.focus();
-  }, [abortActiveRun]);
-
   const handleSelectSession = useCallback(
     async (id: string) => {
       if (id === activeSessionId && messagesRef.current.length > 0) {
@@ -408,6 +515,7 @@ export function App() {
       try {
         const detail = await fetchSessionDetail(id, tokenRef.current);
         setMessages(hydrateStoredMessages(detail.messages));
+        setContextUsage(detail.contextUsage ?? null);
         stickToBottomRef.current = true;
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : "加载历史会话失败");
@@ -443,6 +551,11 @@ export function App() {
     textareaRef.current?.focus();
   };
 
+  const handleTrySkill = (skill: SkillSummary) => {
+    setInput(`/${skill.name} `);
+    textareaRef.current?.focus();
+  };
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -451,7 +564,26 @@ export function App() {
   };
 
   const tools = uiConfig.tools ?? [];
+  const skills = uiConfig.skills ?? [];
   const contextKeys = Object.keys(context);
+
+  const slashCandidates = useMemo(() => {
+    if (!input.startsWith("/") || input.includes(" ")) return [];
+    const q = input.toLowerCase();
+    const base = [
+      { cmd: "/compact", desc: "压缩当前会话上下文" },
+      { cmd: "/new", desc: "新建空白对话" },
+      { cmd: "/tools", desc: "查看已绑定工具列表" },
+      { cmd: "/skills", desc: "查看 Skills 与 AGENTS.md" },
+      ...skills.map((s) => ({ cmd: `/${s.name}`, desc: s.description || "调用工作区技能" })),
+    ];
+    return base.filter((item) => item.cmd.toLowerCase().startsWith(q));
+  }, [input, skills]);
+
+  const maxCtx = contextUsage?.maxContextTokens || uiConfig.maxContextTokens || 256000;
+  const usedCtx = contextUsage?.totalTokens ?? 0;
+  const pctCtx = contextUsage?.percent ?? 0;
+  const meterTone = pctCtx >= 85 ? "is-danger" : pctCtx >= 65 ? "is-warn" : "is-ok";
 
   return (
     <div className={`ak-layout ${isEmbedded ? "ak-embedded" : ""}`}>
@@ -464,7 +596,10 @@ export function App() {
         onNewChat={handleNewChat}
         onSelectSession={handleSelectSession}
         onDeleteSession={handleDeleteSession}
-        onOpenTools={() => setToolsOpen(true)}
+        onOpenTools={() => {
+          setDrawerTab("tools");
+          setDrawerOpen(true);
+        }}
         onClose={() => setSidebarOpen(false)}
       />
 
@@ -491,10 +626,45 @@ export function App() {
           </div>
 
           <div className="ak-header-right">
+            <div
+              className={`ak-ctx-meter ${meterTone}`}
+              title={`上下文用量：${usedCtx} / ${maxCtx} tokens（>${Math.round((uiConfig.autoCompactThreshold ?? 0.85) * 100)}% 自动压缩）`}
+            >
+              <span className="ak-ctx-text">
+                {formatTokens(usedCtx)} / {formatTokens(maxCtx)} ({pctCtx}%)
+              </span>
+              <span className="ak-ctx-bar">
+                <span className="ak-ctx-fill" style={{ width: `${Math.min(100, pctCtx)}%` }} />
+              </span>
+              <button
+                type="button"
+                className="ak-ctx-compact-btn"
+                disabled={compacting || isStreaming || messages.length <= 4}
+                onClick={() => void handleCompact()}
+                title="立即压缩当前会话上下文 (/compact)"
+              >
+                {compacting ? "压缩中…" : "压缩"}
+              </button>
+            </div>
+
             <button
               type="button"
               className="ak-icon-btn"
-              onClick={() => setToolsOpen(true)}
+              onClick={() => {
+                setDrawerTab("workspace");
+                setDrawerOpen(true);
+              }}
+              title="查看 Skills 与 AGENTS.md"
+            >
+              Skills ({skills.length})
+            </button>
+            <button
+              type="button"
+              className="ak-icon-btn"
+              onClick={() => {
+                setDrawerTab("tools");
+                setDrawerOpen(true);
+              }}
               title="查看已绑定工具"
             >
               工具 ({tools.length})
@@ -509,6 +679,15 @@ export function App() {
             </button>
           </div>
         </header>
+
+        {notice && (
+          <div className="ak-notice-banner" role="status">
+            <span>{notice}</span>
+            <button type="button" className="ak-error-close" onClick={() => setNotice(null)}>
+              关闭
+            </button>
+          </div>
+        )}
 
         {errorMessage && (
           <div className="ak-error-banner" role="alert">
@@ -632,6 +811,29 @@ export function App() {
 
         <div className="ak-composer-wrap">
           <div className="ak-composer-inner">
+            {slashCandidates.length > 0 && (
+              <div className="ak-slash-menu">
+                {slashCandidates.map((item) => (
+                  <button
+                    key={item.cmd}
+                    type="button"
+                    className="ak-slash-item"
+                    onClick={() => {
+                      if (item.cmd === "/compact" || item.cmd === "/new" || item.cmd === "/tools" || item.cmd === "/skills") {
+                        handleSend(item.cmd);
+                      } else {
+                        setInput(`${item.cmd} `);
+                        textareaRef.current?.focus();
+                      }
+                    }}
+                  >
+                    <code>{item.cmd}</code>
+                    <span>{item.desc}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div className={`ak-composer ${isStreaming ? "is-streaming" : ""}`}>
               <textarea
                 ref={textareaRef}
@@ -646,7 +848,7 @@ export function App() {
                 placeholder={
                   isStreaming
                     ? "正在生成中… 可直接输入内容回车「插话」，或按 Esc 中断"
-                    : "输入问题，Enter 发送，Shift + Enter 换行…"
+                    : "输入问题，或输入 /compact、/skills、/tools 等指令…"
                 }
                 rows={1}
               />
@@ -675,17 +877,22 @@ export function App() {
               </div>
             </div>
             <div className="ak-composer-hint">
-              支持实时工具调用 · 生成时可随时点「停止」或直接输入「插话」
+              指令：<code>/compact</code> 压缩 · <code>/skills</code> 技能 · <code>/tools</code> 工具 · 生成中可直接「插话」或按 Esc 中断
             </div>
           </div>
         </div>
       </div>
 
       <ToolsDrawer
-        open={toolsOpen}
+        open={drawerOpen}
+        initialTab={drawerTab}
         tools={tools}
-        onClose={() => setToolsOpen(false)}
+        skills={skills}
+        agentsMDPath={uiConfig.agentsMDPath}
+        agentsMDPreview={uiConfig.agentsMDPreview}
+        onClose={() => setDrawerOpen(false)}
         onTryTool={handleTryTool}
+        onTrySkill={handleTrySkill}
       />
     </div>
   );

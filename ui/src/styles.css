@@ -960,3 +960,150 @@ body,
   border-color: var(--ak-accent);
   color: var(--ak-accent);
 }
+
+/* Context Meter & Notice Banner */
+.ak-ctx-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ak-border);
+  background: var(--ak-surface-muted);
+  font-size: 11.5px;
+}
+
+.ak-ctx-text {
+  font-family: var(--ak-mono);
+  color: var(--ak-text-muted);
+  white-space: nowrap;
+}
+
+.ak-ctx-bar {
+  width: 44px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--ak-border);
+  overflow: hidden;
+}
+
+.ak-ctx-fill {
+  display: block;
+  height: 100%;
+  background: var(--ak-ok);
+  transition: width 0.25s ease;
+}
+
+.ak-ctx-meter.is-warn .ak-ctx-fill {
+  background: var(--ak-warn);
+}
+
+.ak-ctx-meter.is-danger .ak-ctx-fill {
+  background: var(--ak-err);
+}
+
+.ak-ctx-compact-btn {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ak-border);
+  background: var(--ak-surface);
+  color: var(--ak-text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ak-ctx-compact-btn:hover:not(:disabled) {
+  border-color: var(--ak-accent);
+  color: var(--ak-accent);
+}
+
+.ak-ctx-compact-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ak-notice-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 16px;
+  font-size: 13px;
+  background: color-mix(in srgb, var(--ak-ok) 12%, var(--ak-bg));
+  color: var(--ak-ok);
+  border-bottom: 1px solid color-mix(in srgb, var(--ak-ok) 35%, var(--ak-border));
+}
+
+/* Slash Command Popup */
+.ak-slash-menu {
+  margin-bottom: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--ak-border);
+  background: var(--ak-surface);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+  overflow: hidden;
+}
+
+.ak-slash-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border: none;
+  border-bottom: 1px solid var(--ak-border);
+  background: transparent;
+  color: var(--ak-text);
+  font-size: 13px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ak-slash-item:last-child {
+  border-bottom: none;
+}
+
+.ak-slash-item:hover {
+  background: var(--ak-surface-muted);
+}
+
+.ak-slash-item code {
+  font-family: var(--ak-mono);
+  font-weight: 600;
+  color: var(--ak-accent);
+}
+
+.ak-slash-item span {
+  font-size: 12px;
+  color: var(--ak-text-muted);
+}
+
+/* Modal Tabs */
+.ak-tabs {
+  display: flex;
+  gap: 6px;
+}
+
+.ak-tab {
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ak-text-muted);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ak-tab.is-active {
+  background: var(--ak-surface-muted);
+  border-color: var(--ak-border);
+  color: var(--ak-text);
+}
+
+@media (max-width: 720px) {
+  .ak-ctx-bar {
+    display: none;
+  }
+}

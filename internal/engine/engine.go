@@ -61,7 +61,10 @@ type RecordedMessage struct {
 
 // RunResult summarizes the messages produced during a run for persistence.
 type RunResult struct {
-	Produced []RecordedMessage
+	Produced         []RecordedMessage
+	PromptTokens     int
+	CompletionTokens int
+	TotalTokens      int
 }
 
 // Engine encapsulates Eino ADK execution and AG-UI event translation.
@@ -132,6 +135,27 @@ func NewChatAgent(ctx context.Context, name, description, instruction string, cm
 // UserMessage creates a schema.Message with role User (kept internal to engine).
 func UserMessage(content string) *schema.Message {
 	return schema.UserMessage(content)
+}
+
+// Summarize condenses older conversation history into a concise, structured summary using the LLM.
+func (e *Engine) Summarize(ctx context.Context, transcript string) (string, error) {
+	if e.chatModel == nil {
+		return "", errors.New("engine: chat model is not configured")
+	}
+	msgs := []*schema.Message{
+		schema.SystemMessage(
+			"You are a conversation compactor. Summarize the prior conversation concisely in the same language as the user, preserving key facts, decisions, file paths, tool findings, error messages, and open tasks. Output plain Markdown bullet points under 400 words.",
+		),
+		schema.UserMessage("Compact the following conversation history:\n\n" + transcript),
+	}
+	resp, err := e.chatModel.Generate(ctx, msgs)
+	if err != nil {
+		return "", err
+	}
+	if resp == nil || strings.TrimSpace(resp.Content) == "" {
+		return "", errors.New("engine: empty compaction summary")
+	}
+	return strings.TrimSpace(resp.Content), nil
 }
 
 // RunStream executes the Eino ADK Runner and emits AG-UI events in real time via emit.
@@ -301,6 +325,18 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 	processChunk := func(chunk *schema.Message) error {
 		if chunk == nil {
 			return nil
+		}
+		if chunk.ResponseMeta != nil && chunk.ResponseMeta.Usage != nil {
+			u := chunk.ResponseMeta.Usage
+			if u.PromptTokens > 0 {
+				result.PromptTokens = u.PromptTokens
+			}
+			if u.CompletionTokens > 0 {
+				result.CompletionTokens = u.CompletionTokens
+			}
+			if u.TotalTokens > 0 {
+				result.TotalTokens = u.TotalTokens
+			}
 		}
 		if chunk.Content != "" {
 			if !textStarted {

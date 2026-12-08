@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
+	"math"
 	"net/http"
 	"path"
 	"strings"
@@ -38,12 +40,13 @@ type SessionMessage struct {
 
 // SessionSummary mirrors agentkit.Session.
 type SessionSummary struct {
-	ID        string           `json:"id"`
-	ActorID   string           `json:"actorId"`
-	Title     string           `json:"title,omitempty"`
-	CreatedAt time.Time        `json:"createdAt"`
-	UpdatedAt time.Time        `json:"updatedAt"`
-	Messages  []SessionMessage `json:"messages,omitempty"`
+	ID           string             `json:"id"`
+	ActorID      string             `json:"actorId"`
+	Title        string             `json:"title,omitempty"`
+	CreatedAt    time.Time          `json:"createdAt"`
+	UpdatedAt    time.Time          `json:"updatedAt"`
+	Messages     []SessionMessage   `json:"messages,omitempty"`
+	ContextUsage *agui.ContextUsage `json:"contextUsage,omitempty"`
 }
 
 // ToolSummary describes a registered tool for UI inspection.
@@ -54,13 +57,26 @@ type ToolSummary struct {
 	RequireConfirm bool   `json:"requireConfirm"`
 }
 
+// SkillSummary describes a discovered .agents/skills/<name>/SKILL.md entry for UI inspection.
+type SkillSummary struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Path        string   `json:"path"`
+	References  []string `json:"references,omitempty"`
+}
+
 // UIConfigPayload is returned by GET /api/config.
 type UIConfigPayload struct {
-	Title       string        `json:"title"`
-	Welcome     string        `json:"welcome"`
-	Suggestions []string      `json:"suggestions,omitempty"`
-	DisableUI   bool          `json:"disableUI"`
-	Tools       []ToolSummary `json:"tools,omitempty"`
+	Title                string         `json:"title"`
+	Welcome              string         `json:"welcome"`
+	Suggestions          []string       `json:"suggestions,omitempty"`
+	DisableUI            bool           `json:"disableUI"`
+	MaxContextTokens     int            `json:"maxContextTokens,omitempty"`
+	AutoCompactThreshold float64        `json:"autoCompactThreshold,omitempty"`
+	AgentsMDPath         string         `json:"agentsMDPath,omitempty"`
+	AgentsMDPreview      string         `json:"agentsMDPreview,omitempty"`
+	Tools                []ToolSummary  `json:"tools,omitempty"`
+	Skills               []SkillSummary `json:"skills,omitempty"`
 }
 
 // Dependencies wires an isolated Agent instance into an HTTP Handler.
@@ -73,17 +89,22 @@ type Dependencies struct {
 	Engine                    *engine.Engine
 	MaxConcurrentRunsPerActor int
 	RateLimitPerMinute        int
+	MaxContextTokens          int
+	AutoCompactThreshold      float64
 
-	ResolveActor  func(ctx context.Context, r *http.Request) (ActorInfo, error)
-	BuildPrompt   func(ctx context.Context, actor ActorInfo, pageCtx map[string]any) (string, error)
-	GetTools      func() []engine.ToolSpec
-	Guardrails    func(actor ActorInfo, sessionID, runID string) engine.GuardrailOptions
-	Checkpoint    engine.CheckpointStore
-	GetSession    func(ctx context.Context, sessionID string) (*SessionSummary, bool, error)
-	AppendSession func(ctx context.Context, sessionID, actorID string, msgs ...SessionMessage) error
-	ListSessions  func(ctx context.Context, actorID string) ([]SessionSummary, error)
-	DeleteSession func(ctx context.Context, sessionID, actorID string) error
-	Audit         func(ctx context.Context, sessionID, runID string, actor ActorInfo, action, toolName, status string, dur time.Duration, errMsg string)
+	CountTokens     func(text string) int
+	ResolveActor    func(ctx context.Context, r *http.Request) (ActorInfo, error)
+	BuildPrompt     func(ctx context.Context, actor ActorInfo, pageCtx map[string]any) (string, error)
+	GetTools        func() []engine.ToolSpec
+	GetSkills       func() []SkillSummary
+	Guardrails      func(actor ActorInfo, sessionID, runID string) engine.GuardrailOptions
+	Checkpoint      engine.CheckpointStore
+	GetSession      func(ctx context.Context, sessionID string) (*SessionSummary, bool, error)
+	AppendSession   func(ctx context.Context, sessionID, actorID string, msgs ...SessionMessage) error
+	ReplaceSession  func(ctx context.Context, sessionID, actorID string, msgs ...SessionMessage) error
+	ListSessions    func(ctx context.Context, actorID string) ([]SessionSummary, error)
+	DeleteSession   func(ctx context.Context, sessionID, actorID string) error
+	Audit           func(ctx context.Context, sessionID, runID string, actor ActorInfo, action, toolName, status string, dur time.Duration, errMsg string)
 }
 
 type actorQuotaState struct {
@@ -119,8 +140,6 @@ func New(deps Dependencies) (*Handler, error) {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Normalize mount-prefix trailing slash for UI entrypoints:
-	// e.g., /_agent -> /_agent/ whether host used http.StripPrefix("/_agent", h) or mounted directly.
 	if !h.deps.UI.DisableUI && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		if target, ok := needsTrailingSlashRedirect(r); ok {
 			http.Redirect(w, r, target, http.StatusMovedPermanently)
@@ -135,26 +154,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
 	case cleanPath == "/api/config" && r.Method == http.MethodGet:
-		cfg := h.deps.UI
-		if h.deps.GetTools != nil {
-			specs := h.deps.GetTools()
-			cfg.Tools = make([]ToolSummary, 0, len(specs))
-			for _, t := range specs {
-				cfg.Tools = append(cfg.Tools, ToolSummary{
-					Name:           t.Name(),
-					Description:    t.Description(),
-					ReadOnly:       t.ReadOnly(),
-					RequireConfirm: t.RequireConfirm(),
-				})
-			}
-		}
-		writeJSON(w, http.StatusOK, cfg)
+		h.handleConfig(w)
 		return
 	case cleanPath == "/api/agui" && r.Method == http.MethodPost:
 		h.handleAGUI(w, r)
 		return
 	case cleanPath == "/api/sessions" && r.Method == http.MethodGet:
 		h.handleListSessions(w, r)
+		return
+	case strings.HasPrefix(cleanPath, "/api/sessions/") && strings.HasSuffix(cleanPath, "/compact") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(cleanPath, "/api/sessions/"), "/compact")
+		h.handleCompactSession(w, r, id)
 		return
 	case strings.HasPrefix(cleanPath, "/api/sessions/") && r.Method == http.MethodGet:
 		h.handleGetSession(w, r, strings.TrimPrefix(cleanPath, "/api/sessions/"))
@@ -175,6 +185,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.serveUI(w, r, cleanPath)
 }
 
+func (h *Handler) handleConfig(w http.ResponseWriter) {
+	cfg := h.deps.UI
+	cfg.MaxContextTokens = h.maxContextTokens()
+	cfg.AutoCompactThreshold = h.deps.AutoCompactThreshold
+	if h.deps.GetTools != nil {
+		specs := h.deps.GetTools()
+		cfg.Tools = make([]ToolSummary, 0, len(specs))
+		for _, t := range specs {
+			cfg.Tools = append(cfg.Tools, ToolSummary{
+				Name:           t.Name(),
+				Description:    t.Description(),
+				ReadOnly:       t.ReadOnly(),
+				RequireConfirm: t.RequireConfirm(),
+			})
+		}
+	}
+	if h.deps.GetSkills != nil {
+		cfg.Skills = h.deps.GetSkills()
+	}
+	writeJSON(w, http.StatusOK, cfg)
+}
+
 func needsTrailingSlashRedirect(r *http.Request) (string, bool) {
 	origPath := r.URL.Path
 	origQuery := r.URL.RawQuery
@@ -188,7 +220,6 @@ func needsTrailingSlashRedirect(r *http.Request) (string, bool) {
 		}
 	}
 
-	// Case 1: Host stripped "/_agent" so r.URL.Path == "", and original URI did not end with "/".
 	if r.URL.Path == "" && origPath != "" && !strings.HasSuffix(origPath, "/") {
 		target := origPath + "/"
 		if origQuery != "" {
@@ -197,7 +228,6 @@ func needsTrailingSlashRedirect(r *http.Request) (string, bool) {
 		return target, true
 	}
 
-	// Case 2: Host mounted "/_agent" directly without StripPrefix; redirect "/_agent" -> "/_agent/".
 	if r.URL.Path != "" && r.URL.Path != "/" &&
 		!strings.HasPrefix(r.URL.Path, "/api/") &&
 		!strings.HasSuffix(r.URL.Path, "/") &&
@@ -329,7 +359,71 @@ func (h *Handler) handleGetSession(w http.ResponseWriter, r *http.Request, sessi
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return
 	}
+	sysPrompt, _ := h.deps.BuildPrompt(r.Context(), actor, nil)
+	usage := h.estimateStoredUsage(sysPrompt, sess.Messages)
+	sess.ContextUsage = &usage
 	writeJSON(w, http.StatusOK, sess)
+}
+
+func (h *Handler) handleCompactSession(w http.ResponseWriter, r *http.Request, sessionID string) {
+	actor, ok := h.authenticate(w, r)
+	if !ok {
+		return
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || strings.Contains(sessionID, "/") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid session id"})
+		return
+	}
+	if h.deps.GetSession == nil || h.deps.ReplaceSession == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "session compaction not supported by store"})
+		return
+	}
+	sess, found, err := h.deps.GetSession(r.Context(), sessionID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load session"})
+		return
+	}
+	if !found {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+		return
+	}
+	if sess.ActorID != actor.ID {
+		h.audit(r.Context(), sessionID, "", actor, "session.compact", "", "denied", 0, "cross-actor session compact")
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
+
+	sysPrompt, _ := h.deps.BuildPrompt(r.Context(), actor, nil)
+	beforeUsage := h.estimateStoredUsage(sysPrompt, sess.Messages)
+
+	compacted, didCompact, err := h.compactStoredMessages(r.Context(), sess.Messages, actor, sessionID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "compaction failed: " + err.Error()})
+		return
+	}
+	if didCompact {
+		if err := h.deps.ReplaceSession(r.Context(), sessionID, actor.ID, compacted...); err != nil {
+			if errors.Is(err, ErrForbidden) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save compacted session"})
+			return
+		}
+		h.audit(r.Context(), sessionID, "", actor, "session.compact", "", "ok", 0, "")
+	}
+
+	afterUsage := h.estimateStoredUsage(sysPrompt, compacted)
+	sess.Messages = compacted
+	sess.ContextUsage = &afterUsage
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"compacted":    didCompact,
+		"beforeTokens": beforeUsage.TotalTokens,
+		"afterTokens":  afterUsage.TotalTokens,
+		"session":      sess,
+	})
 }
 
 func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request, sessionID string) {
@@ -373,7 +467,7 @@ func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
-	r.Body = http.MaxBytesReader(w, r.Body, 2<<20) // 2 MiB max request body
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20) // 4 MiB max request body
 	var input agui.RunAgentInput
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid AG-UI request body"})
@@ -402,17 +496,63 @@ func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
 	sse := agui.NewSSEWriter(w)
 	guard := h.deps.Guardrails(actor, input.ThreadID, input.RunID)
 
-	res, runErr := h.deps.Engine.RunStream(r.Context(), engine.RunRequest{
+	// Automatic context compaction when estimated usage exceeds AutoCompactThreshold (default 85%).
+	runMessages := input.Messages
+	if h.deps.AutoCompactThreshold > 0 && len(runMessages) > 4 {
+		est := h.estimateInputUsage(sysPrompt, runMessages)
+		if float64(est.TotalTokens)/float64(est.MaxContextTokens) >= h.deps.AutoCompactThreshold {
+			if compactedInput, beforeTok, afterTok, did := h.compactInputMessages(r.Context(), runMessages, guard.Redact); did {
+				runMessages = compactedInput
+				h.audit(r.Context(), input.ThreadID, input.RunID, actor, "session.auto_compact", "", "ok", 0, fmt.Sprintf("%d->%d", beforeTok, afterTok))
+				_ = sse.WriteEvent(agui.CustomEvent{
+					Type: agui.EventCustom,
+					Name: "CONTEXT_COMPACTED",
+					Value: map[string]any{
+						"beforeTokens": beforeTok,
+						"afterTokens":  afterTok,
+						"auto":         true,
+					},
+				})
+				// Also persist compacted baseline to SessionStore if available.
+				if h.deps.ReplaceSession != nil && input.ThreadID != "" {
+					var toReplace []SessionMessage
+					for _, m := range runMessages[:len(runMessages)-1] {
+						toReplace = append(toReplace, SessionMessage{
+							ID:        m.ID,
+							Role:      m.Role,
+							Content:   m.TextContent(),
+							CreatedAt: time.Now().UTC(),
+						})
+					}
+					if len(toReplace) > 0 {
+						_ = h.deps.ReplaceSession(r.Context(), input.ThreadID, actor.ID, toReplace...)
+					}
+				}
+			}
+		}
+	}
+
+	var res *engine.RunResult
+	var runErr error
+	res, runErr = h.deps.Engine.RunStream(r.Context(), engine.RunRequest{
 		AgentName:       h.deps.AgentName,
 		Description:     h.deps.Description,
 		SystemPrompt:    sysPrompt,
 		ThreadID:        input.ThreadID,
 		RunID:           input.RunID,
-		Messages:        input.Messages,
+		Messages:        runMessages,
 		Tools:           h.deps.GetTools(),
 		Guardrails:      guard,
 		CheckpointStore: h.deps.Checkpoint,
-	}, sse.WriteEvent)
+	}, func(ev agui.Event) error {
+		// Enrich RUN_FINISHED with real or estimated ContextUsage before streaming to client.
+		if fin, ok := ev.(agui.RunFinishedEvent); ok {
+			usage := h.computeRunUsage(sysPrompt, runMessages, res)
+			fin.Usage = &usage
+			return sse.WriteEvent(fin)
+		}
+		return sse.WriteEvent(ev)
+	})
 
 	if runErr != nil {
 		status := "error"
@@ -469,6 +609,175 @@ func (h *Handler) persistRunMessages(ctx context.Context, input agui.RunAgentInp
 	if len(toStore) > 0 {
 		_ = h.deps.AppendSession(ctx, input.ThreadID, actorID, toStore...)
 	}
+}
+
+func (h *Handler) maxContextTokens() int {
+	if h.deps.MaxContextTokens > 0 {
+		return h.deps.MaxContextTokens
+	}
+	return 256000
+}
+
+func (h *Handler) countTokens(s string) int {
+	if h.deps.CountTokens != nil {
+		return h.deps.CountTokens(s)
+	}
+	return (len(s) + 3) / 4
+}
+
+func (h *Handler) estimateStoredUsage(sysPrompt string, msgs []SessionMessage) agui.ContextUsage {
+	total := h.countTokens(sysPrompt)
+	for _, m := range msgs {
+		total += h.countTokens(m.Content) + 6
+	}
+	maxTok := h.maxContextTokens()
+	return agui.ContextUsage{
+		TotalTokens:      total,
+		MaxContextTokens: maxTok,
+		Percent:          roundPct(total, maxTok),
+		Source:           "estimated",
+	}
+}
+
+func (h *Handler) estimateInputUsage(sysPrompt string, msgs []agui.InputMessage) agui.ContextUsage {
+	total := h.countTokens(sysPrompt)
+	for _, m := range msgs {
+		total += h.countTokens(m.TextContent()) + 6
+	}
+	maxTok := h.maxContextTokens()
+	return agui.ContextUsage{
+		TotalTokens:      total,
+		MaxContextTokens: maxTok,
+		Percent:          roundPct(total, maxTok),
+		Source:           "estimated",
+	}
+}
+
+func (h *Handler) computeRunUsage(sysPrompt string, inputMsgs []agui.InputMessage, res *engine.RunResult) agui.ContextUsage {
+	maxTok := h.maxContextTokens()
+	if res != nil && res.TotalTokens > 0 {
+		return agui.ContextUsage{
+			PromptTokens:     res.PromptTokens,
+			CompletionTokens: res.CompletionTokens,
+			TotalTokens:      res.TotalTokens,
+			MaxContextTokens: maxTok,
+			Percent:          roundPct(res.TotalTokens, maxTok),
+			Source:           "model",
+		}
+	}
+	total := h.countTokens(sysPrompt)
+	for _, m := range inputMsgs {
+		total += h.countTokens(m.TextContent()) + 6
+	}
+	if res != nil {
+		for _, m := range res.Produced {
+			total += h.countTokens(m.Content) + 6
+		}
+	}
+	return agui.ContextUsage{
+		TotalTokens:      total,
+		MaxContextTokens: maxTok,
+		Percent:          roundPct(total, maxTok),
+		Source:           "estimated",
+	}
+}
+
+func roundPct(used, max int) float64 {
+	if max <= 0 {
+		return 0
+	}
+	pct := (float64(used) / float64(max)) * 100
+	return math.Round(pct*10) / 10
+}
+
+func (h *Handler) compactStoredMessages(ctx context.Context, msgs []SessionMessage, actor ActorInfo, sessionID string) ([]SessionMessage, bool, error) {
+	const keepTail = 4
+	if len(msgs) <= keepTail {
+		return msgs, false, nil
+	}
+
+	// Boundary-aware split: never split in the middle of a tool output block.
+	splitIdx := len(msgs) - keepTail
+	for splitIdx > 1 && strings.EqualFold(msgs[splitIdx].Role, "tool") {
+		splitIdx--
+	}
+	older := msgs[:splitIdx]
+	recent := msgs[splitIdx:]
+
+	var transcript strings.Builder
+	for _, m := range older {
+		transcript.WriteString(fmt.Sprintf("[%s]: %s\n", m.Role, m.Content))
+	}
+
+	summary := h.summarizeWithFallback(ctx, transcript.String())
+	if h.deps.Guardrails != nil {
+		g := h.deps.Guardrails(actor, sessionID, "compact")
+		if g.Redact != nil {
+			summary = g.Redact(summary)
+		}
+	}
+
+	now := time.Now().UTC()
+	out := make([]SessionMessage, 0, len(recent)+1)
+	out = append(out, SessionMessage{
+		ID:        fmt.Sprintf("compact-%d", now.UnixNano()),
+		Role:      "assistant",
+		Content:   "### 上下文已压缩摘要\n\n" + summary,
+		CreatedAt: now,
+	})
+	out = append(out, recent...)
+	return out, true, nil
+}
+
+func (h *Handler) compactInputMessages(ctx context.Context, msgs []agui.InputMessage, redact func(string) string) ([]agui.InputMessage, int, int, bool) {
+	const keepTail = 4
+	if len(msgs) <= keepTail {
+		return msgs, 0, 0, false
+	}
+	beforeTok := h.estimateInputUsage("", msgs).TotalTokens
+
+	splitIdx := len(msgs) - keepTail
+	for splitIdx > 1 && strings.EqualFold(msgs[splitIdx].Role, "tool") {
+		splitIdx--
+	}
+	older := msgs[:splitIdx]
+	recent := msgs[splitIdx:]
+
+	var transcript strings.Builder
+	for _, m := range older {
+		transcript.WriteString(fmt.Sprintf("[%s]: %s\n", m.Role, m.TextContent()))
+	}
+	summary := h.summarizeWithFallback(ctx, transcript.String())
+	if redact != nil {
+		summary = redact(summary)
+	}
+
+	rawSummary, _ := json.Marshal("### 上下文已自动压缩摘要\n\n" + summary)
+	out := make([]agui.InputMessage, 0, len(recent)+1)
+	out = append(out, agui.InputMessage{
+		ID:      fmt.Sprintf("autocompact-%d", time.Now().UnixNano()),
+		Role:    "assistant",
+		Content: rawSummary,
+	})
+	out = append(out, recent...)
+	afterTok := h.estimateInputUsage("", out).TotalTokens
+	return out, beforeTok, afterTok, true
+}
+
+func (h *Handler) summarizeWithFallback(ctx context.Context, transcript string) string {
+	if h.deps.Engine != nil {
+		sumCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		if summary, err := h.deps.Engine.Summarize(sumCtx, transcript); err == nil && strings.TrimSpace(summary) != "" {
+			return summary
+		}
+	}
+	// Deterministic fallback if LLM summarization is unavailable.
+	runes := []rune(strings.TrimSpace(transcript))
+	if len(runes) > 600 {
+		return string(runes[:600]) + "\n…（已按长度截断压缩）"
+	}
+	return string(runes)
 }
 
 func (h *Handler) serveUI(w http.ResponseWriter, r *http.Request, cleanPath string) {

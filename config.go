@@ -15,6 +15,10 @@ const (
 	DefaultMaxConcurrentRunsPerActor = 4
 	// DefaultRateLimitPerMinute caps AG-UI run requests per minute per authenticated actor.
 	DefaultRateLimitPerMinute = 30
+	// DefaultMaxContextTokens is the default context window size (256k tokens).
+	DefaultMaxContextTokens = 256000
+	// DefaultAutoCompactThreshold triggers automatic context compaction when usage exceeds 85%.
+	DefaultAutoCompactThreshold = 0.85
 )
 
 // Config holds the configuration for an isolated Agent instance.
@@ -68,6 +72,19 @@ type Config struct {
 	// human confirmation workflow. Defaults to false (fail-closed) in V1.
 	AllowConfirmRequiredTools bool
 
+	// WorkspaceDir optionally points to a project directory containing AGENTS.md and .agents/skills/*/SKILL.md.
+	// When set, agentkit auto-loads project instructions and registers a progressive-disclosure load_skill tool.
+	WorkspaceDir string
+
+	// MaxContextTokens defines the model context window size for usage metering and auto-compaction
+	// (default: 256000).
+	MaxContextTokens int
+	// AutoCompactThreshold triggers automatic context compaction before a run when estimated context
+	// usage exceeds this ratio of MaxContextTokens (default: 0.85; set <0 to disable auto-compaction).
+	AutoCompactThreshold float64
+	// TokenCounter optionally overrides the built-in heuristic token estimator (e.g. with tiktoken-go).
+	TokenCounter TokenCounter
+
 	// FrameAncestors optionally overrides the Content-Security-Policy frame-ancestors directive
 	// for the embedded UI (default: "'self'" to allow same-origin iframe embedding).
 	FrameAncestors string
@@ -115,6 +132,15 @@ func (c *Config) applyDefaults() {
 	}
 	if c.RateLimitPerMinute == 0 {
 		c.RateLimitPerMinute = DefaultRateLimitPerMinute
+	}
+	if c.MaxContextTokens <= 0 {
+		c.MaxContextTokens = DefaultMaxContextTokens
+	}
+	if c.AutoCompactThreshold == 0 {
+		c.AutoCompactThreshold = DefaultAutoCompactThreshold
+	}
+	if c.TokenCounter == nil {
+		c.TokenCounter = TokenCounterFunc(EstimateTokens)
 	}
 	if c.UI.Title == "" {
 		c.UI.Title = "AgentKit Assistant"

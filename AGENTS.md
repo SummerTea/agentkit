@@ -1,0 +1,16 @@
+# AgentKit Workspace Guide (AGENTS.md)
+
+This repository is `agentkit`, a domain-agnostic embeddable Go Web Agent SDK built on CloudWeGo Eino and AG-UI 1.0.
+
+## Conventions
+- Root `package agentkit` MUST only import Go standard library packages and `agentkit/internal/*`.
+- Prefer calling read-only diagnostic and workspace tools (`runtime_*`, `read_file`, `list_dir`, `find_files`, `grep_search`, `run_cmd`) before answering codebase or runtime questions.
+- Report exact file paths, line numbers, and observed metrics; never fabricate outputs.
+
+## Key Directories
+- `agent.go`, `config.go`, `tool.go`, `prompt.go`, `security.go`, `store.go`, `workspace.go`: Public SDK API.
+- `internal/engine/`: Eino ADK runner, tool guardrails, and LLM summarization.
+- `internal/agui/`: AG-UI 1.0 SSE framing and event types.
+- `internal/server/`: Standard `net/http.Handler`, auth, quotas, session APIs, and auto-compaction.
+- `tools/`: Optional pluggable toolkits (`runtime`, `fs`, `exec`).
+- `ui/`: Embedded React + Vite SPA (`//go:embed all:ui/dist`).
