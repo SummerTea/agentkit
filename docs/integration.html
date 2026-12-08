@@ -1,0 +1,1375 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>AgentKit SDK 集成指南</title>
+<meta name="description" content="AgentKit SDK 集成指南：架构、快速接入、认证安全、工具、HITL、存储与 HTTP API 契约。">
+<style>
+*,*::before,*::after{box-sizing:border-box}
+:root{
+  --doc-bg:#ffffff;
+  --doc-surface:#f8fafc;
+  --doc-surface-2:#f1f5f9;
+  --doc-text:#0f172a;
+  --doc-text-soft:#334155;
+  --doc-muted:#64748b;
+  --doc-faint:#94a3b8;
+  --doc-border:#e5eaf1;
+  --doc-border-strong:#cbd5e1;
+  --doc-accent:#2563eb;
+  --doc-accent-soft:rgba(37,99,235,.07);
+  --doc-accent-border:rgba(37,99,235,.26);
+  --doc-code-bg:#fbfcfe;
+  --doc-code-border:#e5eaf1;
+  --doc-mark:#fde68a;
+  --doc-shadow:0 1px 2px rgba(15,23,42,.05),0 10px 28px -16px rgba(15,23,42,.18);
+  --tok-kw:#7c3aed;
+  --tok-str:#0f766e;
+  --tok-num:#b45309;
+  --tok-com:#94a3b8;
+  --tok-typ:#1d4ed8;
+  --tok-tag:#be123c;
+  --tok-attr:#b45309;
+  --svg-line:#c2cedd;
+  --svg-node:#ffffff;
+  --svg-node-border:#dde5ef;
+  --svg-band:rgba(37,99,235,.022);
+  --svg-band-border:#e8eef6;
+  --svg-label:#64748b;
+
+  --doc-gutter:44px;
+  --doc-topbar-h:56px;
+  --doc-sidebar-w:290px;
+  --doc-rail-w:210px;
+  --doc-radius:10px;
+  --doc-radius-sm:6px;
+  --doc-font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Source Han Sans SC","Noto Sans CJK SC","Helvetica Neue",Arial,sans-serif;
+  --doc-mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono","Courier New",monospace;
+}
+:root[data-theme="dark"]{
+  --doc-bg:#0b1220;
+  --doc-surface:#101a2c;
+  --doc-surface-2:#16223a;
+  --doc-text:#e6edf7;
+  --doc-text-soft:#c3cfe0;
+  --doc-muted:#8b9bb4;
+  --doc-faint:#64748b;
+  --doc-border:#1e2b42;
+  --doc-border-strong:#2b3a55;
+  --doc-accent:#5b9dff;
+  --doc-accent-soft:rgba(91,157,255,.12);
+  --doc-accent-border:rgba(91,157,255,.34);
+  --doc-code-bg:#0e1a2d;
+  --doc-code-border:#22314c;
+  --doc-mark:rgba(250,204,21,.26);
+  --doc-shadow:0 1px 2px rgba(0,0,0,.45),0 14px 34px -18px rgba(0,0,0,.75);
+  --tok-kw:#c4b5fd;
+  --tok-str:#7ee0b8;
+  --tok-num:#fbbf24;
+  --tok-com:#5b6b85;
+  --tok-typ:#8ec5ff;
+  --tok-tag:#fda4af;
+  --tok-attr:#fcd34d;
+  --svg-line:#3d5070;
+  --svg-node:#131f33;
+  --svg-node-border:#26374f;
+  --svg-band:rgba(255,255,255,.022);
+  --svg-band-border:#1b2740;
+  --svg-label:#8b9bb4;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+  --doc-bg:#0b1220;
+  --doc-surface:#101a2c;
+  --doc-surface-2:#16223a;
+  --doc-text:#e6edf7;
+  --doc-text-soft:#c3cfe0;
+  --doc-muted:#8b9bb4;
+  --doc-faint:#64748b;
+  --doc-border:#1e2b42;
+  --doc-border-strong:#2b3a55;
+  --doc-accent:#5b9dff;
+  --doc-accent-soft:rgba(91,157,255,.12);
+  --doc-accent-border:rgba(91,157,255,.34);
+  --doc-code-bg:#0e1a2d;
+  --doc-code-border:#22314c;
+  --doc-mark:rgba(250,204,21,.26);
+  --doc-shadow:0 1px 2px rgba(0,0,0,.45),0 14px 34px -18px rgba(0,0,0,.75);
+  --tok-kw:#c4b5fd;
+  --tok-str:#7ee0b8;
+  --tok-num:#fbbf24;
+  --tok-com:#5b6b85;
+  --tok-typ:#8ec5ff;
+  --tok-tag:#fda4af;
+  --tok-attr:#fcd34d;
+  --svg-line:#3d5070;
+  --svg-node:#131f33;
+  --svg-node-border:#26374f;
+  --svg-band:rgba(255,255,255,.022);
+  --svg-band-border:#1b2740;
+  --svg-label:#8b9bb4;
+}
+}
+
+html{scroll-behavior:smooth;scroll-padding-top:calc(var(--doc-topbar-h) + 22px);-webkit-text-size-adjust:100%}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+body{
+  margin:0;background:var(--doc-bg);color:var(--doc-text);
+  font-family:var(--doc-font);font-size:15.5px;line-height:1.75;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+  font-feature-settings:"kern" 1,"liga" 1;
+}
+::selection{background:var(--doc-accent-soft);color:var(--doc-text)}
+a{color:var(--doc-accent);text-decoration:none}
+a:hover{text-decoration:underline;text-underline-offset:3px}
+
+/* ---------- progress ---------- */
+.progress{position:fixed;top:0;left:0;right:0;height:2px;z-index:120;background:transparent;pointer-events:none}
+.progress-bar{height:100%;width:100%;transform:scaleX(0);transform-origin:0 50%;
+  background:linear-gradient(90deg,var(--doc-accent),#0ea5a4);transition:transform .08s linear}
+
+/* ---------- topbar ---------- */
+.topbar{position:fixed;top:0;left:0;right:0;height:var(--doc-topbar-h);z-index:100;
+  display:flex;align-items:center;gap:14px;padding:0 16px;
+  background:var(--doc-bg);border-bottom:1px solid var(--doc-border)}
+.brand{display:flex;align-items:center;gap:10px;min-width:0;flex:0 1 auto}
+.brand-mark{width:26px;height:26px;border-radius:7px;flex:0 0 auto;display:grid;place-items:center;
+  background:linear-gradient(140deg,var(--doc-accent),#0d9488);color:#fff;
+  font:700 10.5px/1 var(--doc-mono);letter-spacing:.02em}
+.brand-text{display:flex;flex-direction:column;min-width:0;line-height:1.25}
+.brand-title{font-size:13.5px;font-weight:650;color:var(--doc-text);white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.brand-sub{font:500 10px/1.3 var(--doc-mono);color:var(--doc-faint);letter-spacing:.09em;text-transform:uppercase}
+.badges{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+.badge{font:500 10.5px/1 var(--doc-mono);letter-spacing:.04em;color:var(--doc-muted);
+  border:1px solid var(--doc-border);border-radius:5px;padding:4px 6px;background:var(--doc-surface)}
+.badge-accent{color:var(--doc-accent);border-color:var(--doc-accent-border);background:var(--doc-accent-soft)}
+.topbar-spacer{flex:1 1 auto}
+.search{position:relative;flex:0 1 360px;min-width:0}
+.search svg{position:absolute;left:10px;top:50%;transform:translateY(-50%);width:14px;height:14px;
+  color:var(--doc-faint);pointer-events:none}
+.search input{width:100%;height:34px;padding:0 62px 0 32px;border-radius:8px;
+  border:1px solid var(--doc-border);background:var(--doc-surface);color:var(--doc-text);
+  font-family:var(--doc-font);font-size:13px;outline:none;transition:border-color .16s,box-shadow .16s,background .16s}
+.search input::placeholder{color:var(--doc-faint)}
+.search input:focus{border-color:var(--doc-accent-border);background:var(--doc-bg);
+  box-shadow:0 0 0 3px var(--doc-accent-soft)}
+.search .kbd{position:absolute;right:8px;top:50%;transform:translateY(-50%);
+  font:500 10px/1 var(--doc-mono);color:var(--doc-faint);border:1px solid var(--doc-border);
+  border-radius:4px;padding:3px 5px;background:var(--doc-bg);pointer-events:none}
+.search-count{display:none;position:absolute;right:10px;top:50%;transform:translateY(-50%);
+  font:500 10.5px/1 var(--doc-mono);color:var(--doc-muted);pointer-events:none}
+.search.has-value .kbd{display:none}
+.search.has-value .search-count{display:block}
+.tools{display:flex;align-items:center;gap:4px;flex:0 0 auto}
+.icon-btn,.text-btn{height:32px;border-radius:8px;border:1px solid transparent;background:transparent;
+  color:var(--doc-muted);display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  cursor:pointer;font-family:var(--doc-font);font-size:12.5px;transition:background .16s,color .16s,border-color .16s}
+.icon-btn{width:32px;padding:0}
+.text-btn{padding:0 9px;font-family:var(--doc-mono);font-size:11px;letter-spacing:.04em}
+.icon-btn:hover,.text-btn:hover{background:var(--doc-surface-2);color:var(--doc-text)}
+.text-btn.is-on{color:var(--doc-accent);background:var(--doc-accent-soft);border-color:var(--doc-accent-border)}
+.icon-btn svg{width:16px;height:16px}
+.icon-moon{display:none}
+:root[data-theme="dark"] .icon-sun{display:none}
+:root[data-theme="dark"] .icon-moon{display:block}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme]) .icon-sun{display:none}
+  :root:not([data-theme]) .icon-moon{display:block}
+}
+.burger{display:none}
+
+/* ---------- layout ---------- */
+.sidebar{position:fixed;top:var(--doc-topbar-h);left:0;bottom:0;width:var(--doc-sidebar-w);
+  overflow-y:auto;overscroll-behavior:contain;padding:18px 12px 72px;
+  background:var(--doc-bg);border-right:1px solid var(--doc-border);z-index:90}
+.nav-head,.rail-head{font:600 10px/1 var(--doc-mono);letter-spacing:.14em;text-transform:uppercase;
+  color:var(--doc-faint);padding:6px 10px 12px}
+.nav-sec{margin:1px 0;border-left:2px solid transparent;border-radius:0 6px 6px 0}
+.nav-sec.is-current{border-left-color:var(--doc-accent-border)}
+.nav-sec.hide{display:none}
+.nav-link{display:block;padding:6px 10px;font-size:13.5px;line-height:1.5;color:var(--doc-text-soft);
+  border-radius:0 6px 6px 0;transition:background .16s,color .16s}
+.nav-link:hover{background:var(--doc-surface-2);color:var(--doc-text);text-decoration:none}
+.nav-link.active{color:var(--doc-accent);font-weight:650;background:var(--doc-accent-soft)}
+.nav-sub{list-style:none;margin:0 0 6px;padding:0}
+.nav-sub li.hide{display:none}
+.nav-sub a{display:block;padding:4px 10px 4px 22px;font-size:12.5px;line-height:1.55;
+  color:var(--doc-muted);transition:color .16s,background .16s;border-radius:0 6px 6px 0}
+.nav-sub a:hover{color:var(--doc-text);background:var(--doc-surface-2);text-decoration:none}
+.nav-sub a.active{color:var(--doc-accent);font-weight:600}
+.nav-link code,.nav-sub code{font-size:.92em;background:none;border:none;padding:0;color:inherit}
+
+.main{margin-left:var(--doc-sidebar-w);padding-top:var(--doc-topbar-h)}
+.main-inner{max-width:860px;margin:0 auto;padding:34px var(--doc-gutter) 120px}
+.rail{display:none}
+
+/* ---------- hero ---------- */
+.hero{padding:14px 0 30px;border-bottom:1px solid var(--doc-border);margin-bottom:34px}
+.hero-kicker{font:600 10.5px/1 var(--doc-mono);letter-spacing:.18em;color:var(--doc-accent);
+  text-transform:uppercase;margin-bottom:16px}
+.hero h1{font-size:34px;line-height:1.28;letter-spacing:-.022em;font-weight:700;margin:0 0 16px;
+  color:var(--doc-text);text-wrap:balance}
+.hero-lead{margin:0;font-size:15px;line-height:1.8;color:var(--doc-muted);max-width:70ch;
+  letter-spacing:.012em}
+.hero-meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:22px}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;line-height:1;
+  padding:6px 9px;border-radius:6px;border:1px solid var(--doc-border);background:var(--doc-surface);
+  color:var(--doc-muted);letter-spacing:.02em}
+.chip b{font-family:var(--doc-mono);font-weight:600;color:var(--doc-text);font-size:11.5px}
+.chip-accent{color:var(--doc-accent);border-color:var(--doc-accent-border);background:var(--doc-accent-soft)}
+.chip-accent b{color:var(--doc-accent)}
+
+/* ---------- toc card ---------- */
+.toc-card{margin:0 0 44px;border:1px solid var(--doc-border);border-radius:var(--doc-radius);
+  background:var(--doc-surface);padding:18px 20px 20px}
+.toc-card-head{display:flex;align-items:baseline;gap:10px;margin-bottom:14px}
+.toc-card-title{font-size:12px;font-weight:650;letter-spacing:.14em;text-transform:uppercase;
+  color:var(--doc-muted);font-family:var(--doc-mono)}
+.toc-card-sub{font:500 10.5px/1 var(--doc-mono);color:var(--doc-faint);letter-spacing:.06em}
+.doc .toc-grid{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:1fr 1fr;gap:1px 24px}
+.doc .toc-grid li{margin:0}
+.doc .toc-grid a{display:flex;gap:9px;align-items:baseline;padding:6px 8px;border-radius:6px;
+  font-size:13px;color:var(--doc-text-soft);transition:background .16s,color .16s}
+.doc .toc-grid a:hover{background:var(--doc-bg);color:var(--doc-accent);text-decoration:none}
+.doc .toc-num{font:500 10.5px/1 var(--doc-mono);color:var(--doc-faint);flex:0 0 auto;padding-top:2px}
+.doc .toc-text{min-width:0}
+
+/* ---------- typography ---------- */
+.doc{letter-spacing:.012em}
+.doc h2{font-size:25px;line-height:1.35;font-weight:700;letter-spacing:-.018em;color:var(--doc-text);
+  margin:64px 0 18px;padding-top:30px;border-top:1px solid var(--doc-border);
+  position:relative;text-wrap:balance}
+.doc h2:first-of-type{margin-top:8px}
+.doc h3{font-size:18px;line-height:1.5;font-weight:650;letter-spacing:-.008em;color:var(--doc-text);
+  margin:40px 0 12px;position:relative}
+.doc h4{font-size:14.5px;line-height:1.55;font-weight:650;color:var(--doc-text-soft);
+  margin:28px 0 10px;padding-left:11px;border-left:2px solid var(--doc-border-strong)}
+.doc h5{font-size:13.5px;font-weight:650;color:var(--doc-muted);margin:22px 0 8px}
+.doc .anchor{opacity:0;margin-left:8px;font-weight:400;color:var(--doc-faint);
+  font-family:var(--doc-mono);text-decoration:none;transition:opacity .16s,color .16s}
+.doc h2:hover .anchor,.doc h3:hover .anchor{opacity:1}
+.doc .anchor:hover{color:var(--doc-accent);text-decoration:none}
+.doc p{margin:14px 0;line-height:1.78}
+.doc ul,.doc ol{margin:14px 0;padding-left:1.5em;line-height:1.78}
+.doc li{margin:7px 0}
+.doc li>ul,.doc li>ol{margin:6px 0 4px}
+.doc strong{font-weight:650;color:var(--doc-text)}
+.doc code{font-family:var(--doc-mono);font-size:.875em;line-height:1.5;
+  background:var(--doc-surface-2);border:1px solid var(--doc-border);border-radius:5px;
+  padding:1px 5px;color:var(--doc-text-soft);white-space:normal;overflow-wrap:break-word;
+  letter-spacing:0}
+.doc h2 code,.doc h3 code,.doc h4 code{background:none;border:none;padding:0;font-size:.92em;color:inherit}
+.doc a code{color:var(--doc-accent);border-color:var(--doc-accent-border);background:var(--doc-accent-soft)}
+.doc hr{border:0;border-top:1px solid var(--doc-border);margin:32px 0}
+
+/* ---------- callout ---------- */
+.callout{display:flex;gap:12px;margin:20px 0;padding:14px 16px;border-radius:var(--doc-radius);
+  border:1px solid var(--doc-border);border-left:3px solid var(--doc-accent);
+  background:var(--doc-surface)}
+.callout-tag{flex:0 0 auto;font:600 10px/1.9 var(--doc-mono);letter-spacing:.1em;
+  color:var(--doc-accent);text-transform:uppercase;padding-top:1px}
+.callout-body{min-width:0;font-size:14.5px;line-height:1.75;color:var(--doc-text-soft)}
+.callout-body p{margin:0}
+
+/* ---------- tables ---------- */
+.table-wrap{margin:20px 0;border:1px solid var(--doc-border);border-radius:var(--doc-radius);
+  overflow:auto;max-height:72vh;background:var(--doc-bg)}
+.doc table{width:100%;border-collapse:separate;border-spacing:0;font-size:13.5px;line-height:1.65}
+.doc thead th{position:sticky;top:0;z-index:2;background:var(--doc-surface-2);
+  font-weight:650;color:var(--doc-text);text-align:left;padding:10px 14px;
+  border-bottom:1px solid var(--doc-border-strong);white-space:nowrap;font-size:12.5px;
+  letter-spacing:.02em}
+.doc tbody td{padding:10px 14px;border-bottom:1px solid var(--doc-border);
+  vertical-align:top;color:var(--doc-text-soft)}
+.doc tbody tr:last-child td{border-bottom:0}
+.doc tbody tr:nth-child(even) td{background:var(--doc-surface)}
+.doc tbody tr:hover td{background:var(--doc-accent-soft)}
+.doc td code,.doc th code{white-space:normal;overflow-wrap:break-word;word-break:normal}
+.doc th:first-child,.doc td:first-child{width:1%}
+.al-center{text-align:center}
+.al-right{text-align:right}
+
+/* ---------- code ---------- */
+.code{margin:20px 0;border:1px solid var(--doc-code-border);border-radius:var(--doc-radius);
+  background:var(--doc-code-bg);overflow:hidden;box-shadow:var(--doc-shadow)}
+.code-head{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:7px 10px 7px 14px;border-bottom:1px solid var(--doc-code-border);
+  background:var(--doc-surface-2)}
+.code-lang{font:600 10px/1 var(--doc-mono);letter-spacing:.13em;text-transform:uppercase;
+  color:var(--doc-muted)}
+.copy{font-family:var(--doc-font);font-size:11.5px;line-height:1;padding:5px 9px;border-radius:5px;
+  border:1px solid var(--doc-border);background:var(--doc-bg);color:var(--doc-muted);cursor:pointer;
+  transition:color .16s,border-color .16s,background .16s}
+.copy:hover{color:var(--doc-accent);border-color:var(--doc-accent-border);background:var(--doc-accent-soft)}
+.copy.done{color:#0f766e;border-color:rgba(15,118,110,.4);background:rgba(15,118,110,.08)}
+.code-body{display:flex;align-items:stretch}
+.gutter{flex:0 0 auto;padding:14px 10px 14px 14px;text-align:right;white-space:pre;
+  user-select:none;color:var(--doc-faint);background:var(--doc-surface);
+  border-right:1px solid var(--doc-code-border);
+  font-family:var(--doc-mono);font-size:12.5px;line-height:1.72}
+html[data-linenos="off"] .gutter{display:none}
+.code pre{flex:1 1 auto;margin:0;padding:14px 18px;overflow-x:auto;
+  font-family:var(--doc-mono);font-size:12.5px;line-height:1.72;tab-size:4;color:var(--doc-text)}
+.code code{font-family:inherit;font-size:inherit;background:none;border:none;padding:0;
+  white-space:pre;color:inherit}
+.tok-kw{color:var(--tok-kw)}
+.tok-str{color:var(--tok-str)}
+.tok-num{color:var(--tok-num)}
+.tok-com{color:var(--tok-com);font-style:italic}
+.tok-typ{color:var(--tok-typ)}
+.tok-tag{color:var(--tok-tag)}
+.tok-attr{color:var(--tok-attr)}
+.tok-punct{color:var(--doc-muted)}
+
+/* ---------- tasks ---------- */
+.doc ul.tasks{list-style:none;padding-left:0}
+.doc li.task{display:flex;gap:10px;align-items:flex-start;margin:9px 0}
+.cb{flex:0 0 auto;width:15px;height:15px;margin-top:5px;border-radius:4px;
+  border:1.5px solid var(--doc-border-strong);background:var(--doc-bg);position:relative}
+li.task.is-checked .cb{background:var(--doc-accent);border-color:var(--doc-accent)}
+li.task.is-checked .cb::after{content:"";position:absolute;left:4px;top:1px;width:4px;height:8px;
+  border:solid #fff;border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
+.task-body{min-width:0}
+
+/* ---------- diagram ---------- */
+.diagram{margin:26px calc(var(--doc-gutter) * -1);padding:18px 18px 12px;border:1px solid var(--doc-border);
+  border-radius:var(--doc-radius);background:var(--doc-surface)}
+.diagram svg{width:100%;height:auto;display:block}
+.diagram figcaption{margin-top:12px;font-size:12px;color:var(--doc-faint);text-align:center;
+  letter-spacing:.02em}
+.diagram figcaption code{font-size:.95em}
+.svg-band{fill:var(--svg-band);stroke:var(--svg-band-border);stroke-width:1;stroke-dasharray:4 5}
+.svg-band-num{font-family:var(--doc-mono);font-size:11px;font-weight:600;fill:var(--doc-faint);
+  letter-spacing:.1em}
+.svg-band-label{font-family:var(--doc-font);font-size:12.5px;font-weight:650;fill:var(--svg-label);
+  letter-spacing:.06em}
+.svg-node rect{fill:var(--svg-node);stroke:var(--svg-node-border);stroke-width:1}
+.svg-node text{font-family:var(--doc-font);fill:var(--doc-text-soft);text-anchor:middle;
+  font-size:12.5px;letter-spacing:.01em}
+.svg-node.host rect{stroke:var(--doc-accent-border);stroke-width:1.4}
+.svg-node.host text{fill:var(--doc-text);font-weight:650}
+.svg-node.core text{fill:var(--doc-text);font-weight:600}
+.svg-node.core rect{stroke:var(--doc-border-strong)}
+.svg-edge{fill:none;stroke:var(--svg-line);stroke-width:1.4;stroke-linejoin:round;stroke-linecap:round}
+.svg-arrow-head{fill:var(--svg-line)}
+.svg-edge-label{font-family:var(--doc-mono);font-size:11.5px;fill:var(--doc-muted);text-anchor:middle;
+  paint-order:stroke;stroke:var(--doc-bg);stroke-width:3.5px;stroke-linejoin:round}
+
+/* ---------- footer ---------- */
+.doc-foot{margin-top:64px;padding-top:22px;border-top:1px solid var(--doc-border);
+  display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;
+  font:500 11px/1.6 var(--doc-mono);color:var(--doc-faint);letter-spacing:.04em}
+
+/* ---------- floating ---------- */
+.to-top{position:fixed;right:22px;bottom:22px;width:40px;height:40px;border-radius:10px;
+  border:1px solid var(--doc-border);background:var(--doc-bg);color:var(--doc-muted);
+  display:grid;place-items:center;cursor:pointer;box-shadow:var(--doc-shadow);
+  opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .18s,transform .18s,color .16s;
+  z-index:80}
+.to-top.show{opacity:1;transform:none;pointer-events:auto}
+.to-top:hover{color:var(--doc-accent);border-color:var(--doc-accent-border)}
+.to-top svg{width:16px;height:16px}
+.toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,10px);
+  background:var(--doc-text);color:var(--doc-bg);font-size:12.5px;line-height:1;
+  padding:10px 14px;border-radius:8px;opacity:0;pointer-events:none;
+  transition:opacity .18s,transform .18s;z-index:130;box-shadow:var(--doc-shadow)}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+mark.hit{background:var(--doc-mark);color:inherit;border-radius:2px;padding:0 1px}
+.overlay{display:none}
+
+/* ---------- responsive ---------- */
+@media (min-width:1400px){
+  .main{margin-right:var(--doc-rail-w)}
+  .rail{display:block;position:fixed;top:var(--doc-topbar-h);right:0;bottom:0;
+    width:var(--doc-rail-w);overflow-y:auto;padding:18px 14px 72px;
+    border-left:1px solid var(--doc-border);background:var(--doc-bg)}
+  .rail-group{display:none}
+  .rail-group.is-active{display:block}
+  .rail-link{display:block;padding:4px 8px;font-size:12px;line-height:1.55;color:var(--doc-muted);
+    border-left:2px solid transparent;transition:color .16s,border-color .16s}
+  .rail-link:hover{color:var(--doc-text);text-decoration:none}
+  .rail-link.active{color:var(--doc-accent);border-left-color:var(--doc-accent)}
+  .rail-sec{font-weight:650;color:var(--doc-text-soft);margin-bottom:4px;font-size:12.5px}
+}
+@media (max-width:1099px){
+  :root{--doc-gutter:28px}
+  .main-inner{padding-top:30px;padding-bottom:110px}
+  .search{flex-basis:280px}
+}
+@media (max-width:899px){
+  .burger{display:inline-flex}
+  .badges{display:none}
+  .sidebar{width:300px;transform:translateX(-100%);transition:transform .18s ease;
+    box-shadow:0 18px 40px -20px rgba(15,23,42,.5);z-index:110}
+  body.nav-open .sidebar{transform:none}
+  .main{margin-left:0}
+  :root{--doc-gutter:18px}
+  .main-inner{padding-top:22px;padding-bottom:100px}
+  .hero h1{font-size:27px}
+  .doc .toc-grid{grid-template-columns:1fr}
+  .overlay{display:block;position:fixed;inset:var(--doc-topbar-h) 0 0 0;background:rgba(15,23,42,.42);
+    opacity:0;pointer-events:none;transition:opacity .18s;z-index:105}
+  body.nav-open .overlay{opacity:1;pointer-events:auto}
+  .brand-sub{display:none}
+  .search{flex-basis:auto;flex:1 1 auto}
+  .code pre{font-size:12px}
+  .gutter{font-size:12px}
+}
+@media (max-width:640px){
+  .topbar{gap:8px;padding:0 10px}
+  .brand-text{display:none}
+  .text-btn{display:none}
+  .doc h2{font-size:21px}
+  .doc h3{font-size:16.5px}
+  .hero-meta .chip:nth-child(n+4){display:none}
+}
+
+/* ---------- print ---------- */
+@media print{
+  :root{
+    --doc-bg:#fff;--doc-surface:#fff;--doc-surface-2:#f4f6f9;--doc-text:#111;
+    --doc-text-soft:#222;--doc-muted:#444;--doc-faint:#666;
+    --doc-border:#d8dde5;--doc-border-strong:#b9c2cf;--doc-accent:#1d4ed8;
+    --doc-accent-soft:#eef2ff;--doc-accent-border:#c7d2fe;
+    --doc-code-bg:#fbfbfc;--doc-code-border:#d8dde5;--doc-mark:#fde68a;
+    --doc-shadow:none;--svg-line:#9aa7b8;--svg-node:#fff;--svg-node-border:#c9d2de;
+    --svg-band:transparent;--svg-band-border:#e2e8f0;--svg-label:#555;
+  }
+  html{scroll-behavior:auto}
+  .topbar,.sidebar,.rail,.to-top,.progress,.overlay,.toast,.copy,.gutter,.search{display:none !important}
+  .main,.main-inner{margin:0 !important;max-width:none !important;padding:0 !important}
+  body{font-size:10.5pt;line-height:1.6;color:#111;background:#fff}
+  .doc h2{page-break-after:avoid;break-after:avoid;margin-top:22pt;padding-top:10pt}
+  .doc h3,.doc h4{page-break-after:avoid;break-after:avoid}
+  .code,.table-wrap,.diagram,.callout,figure,table{page-break-inside:avoid;break-inside:avoid}
+  .code pre{white-space:pre-wrap !important;word-break:break-word;overflow:visible !important}
+  .table-wrap{max-height:none !important;overflow:visible !important}
+  .doc thead th{position:static !important}
+  a{color:#111;text-decoration:underline}
+  a[href^="http"]::after{content:" (" attr(href) ")";font-size:.85em;color:#555;word-break:break-all}
+  .doc .anchor{display:none}
+  .hero{margin-bottom:16pt}
+  .toc-card{break-inside:avoid}
+}
+</style>
+</head>
+<body>
+<div class="progress" aria-hidden="true"><div class="progress-bar" id="pbar"></div></div>
+
+<header class="topbar">
+  <button class="icon-btn burger" id="burger" type="button" aria-label="打开章节导航">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">AK</span>
+    <span class="brand-text">
+      <span class="brand-title">AgentKit SDK 集成指南</span>
+      <span class="brand-sub">Integration Guide</span>
+    </span>
+  </div>
+  <div class="badges">
+    <span class="badge badge-accent">Go SDK</span>
+    <span class="badge">SSE v1</span>
+  </div>
+  <div class="topbar-spacer"></div>
+  <div class="search" id="searchWrap">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+    <input id="searchInput" type="text" inputmode="search" autocomplete="off" spellcheck="false"
+           placeholder="搜索章节、参数、接口…" aria-label="搜索文档">
+    <span class="search-count" id="searchCount"></span>
+    <kbd class="kbd" id="kbd">⌘K</kbd>
+  </div>
+  <div class="tools">
+    <button class="text-btn" id="linesBtn" type="button" aria-pressed="true" title="显示 / 隐藏代码行号">行号</button>
+    <button class="icon-btn" id="themeBtn" type="button" aria-label="切换主题" title="切换主题">
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6"/></svg>
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8.2 8.2 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="overlay" id="overlay" aria-hidden="true"></div>
+
+<aside class="sidebar" id="sidebar"><nav class="nav" id="nav" aria-label="章节导航"><div class="nav-head">章节</div><div class="nav-sec" data-text="1. 概述与架构"><a class="nav-link" href="#1-概述与架构">1. 概述与架构</a></div><div class="nav-sec" data-text="2. 快速接入（5 分钟跑通）"><a class="nav-link" href="#2-快速接入5-分钟跑通">2. 快速接入（5 分钟跑通）</a><ul class="nav-sub"><li data-text="2.1 最小完整 net/http 示例"><a href="#21-最小完整-nethttp-示例">2.1 最小完整 <code>net/http</code> 示例</a></li><li data-text="2.2 环境变量速配（LLMConfigFromEnv）"><a href="#22-环境变量速配llmconfigfromenv">2.2 环境变量速配（<code>LLMConfigFromEnv</code>）</a></li><li data-text="2.3 路由挂载与反向代理配置"><a href="#23-路由挂载与反向代理配置">2.3 路由挂载与反向代理配置</a></li><li data-text="2.4 Headless 无前端构建（agentkit_noui）"><a href="#24-headless-无前端构建agentkit_noui">2.4 Headless 无前端构建（<code>agentkit_noui</code>）</a></li></ul></div><div class="nav-sec" data-text="3. 身份认证、安全护栏与审计"><a class="nav-link" href="#3-身份认证安全护栏与审计">3. 身份认证、安全护栏与审计</a><ul class="nav-sub"><li data-text="3.1 ActorResolver 认证解析器"><a href="#31-actorresolver-认证解析器">3.1 <code>ActorResolver</code> 认证解析器</a></li><li data-text="3.2 安全护栏、限流与默认边界参数"><a href="#32-安全护栏限流与默认边界参数">3.2 安全护栏、限流与默认边界参数</a></li><li data-text="3.3 敏感信息脱敏（Redactor）与审计日志（AuditHook / AuditStore）"><a href="#33-敏感信息脱敏redactor与审计日志audithook--auditstore">3.3 敏感信息脱敏（<code>Redactor</code>）与审计日志（<code>AuditHook</code> / <code>AuditStore</code>）</a></li></ul></div><div class="nav-sec" data-text="4. LLM 通道与上下文管理"><a class="nav-link" href="#4-llm-通道与上下文管理">4. LLM 通道与上下文管理</a></div><div class="nav-sec" data-text="5. 自定义 System Prompt 扩展与系统时间上下文"><a class="nav-link" href="#5-自定义-system-prompt-扩展与系统时间上下文">5. 自定义 System Prompt 扩展与系统时间上下文</a><ul class="nav-sub"><li data-text="5.1 System Prompt 组装顺序"><a href="#51-system-prompt-组装顺序">5.1 System Prompt 组装顺序</a></li><li data-text="5.2 扩展 System Prompt 的四种方式"><a href="#52-扩展-system-prompt-的四种方式">5.2 扩展 System Prompt 的四种方式</a></li><li data-text="5.3 每轮系统时间上下文（[System Time Context]）"><a href="#53-每轮系统时间上下文system-time-context">5.3 每轮系统时间上下文（<code>[System Time Context]</code>）</a></li></ul></div><div class="nav-sec" data-text="6. Workspace 规范、Skills 与附件上传"><a class="nav-link" href="#6-workspace-规范skills-与附件上传">6. Workspace 规范、Skills 与附件上传</a><ul class="nav-sub"><li data-text="6.1 AGENTS.md 与渐进式 Skills 加载"><a href="#61-agentsmd-与渐进式-skills-加载">6.1 <code>AGENTS.md</code> 与渐进式 Skills 加载</a></li><li data-text="6.2 Workspace 附件上传配置与运行机制"><a href="#62-workspace-附件上传配置与运行机制">6.2 Workspace 附件上传配置与运行机制</a></li></ul></div><div class="nav-sec" data-text="7. 工具体系（内置套件 + 自定义工具）"><a class="nav-link" href="#7-工具体系内置套件--自定义工具">7. 工具体系（内置套件 + 自定义工具）</a><ul class="nav-sub"><li data-text="7.1 内置工具套件（Config.Builtins）"><a href="#71-内置工具套件configbuiltins">7.1 内置工具套件（<code>Config.Builtins</code>）</a></li><li data-text="7.2 编写自定义业务工具"><a href="#72-编写自定义业务工具">7.2 编写自定义业务工具</a></li></ul></div><div class="nav-sec" data-text="8. HITL 人工审批与交互式表单"><a class="nav-link" href="#8-hitl-人工审批与交互式表单">8. HITL 人工审批与交互式表单</a><ul class="nav-sub"><li data-text="8.1 三种审批模式（Config.ApprovalMode）"><a href="#81-三种审批模式configapprovalmode">8.1 三种审批模式（<code>Config.ApprovalMode</code>）</a></li><li data-text="8.2 中断恢复与 ask_user 表单"><a href="#82-中断恢复与-ask_user-表单">8.2 中断恢复与 <code>ask_user</code> 表单</a></li></ul></div><div class="nav-sec" data-text="9. 斜杠指令（/xxx Slash Commands）"><a class="nav-link" href="#9-斜杠指令xxx-slash-commands">9. 斜杠指令（<code>/xxx</code> Slash Commands）</a><ul class="nav-sub"><li data-text="注册自定义业务指令（agent.RegisterCommands）"><a href="#注册自定义业务指令agentregistercommands">注册自定义业务指令（<code>agent.RegisterCommands</code>）</a></li></ul></div><div class="nav-sec" data-text="10. 持久化存储（PostgreSQL / SQLite / Memory）"><a class="nav-link" href="#10-持久化存储postgresql--sqlite--memory">10. 持久化存储（PostgreSQL / SQLite / Memory）</a></div><div class="nav-sec" data-text="11. 前端嵌入、主题定制与跨窗口桥接"><a class="nav-link" href="#11-前端嵌入主题定制与跨窗口桥接">11. 前端嵌入、主题定制与跨窗口桥接</a><ul class="nav-sub"><li data-text="11.1 一行悬浮抽屉 / 内联挂件（/embed.js）"><a href="#111-一行悬浮抽屉--内联挂件embedjs">11.1 一行悬浮抽屉 / 内联挂件（<code>/embed.js</code>）</a></li><li data-text="11.2 iframe postMessage 桥接协议与跨域嵌入"><a href="#112-iframe-postmessage-桥接协议与跨域嵌入">11.2 <code>iframe</code> <code>postMessage</code> 桥接协议与跨域嵌入</a></li><li data-text="11.3 主题变量、自定义 CSS、欢迎页与宿主静态资源"><a href="#113-主题变量自定义-css欢迎页与宿主静态资源">11.3 主题变量、自定义 CSS、欢迎页与宿主静态资源</a></li></ul></div><div class="nav-sec" data-text="12. Go 进程内编程式调用（Headless / Cron / Worker）"><a class="nav-link" href="#12-go-进程内编程式调用headless--cron--worker">12. Go 进程内编程式调用（Headless / Cron / Worker）</a></div><div class="nav-sec" data-text="13. HTTP API 速查表"><a class="nav-link" href="#13-http-api-速查表">13. HTTP API 速查表</a></div><div class="nav-sec" data-text="14. 生产上线检查清单与常见问题"><a class="nav-link" href="#14-生产上线检查清单与常见问题">14. 生产上线检查清单与常见问题</a><ul class="nav-sub"><li data-text="上线前检查清单"><a href="#上线前检查清单">上线前检查清单</a></li><li data-text="常见问题排查"><a href="#常见问题排查">常见问题排查</a></li></ul></div></nav></aside>
+
+<main class="main">
+  <div class="main-inner">
+    <article class="doc" id="doc">
+<header class="hero"><div class="hero-kicker">AGENTKIT · INTEGRATION GUIDE</div><h1>AgentKit SDK 集成指南</h1><p class="hero-lead">本文档面向将 <code>agentkit</code> 嵌入现有 Go Web 服务或后台任务系统的工程团队，涵盖架构概览、快速接入、认证安全、Prompt 扩展、系统时间注入、Workspace 与附件上传、工具开发、HITL 审批流、持久化存储、前端嵌入定制以及 HTTP API 契约。</p><div class="hero-meta"><span class="chip"><b>14</b> 个章节</span><span class="chip"><b>18</b> 个代码块</span><span class="chip"><b>6</b> 张表格</span><span class="chip chip-accent">Go SDK</span><span class="chip">SSE v1</span></div></header>
+
+<nav class="toc-card" id="目录" aria-label="文档目录"><div class="toc-card-head"><span class="toc-card-title">目录</span><span class="toc-card-sub">14 个章节</span></div><ol class="toc-grid"><li><a href="#1-概述与架构"><span class="toc-num">01</span><span class="toc-text">概述与架构</span></a></li><li><a href="#2-快速接入5-分钟跑通"><span class="toc-num">02</span><span class="toc-text">快速接入（5 分钟跑通）</span></a></li><li><a href="#3-身份认证安全护栏与审计"><span class="toc-num">03</span><span class="toc-text">身份认证、安全护栏与审计</span></a></li><li><a href="#4-llm-通道与上下文管理"><span class="toc-num">04</span><span class="toc-text">LLM 通道与上下文管理</span></a></li><li><a href="#5-自定义-system-prompt-扩展与系统时间上下文"><span class="toc-num">05</span><span class="toc-text">自定义 System Prompt 扩展与系统时间上下文</span></a></li><li><a href="#6-workspace-规范skills-与附件上传"><span class="toc-num">06</span><span class="toc-text">Workspace 规范、Skills 与附件上传</span></a></li><li><a href="#7-工具体系内置套件--自定义工具"><span class="toc-num">07</span><span class="toc-text">工具体系（内置套件 + 自定义工具）</span></a></li><li><a href="#8-hitl-人工审批与交互式表单"><span class="toc-num">08</span><span class="toc-text">HITL 人工审批与交互式表单</span></a></li><li><a href="#9-斜杠指令xxx-slash-commands"><span class="toc-num">09</span><span class="toc-text">斜杠指令（`/xxx` Slash Commands）</span></a></li><li><a href="#10-持久化存储postgresql--sqlite--memory"><span class="toc-num">10</span><span class="toc-text">持久化存储（PostgreSQL / SQLite / Memory）</span></a></li><li><a href="#11-前端嵌入主题定制与跨窗口桥接"><span class="toc-num">11</span><span class="toc-text">前端嵌入、主题定制与跨窗口桥接</span></a></li><li><a href="#12-go-进程内编程式调用headless--cron--worker"><span class="toc-num">12</span><span class="toc-text">Go 进程内编程式调用（Headless / Cron / Worker）</span></a></li><li><a href="#13-http-api-速查表"><span class="toc-num">13</span><span class="toc-text">HTTP API 速查表</span></a></li><li><a href="#14-生产上线检查清单与常见问题"><span class="toc-num">14</span><span class="toc-text">生产上线检查清单与常见问题</span></a></li></ol></nav>
+<h2 id="1-概述与架构" data-sec="1-概述与架构">1. 概述与架构<a class="anchor" href="#1-概述与架构" aria-label="复制章节链接">#</a></h2>
+<p><code>agentkit</code> 是一个与业务域解耦的可嵌入 Go Web Agent SDK，基于 CloudWeGo Eino（<code>adk.ChatModelAgent</code>）、Vercel AI SDK UI Message Stream v1（<code>x-vercel-ai-ui-message-stream: v1</code>）以及内置打包的 React 控制台 SPA（通过 <code>//go:embed all:ui/dist</code> 单二进制发布）。</p>
+<p>核心设计原则：</p>
+<ul><li><strong>零外部框架耦合</strong>：公开根包 <code>package agentkit</code> 仅导入 Go 标准库与 <code>agentkit/internal/*</code>，不向宿主暴露 Eino 内部类型。</li><li><strong>多实例进程内隔离</strong>：单个 Go 进程内可创建多个独立的 <code>*agentkit.Agent</code> 实例，各自拥有独立的 <code>LLMConfig</code>、工具集、权限策略、Workspace、存储前缀与挂载路由（例如 <code>/_agent</code> 与 <code>/_branded</code>）。</li><li><strong>默认 Fail-Closed 安全模型</strong>：未配置 <code>ActorResolver</code> 时所有 API 请求拒绝并返回 <code>401</code>；未配置 <code>CheckpointStore</code> 时需确认工具在非 <code>yolo</code> 模式下直接阻断而不静默放行。</li></ul>
+<figure class="diagram"><svg class="arch" viewBox="0 0 1040 700" role="img" aria-label="AgentKit 分层架构图：宿主层、HTTP 与 Agent 核心层、引擎层、LLM 层"><defs><marker id="ah" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path class="svg-arrow-head" d="M0,0 L10,5 L0,10 z"/></marker></defs><rect class="svg-band" x="0" y="26" width="1040" height="120" rx="14"/><text class="svg-band-num" x="22" y="52">01</text><text class="svg-band-label" x="46" y="52">宿主层</text><rect class="svg-band" x="0" y="164" width="1040" height="260" rx="14"/><text class="svg-band-num" x="22" y="190">02</text><text class="svg-band-label" x="46" y="190">HTTP / Agent 核心层</text><rect class="svg-band" x="0" y="444" width="1040" height="112" rx="14"/><text class="svg-band-num" x="22" y="470">03</text><text class="svg-band-label" x="46" y="470">引擎层</text><rect class="svg-band" x="0" y="576" width="1040" height="112" rx="14"/><text class="svg-band-num" x="22" y="602">04</text><text class="svg-band-label" x="46" y="602">LLM 层</text><path class="svg-edge" d="M410,124 L258,196" marker-end="url(#ah)"/><path class="svg-edge" d="M630,124 L782,196" marker-end="url(#ah)"/><path class="svg-edge" d="M92,260 L92,292" marker-end="url(#ah)"/><path class="svg-edge" d="M258,260 L258,292" marker-end="url(#ah)"/><path class="svg-edge" d="M424,260 L424,292" marker-end="url(#ah)"/><path class="svg-edge" d="M616,260 L616,292" marker-end="url(#ah)"/><path class="svg-edge" d="M782,260 L782,292" marker-end="url(#ah)"/><path class="svg-edge" d="M948,260 L948,292" marker-end="url(#ah)"/><path class="svg-edge" d="M536,228 L520,228 L520,476" marker-end="url(#ah)"/><path class="svg-edge" d="M520,544 L520,608" marker-end="url(#ah)"/><text class="svg-edge-label" x="334" y="160">Mount / HandlerAt / embed.js</text><text class="svg-edge-label" x="706" y="160">Agent.Run / Agent.Ask</text><g class="svg-node host"><rect x="340" y="56" width="360" height="68" rx="9"/><text x="520.0" y="95.8"><tspan x="520.0" dy="0.0">宿主服务 / Web 页面</tspan></text></g><g class="svg-node core"><rect x="12" y="196" width="492" height="64" rx="9"/><text x="258.0" y="233.2"><tspan x="258.0" dy="0.0">internal/server (net/http.Handler)</tspan></text></g><g class="svg-node core"><rect x="536" y="196" width="492" height="64" rx="9"/><text x="782.0" y="233.2"><tspan x="782.0" dy="0.0">package agentkit (Agent 核心)</tspan></text></g><g class="svg-node leaf"><rect x="12" y="292" width="160" height="100" rx="9"/><text x="92.0" y="338.0"><tspan x="92.0" dy="0.0">ActorResolver +</tspan><tspan x="92.0" dy="17.0">配额/限流</tspan></text></g><g class="svg-node leaf"><rect x="178" y="292" width="160" height="100" rx="9"/><text x="258.0" y="338.0"><tspan x="258.0" dy="0.0">UploadStore</tspan><tspan x="258.0" dy="17.0">(.agentkit/uploads)</tspan></text></g><g class="svg-node leaf"><rect x="344" y="292" width="160" height="100" rx="9"/><text x="424.0" y="338.0"><tspan x="424.0" dy="0.0">internal/datastream</tspan><tspan x="424.0" dy="17.0">(SSE v1)</tspan></text></g><g class="svg-node leaf"><rect x="536" y="292" width="160" height="100" rx="9"/><text x="616.0" y="329.5"><tspan x="616.0" dy="0.0">PromptProvider +</tspan><tspan x="616.0" dy="17.0">Workspace +</tspan><tspan x="616.0" dy="17.0">Extenders</tspan></text></g><g class="svg-node leaf"><rect x="702" y="292" width="160" height="100" rx="9"/><text x="782.0" y="338.0"><tspan x="782.0" dy="0.0">内置套件 / 自定义</tspan><tspan x="782.0" dy="17.0">Tool / SlashCommand</tspan></text></g><g class="svg-node leaf"><rect x="868" y="292" width="160" height="100" rx="9"/><text x="948.0" y="329.5"><tspan x="948.0" dy="0.0">SessionStore /</tspan><tspan x="948.0" dy="17.0">CheckpointStore /</tspan><tspan x="948.0" dy="17.0">AuditStore</tspan></text></g><g class="svg-node core"><rect x="230" y="476" width="580" height="68" rx="9"/><text x="520.0" y="515.2"><tspan x="520.0" dy="0.0">internal/engine (Eino ADK + HITL + Vision)</tspan></text></g><g class="svg-node core"><rect x="230" y="608" width="580" height="68" rx="9"/><text x="520.0" y="647.2"><tspan x="520.0" dy="0.0">OpenAI-compatible LLM / SummaryModel / JudgeModel</tspan></text></g></svg><figcaption>图 1 · AgentKit 运行时分层架构（由原 <code>flowchart LR</code> 重绘）</figcaption></figure>
+<h2 id="2-快速接入5-分钟跑通" data-sec="2-快速接入5-分钟跑通">2. 快速接入（5 分钟跑通）<a class="anchor" href="#2-快速接入5-分钟跑通" aria-label="复制章节链接">#</a></h2>
+<h3 id="21-最小完整-nethttp-示例" data-sec="2-快速接入5-分钟跑通">2.1 最小完整 <code>net/http</code> 示例<a class="anchor" href="#21-最小完整-nethttp-示例" aria-label="复制小节链接">#</a></h3>
+<aside class="callout"><span class="callout-tag">说明</span><div class="callout-body">当前仓库 <code>go.mod</code> 模块名为 <code>module github.com/SummerTea/agentkit</code>（<code>examples/demo/go.mod</code> 已通过 <code>replace github.com/SummerTea/agentkit =&gt; ../..</code> 指向本地仓库）。</div></aside>
+<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">package main
+
+import (
+	"log"
+	"net/http"
+	"os"
+
+	"github.com/SummerTea/agentkit"
+)
+
+func main() {
+	agent, err := agentkit.New(agentkit.Config{
+		Name:                      "ops-copilot",
+		Description:               "Operations and diagnostics assistant",
+		ApprovalMode:              agentkit.ApprovalModeAuto,
+		AllowApprovalModeOverride: true,
+
+		// 1. 从环境变量加载 LLM 配置（前缀默认 "AGENTKIT_LLM"）
+		LLM: agentkit.LLMConfigFromEnv("AGENTKIT_LLM"),
+
+		// 2. 配置工作区（加载 AGENTS.md / Skills，并启用沙箱附件上传）
+		Workspace: agentkit.WorkspaceConfig{
+			Dir:             ".",
+			SkillPromptMode: "auto",
+		},
+
+		// 3. 一键启用标准内置工具套件（FS + Exec + Runtime + ask_user）
+		Builtins: agentkit.BuiltinsStandard("."),
+
+		// 4. 必须配置 ActorResolver，否则 API 默认 fail-closed 返回 401
+		ActorResolver: agentkit.BearerTokenResolver(map[string]agentkit.Actor{
+			os.Getenv("AGENT_TOKEN"): {
+				ID:    "operator-1",
+				Name:  "Ops Engineer",
+				Roles: []string{"sre"},
+			},
+		}),
+
+		// 5. 可选：追加自定义系统提示词
+		ExtraSystemPrompt: "所有运维结论必须附带具体工具查询到的指标依据。",
+	})
+	if err != nil {
+		log.Fatalf("init agent: %v", err)
+	}
+	defer agent.Close()
+
+	mux := http.NewServeMux()
+	// 自动注册 "/_agent"（301 跳转至 "/_agent/"）与 "/_agent/" 子路由
+	agent.Mount(mux, "/_agent")
+
+	log.Println("listening on :8080 (UI at http://127.0.0.1:8080/_agent/)")
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}</code></pre></div></figure>
+<h3 id="22-环境变量速配llmconfigfromenv" data-sec="2-快速接入5-分钟跑通">2.2 环境变量速配（<code>LLMConfigFromEnv</code>）<a class="anchor" href="#22-环境变量速配llmconfigfromenv" aria-label="复制小节链接">#</a></h3>
+<p>调用 <code>agentkit.LLMConfigFromEnv(prefix)</code>（空字符串默认 <code>"AGENTKIT_LLM"</code>）会读取以下环境变量：</p>
+<div class="table-wrap"><table><thead><tr><th class="al-left">环境变量（默认前缀）</th><th class="al-left">对应字段</th><th class="al-left">说明</th></tr></thead><tbody><tr><td class="al-left"><code>AGENTKIT_LLM_BASE_URL</code></td><td class="al-left"><code>LLMConfig.BaseURL</code></td><td class="al-left">OpenAI 兼容接口地址，如 <code>https://api.openai.com/v1</code></td></tr><tr><td class="al-left"><code>AGENTKIT_LLM_API_KEY</code></td><td class="al-left"><code>LLMConfig.APIKey</code></td><td class="al-left">模型通道密钥</td></tr><tr><td class="al-left"><code>AGENTKIT_LLM_MODEL</code></td><td class="al-left"><code>LLMConfig.Model</code></td><td class="al-left">主模型名称，如 <code>gpt-4o-mini</code></td></tr><tr><td class="al-left"><code>AGENTKIT_LLM_CONTEXT_WINDOW</code></td><td class="al-left"><code>LLMConfig.ContextWindow</code></td><td class="al-left">上下文窗口大小（默认 <code>128000</code>）</td></tr><tr><td class="al-left"><code>AGENTKIT_LLM_VISION</code></td><td class="al-left"><code>LLMConfig.SupportsVision</code></td><td class="al-left"><code>"true"</code> 或 <code>"1"</code> 开启多模态图片输入</td></tr><tr><td class="al-left"><code>AGENTKIT_LLM_REASONING</code></td><td class="al-left"><code>LLMConfig.SupportsReasoning</code></td><td class="al-left"><code>"true"</code> 或 <code>"1"</code> 开启推理流标识</td></tr><tr><td class="al-left"><code>AGENTKIT_LLM_REASONING_EFFORT</code></td><td class="al-left"><code>LLMConfig.ReasoningEffort</code></td><td class="al-left"><code>"low"</code> / <code>"medium"</code> / <code>"high"</code></td></tr></tbody></table></div>
+<h3 id="23-路由挂载与反向代理配置" data-sec="2-快速接入5-分钟跑通">2.3 路由挂载与反向代理配置<a class="anchor" href="#23-路由挂载与反向代理配置" aria-label="复制小节链接">#</a></h3>
+<h4 id="nethttp" data-sec="2-快速接入5-分钟跑通"><code>net/http</code></h4>
+<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">// 方式一：直接注册到 http.ServeMux
+agent.Mount(mux, "/_agent")
+
+// 方式二：获取已自动 StripPrefix 的 http.Handler 挂载到自定义路由器
+handler := agent.HandlerAt("/_agent")</code></pre></div></figure>
+<h4 id="gin--echo" data-sec="2-快速接入5-分钟跑通">Gin / Echo</h4>
+<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">// Gin
+r.Any("/_agent/*path", gin.WrapH(agent.HandlerAt("/_agent")))
+r.GET("/_agent", gin.WrapH(agent.HandlerAt("/_agent")))
+
+// Echo
+e.Any("/_agent/*", echo.WrapHandler(agent.HandlerAt("/_agent")))
+e.GET("/_agent", echo.WrapHandler(agent.HandlerAt("/_agent")))</code></pre></div></figure>
+<h4 id="nginx-反向代理关键配置" data-sec="2-快速接入5-分钟跑通">Nginx 反向代理关键配置</h4>
+<p>流式 SSE 响应必须关闭代理缓冲，同时根据 <code>Workspace.Uploads.MaxFileBytes</code> 放宽请求体大小：</p>
+<figure class="code" data-lang="nginx"><div class="code-head"><span class="code-lang">Nginx</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-nginx">location /_agent/ {
+    proxy_pass http://127.0.0.1:8080/_agent/;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_cache off;
+    chunked_transfer_encoding on;
+    client_max_body_size 50m;
+}</code></pre></div></figure>
+<h3 id="24-headless-无前端构建agentkit_noui" data-sec="2-快速接入5-分钟跑通">2.4 Headless 无前端构建（<code>agentkit_noui</code>）<a class="anchor" href="#24-headless-无前端构建agentkit_noui" aria-label="复制小节链接">#</a></h3>
+<p>如果只需要纯后端 HTTP API 或进程内 <code>Agent.Run</code> / <code>Agent.Ask</code>，不希望打入约 1 MB 的嵌入前端静态资源，可加编译标签：</p>
+<figure class="code" data-lang="bash"><div class="code-head"><span class="code-lang">Bash</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-bash">go build -tags agentkit_noui ./...</code></pre></div></figure>
+<p>也可同时在配置中设置 <code>UI: agentkit.UIConfig{DisableUI: true}</code> 显式关闭 UI 路由（<code>/api/*</code> 仍正常工作）。</p>
+<h2 id="3-身份认证安全护栏与审计" data-sec="3-身份认证安全护栏与审计">3. 身份认证、安全护栏与审计<a class="anchor" href="#3-身份认证安全护栏与审计" aria-label="复制章节链接">#</a></h2>
+<h3 id="31-actorresolver-认证解析器" data-sec="3-身份认证安全护栏与审计">3.1 <code>ActorResolver</code> 认证解析器<a class="anchor" href="#31-actorresolver-认证解析器" aria-label="复制小节链接">#</a></h3>
+<p>所有 HTTP API（除 <code>/api/health</code>、<code>/api/config</code> 基础展示、静态 UI 资源和 <code>/custom.css</code> <code>/embed.js</code> <code>/host-assets/</code> 外）均强制经过 <code>Config.ActorResolver</code> 校验。返回 <code>error</code> 或 <code>Actor.ID</code> 为空会直接拒绝并返回 <code>401 Unauthorized</code>。</p>
+<p>SDK 提供 4 个内置解析器：</p>
+<ol><li><strong><code>BearerTokenResolver(tokens map[string]Actor)</code></strong>：使用恒定时间比对（<code>subtle.ConstantTimeCompare</code>）校验 <code>Authorization: Bearer &lt;token&gt;</code>。</li><li><strong><code>HeaderActorResolver(idHeader, nameHeader, rolesHeader string)</code></strong>：信任上游认证网关透传的请求头（例如 <code>X-Forwarded-User</code>、<code>X-Forwarded-Name</code>、<code>X-Forwarded-Roles</code>，roles 按逗号分隔）。</li><li><strong><code>StaticActorResolver(actor Actor)</code></strong>：固定单租户身份（仅适用于已处于内网/VPN/网关鉴权保护后的运维台；<code>actor.ID</code> 为空同样 fail-closed）。</li><li><strong><code>ChainActorResolvers(resolvers ...ActorResolver)</code></strong>：按顺序依次尝试，返回第一个成功且 <code>ID</code> 非空的 <code>Actor</code>。</li></ol>
+<p>典型生产组合（同时支持宿主 Cookie 登录态与 API/iframe Bearer Token）：</p>
+<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">cookieResolver := func(_ context.Context, r *http.Request) (agentkit.Actor, error) {
+	c, err := r.Cookie("host_session")
+	if err != nil {
+		return agentkit.Actor{}, agentkit.ErrUnauthenticated
+	}
+	user, err := verifySessionCookie(c.Value)
+	if err != nil {
+		return agentkit.Actor{}, agentkit.ErrUnauthenticated
+	}
+	return agentkit.Actor{ID: user.ID, Name: user.Name, Roles: user.Roles}, nil
+}
+
+resolver := agentkit.ChainActorResolvers(
+	agentkit.BearerTokenResolver(apiTokens),
+	cookieResolver,
+)</code></pre></div></figure>
+<h3 id="32-安全护栏限流与默认边界参数" data-sec="3-身份认证安全护栏与审计">3.2 安全护栏、限流与默认边界参数<a class="anchor" href="#32-安全护栏限流与默认边界参数" aria-label="复制小节链接">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th class="al-left">配置字段 / 常量</th><th class="al-left">默认值</th><th class="al-left">说明</th></tr></thead><tbody><tr><td class="al-left"><code>Config.MaxSteps</code> / <code>DefaultMaxSteps</code></td><td class="al-left"><code>16</code></td><td class="al-left">单轮推理最大工具迭代步数</td></tr><tr><td class="al-left"><code>Config.ToolTimeout</code> / <code>DefaultToolTimeout</code></td><td class="al-left"><code>30s</code></td><td class="al-left">单次工具调用超时上限</td></tr><tr><td class="al-left"><code>Config.MaxToolOutputBytes</code> / <code>DefaultMaxToolOutputBytes</code></td><td class="al-left"><code>64 KiB</code></td><td class="al-left">工具输出截断阈值（UTF-8 安全截断）</td></tr><tr><td class="al-left"><code>LLMConfig.HTTPTimeout</code> / <code>DefaultLLMTimeout</code></td><td class="al-left"><code>120s</code></td><td class="al-left">LLM HTTP 请求超时</td></tr><tr><td class="al-left"><code>LLMConfig.JudgeTimeout</code> / <code>DefaultJudgeTimeout</code></td><td class="al-left"><code>15s</code></td><td class="al-left"><code>auto</code> 审批模式旁路评估超时</td></tr><tr><td class="al-left"><code>LLMConfig.ContextWindow</code> / <code>DefaultMaxContextTokens</code></td><td class="al-left"><code>128000</code></td><td class="al-left">上下文窗口大小</td></tr><tr><td class="al-left"><code>LLMConfig.AutoCompactThreshold</code> / <code>DefaultAutoCompactThreshold</code></td><td class="al-left"><code>0.85</code></td><td class="al-left">自动压缩触发比例（85%）</td></tr><tr><td class="al-left"><code>Config.CheckpointTTL</code> / <code>DefaultCheckpointTTL</code></td><td class="al-left"><code>24h</code></td><td class="al-left">过期 HITL Checkpoint 自动清理周期（<code>&lt;0</code> 关闭）</td></tr><tr><td class="al-left"><code>Config.MaxConcurrentRunsPerActor</code> / <code>DefaultMaxConcurrentRunsPerActor</code></td><td class="al-left"><code>4</code></td><td class="al-left">单操作者并发对话上限（<code>&lt;0</code> 关闭）</td></tr><tr><td class="al-left"><code>Config.RateLimitPerMinute</code> / <code>DefaultRateLimitPerMinute</code></td><td class="al-left"><code>30</code></td><td class="al-left">单操作者每分钟请求速率上限（<code>&lt;0</code> 关闭）</td></tr><tr><td class="al-left"><code>Config.ReadOnlyMode</code></td><td class="al-left"><code>false</code></td><td class="al-left">为 <code>true</code> 时拦截所有 <code>ReadOnly() == false</code> 的工具</td></tr></tbody></table></div>
+<h3 id="33-敏感信息脱敏redactor与审计日志audithook--auditstore" data-sec="3-身份认证安全护栏与审计">3.3 敏感信息脱敏（<code>Redactor</code>）与审计日志（<code>AuditHook</code> / <code>AuditStore</code>）<a class="anchor" href="#33-敏感信息脱敏redactor与审计日志audithook--auditstore" aria-label="复制小节链接">#</a></h3>
+<ul><li><strong><code>Redactor</code></strong>：<code>Config.Redactor</code> 为 <code>nil</code> 时自动启用 <code>DefaultRedactor()</code>（脱敏 Bearer Token、<code>sk-/pk-/rk-/ghp_...</code> 密钥、JWT 以及 JSON/kv 中的 <code>password</code>/<code>secret</code>/<code>api_key</code>/<code>token</code> 字段），作用于工具入参/出参持久化与进入 LLM 的工具输出。可使用 <code>ChainRedactors</code> 叠加自定义正则或函数 <code>RedactorFunc</code>。</li><li><strong>审计事件</strong>：<code>run.start</code>、<code>run.finish</code>、<code>run.error</code>、<code>run.interrupted</code>、<code>run.quota</code>、<code>tool.call</code>、<code>command.exec</code>、<code>approval.auto</code>、<code>approval.judge</code>、<code>approval.resume</code>、<code>session.compact</code>、<code>session.auto_compact</code>、<code>workspace.upload</code>、<code>workspace.upload.delete</code> 等事件会同步写入 <code>AuditStore</code>（配置 <code>Database</code> 或默认 <code>MemoryStore</code> 时自动装配）并回调 <code>Config.AuditHook</code>。</li><li><strong>日志查询权限</strong>：<code>GET /api/logs</code> 默认仅返回当前操作者自己的记录；传入 <code>?scope=all</code> 时要求 <code>Actor.Roles</code> 包含 <code>admin</code>、<code>sre</code>、<code>ops</code>、<code>operator</code> 或 <code>auditor</code>（大小写不敏感），否则返回 <code>403</code>。</li></ul>
+<h2 id="4-llm-通道与上下文管理" data-sec="4-llm-通道与上下文管理">4. LLM 通道与上下文管理<a class="anchor" href="#4-llm-通道与上下文管理" aria-label="复制章节链接">#</a></h2>
+<p><code>LLMConfig</code> 支持与宿主系统完全独立的模型配置与多模型分工：</p>
+<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">LLM: agentkit.LLMConfig{
+	BaseURL:              "https://api.openai.com/v1",
+	APIKey:               os.Getenv("OPENAI_API_KEY"),
+	Model:                "gpt-4o",
+	ContextWindow:        128000,
+	AutoCompactThreshold: 0.85,
+	SupportsVision:       true,
+	SupportsReasoning:    true,
+	ReasoningEffort:      "medium", // "low" | "medium" | "high"
+	Headers:              map[string]string{"X-Tenant": "ops"},
+	// 可选：低成本摘要小模型（用于自动/手动上下文压缩）
+	SummaryModel: &amp;agentkit.LLMConfig{Model: "gpt-4o-mini"},
+	// 可选：低延迟安全裁判模型（用于 ApprovalModeAuto）
+	JudgeModel:   &amp;agentkit.LLMConfig{Model: "gpt-4o-mini"},
+	JudgeTimeout: 15 * time.Second,
+}</code></pre></div></figure>
+<ul><li><strong>运行时热切换模型</strong>：<code>agent.UpdateLLM(nextLLMConfig)</code> 可在不重启服务或重建 <code>http.Handler</code> 的前提下原子替换底层引擎（若未显式填写 <code>ContextWindow</code>/<code>AutoCompactThreshold</code> 会继承旧配置）。</li><li><strong>自定义 Token 统计</strong>：<code>Config.TokenCounter</code> 默认使用中英文启发式估算 <code>EstimateTokens</code>（ASCII ~4 chars/token、多字节/中文 ~1.5 runes/token）；可替换为 <code>tiktoken-go</code> 等实现 <code>TokenCounter</code>。</li><li><strong>上下文压缩</strong>：当 <code>POST /api/chat</code> 输入消息数 <code>&gt; 4</code> 且估算 Token 占比达到 <code>AutoCompactThreshold</code> 时，自动调用 <code>SummaryModel</code>（或主模型）压缩早期轮次并向前端推送 <code>data-compacted</code> 事件；也可通过界面或 <code>POST /api/sessions/{id}/compact</code> 手动触发。</li></ul>
+<h2 id="5-自定义-system-prompt-扩展与系统时间上下文" data-sec="5-自定义-system-prompt-扩展与系统时间上下文">5. 自定义 System Prompt 扩展与系统时间上下文<a class="anchor" href="#5-自定义-system-prompt-扩展与系统时间上下文" aria-label="复制章节链接">#</a></h2>
+<h3 id="51-system-prompt-组装顺序" data-sec="5-自定义-system-prompt-扩展与系统时间上下文">5.1 System Prompt 组装顺序<a class="anchor" href="#51-system-prompt-组装顺序" aria-label="复制小节链接">#</a></h3>
+<p>每次构建系统提示词时，<code>Agent</code> 按以下确定性顺序组装各段落（空内容自动跳过，段落之间以 <code>\n\n</code> 连接）：</p>
+<ol><li><strong>基础提示词</strong>：<code>Config.PromptProvider</code>（未设置时默认 <code>DefaultPromptProvider(Config.SystemPrompt)</code>，自动包含 <code>[Authenticated Actor]</code> 和 <code>[Current Host Page Context]</code>）。</li><li><strong>Workspace 指令与技能</strong>：<code>Workspace.PromptSupplement()</code>（<code>AGENTS.md</code> + 发现的 <code>SKILL.md</code>）。</li><li><strong>Workspace 附件指引</strong>：启用附件上传时自动注入 <code>[Workspace Attachments]</code>，声明附件所在相对目录及当前可用的文件/图片检查工具（如 <code>read_file</code>、<code>tail_file</code>、<code>grep_search</code>、<code>stat_file</code>、<code>read_image</code>、<code>list_dir</code>）。</li><li><strong>静态扩展段落</strong>：<code>Config.ExtraSystemPrompt</code> 与运行期 <code>agent.AppendSystemPrompt(...)</code>。</li><li><strong>动态扩展提供器</strong>：<code>Config.PromptExtenders</code> 与运行期 <code>agent.ExtendSystemPrompt(...)</code> 按注册顺序逐个求值。</li><li><strong>单次调用指令</strong>：编程式调用时传入的 <code>RunInput.ExtraSystemPrompt</code>（仅对当次 <code>Run</code> 生效）。</li></ol>
+<h3 id="52-扩展-system-prompt-的四种方式" data-sec="5-自定义-system-prompt-扩展与系统时间上下文">5.2 扩展 System Prompt 的四种方式<a class="anchor" href="#52-扩展-system-prompt-的四种方式" aria-label="复制小节链接">#</a></h3>
+<p>如果希望<strong>保留</strong>默认的 <code>Actor</code>、<code>PageContext</code>、<code>AGENTS.md</code>、<code>Skills</code> 和 <code>[Workspace Attachments]</code> 注入，请使用扩展 API，而不要用纯静态字符串覆盖 <code>PromptProvider</code>：</p>
+<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">agent, err := agentkit.New(agentkit.Config{
+	SystemPrompt: "你是 GateX 平台智能运维助手。",
+
+	// 方式 1：启动期追加静态扩展段
+	ExtraSystemPrompt: "回答线上故障时，务必按【现象 -&gt; 根因 -&gt; 止血建议】三段输出。",
+
+	// 方式 2：启动期追加静态/动态扩展器列表
+	PromptExtenders: []agentkit.PromptProvider{
+		agentkit.PromptSection("安全规范", "严禁在回复中输出明文密码或私钥。"),
+		agentkit.PromptFunc(func(ctx context.Context, actor agentkit.Actor, pageCtx agentkit.PageContext) (string, error) {
+			cluster, _ := pageCtx["cluster"].(string)
+			if cluster == "" {
+				return "", nil
+			}
+			return fmt.Sprintf("[集群上下文]\n当前操作者 %s 正在查看集群 %s。", actor.ID, cluster), nil
+		}),
+	},
+	// ...
+})
+
+// 方式 3：运行时动态追加（线程安全，对后续 HTTP 与 Run 调用生效）
+agent.AppendSystemPrompt("发布窗口限制：每周五 18:00 后禁止非紧急变更。")
+agent.ExtendSystemPrompt(agentkit.PromptSection("灰度策略", "默认先放量 5% 观察 10 分钟。"))
+
+// 如需组合多个基础 PromptProvider 替换底座（同时保留 Workspace 与 Extenders）：
+agent.SetPromptProvider(agentkit.ComposePromptProviders(
+	agentkit.DefaultPromptProvider("定制底座提示词"),
+	agentkit.PromptSection("业务术语表", "GW=API Gateway；PAY=Payment Core"),
+))</code></pre></div></figure>
+<h3 id="53-每轮系统时间上下文system-time-context" data-sec="5-自定义-system-prompt-扩展与系统时间上下文">5.3 每轮系统时间上下文（<code>[System Time Context]</code>）<a class="anchor" href="#53-每轮系统时间上下文system-time-context" aria-label="复制小节链接">#</a></h3>
+<p>为避免将当前秒级时间写入 <code>SystemPrompt</code> 导致模型 Prefix/KV Cache 每秒失效，同时避免污染持久化的对话记录与侧边栏标题，<code>agentkit</code> 在<strong>每一轮提交给模型时</strong>：</p>
+<ul><li>向发往模型的最后一条 <code>user</code> 消息副本尾部瞬时注入 <code>[System Time Context]</code>（包含本地 RFC3339 时间、星期、时区及 UTC 时间）：<figure class="code" data-lang="text"><div class="code-head"><span class="code-lang">Text</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-text">[System Time Context]
+- Current local time: 2026-12-08T15:24:31+08:00 (Tuesday, CST)
+- Current UTC time: 2026-12-08T07:24:31Z</code></pre></div></figure></li><li><strong>适用范围</strong>：HTTP <code>POST /api/chat</code> 与编程式 <code>Agent.Run</code> / <code>Agent.Ask</code> 均自动生效。</li><li><strong>持久化隔离</strong>：写入 <code>SessionStore</code> 的原始消息与会话 <code>Title</code> 均<strong>不包含</strong>该时间块。</li><li><strong>自定义时钟 / 固定业务时区</strong>：通过 <code>Config.Now</code> 注入（测试可注入假时钟，多地域业务可强制返回指定时区）：<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">Now: func() time.Time {
+	loc := time.FixedZone("Asia/Shanghai", 8*3600)
+	return time.Now().In(loc)
+},</code></pre></div></figure></li></ul>
+<h2 id="6-workspace-规范skills-与附件上传" data-sec="6-workspace-规范skills-与附件上传">6. Workspace 规范、Skills 与附件上传<a class="anchor" href="#6-workspace-规范skills-与附件上传" aria-label="复制章节链接">#</a></h2>
+<h3 id="61-agentsmd-与渐进式-skills-加载" data-sec="6-workspace-规范skills-与附件上传">6.1 <code>AGENTS.md</code> 与渐进式 Skills 加载<a class="anchor" href="#61-agentsmd-与渐进式-skills-加载" aria-label="复制小节链接">#</a></h3>
+<p><code>Config.Workspace</code> 支持将二进制内嵌 <code>embed.FS</code> 与宿主机磁盘目录分层叠加（同名 Skill 磁盘覆盖内嵌，<code>AGENTS.md</code> 按 <code>FS</code> → <code>Dir</code> → inline <code>AgentsMD</code> 合并）：</p>
+<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">//go:embed all:workspace_assets
+var embeddedWS embed.FS
+
+subWS, _ := fs.Sub(embeddedWS, "workspace_assets")
+Workspace: agentkit.WorkspaceConfig{
+	FS:                  subWS,
+	Dir:                 "/srv/ops-workspace",
+	AgentsMD:            "补充规范：所有变更前先检查集群健康。",
+	SkillsDirs:          []string{"custom_skills"}, // 默认已扫描 .agents/skills 与 skills
+	SkillPromptMode:     "auto",                  // "auto" | "full" | "summary"
+	MaxPromptSkillBytes: 16 * 1024,               // auto/full 模式最大内联字节数
+	AutoReload:          true,                    // 每次构建提示词前自动重扫磁盘
+}</code></pre></div></figure>
+<ul><li><code>SkillPromptMode</code>:<ul><li><code>"auto"</code>（默认）：在 <code>MaxPromptSkillBytes</code> 预算内直接内联完整 <code>SKILL.md</code> 正文，超出预算的技能退化为摘要列表并引导模型按需调用内置 <code>load_skill</code> 工具。</li><li><code>"summary"</code>：仅注入技能名称与描述索引，强制按需调用 <code>load_skill</code> 读取正文及 <code>references/</code> 参考文档。</li><li><code>"full"</code>：优先内联正文（仍受 <code>MaxPromptSkillBytes</code> 总预算保护）。</li></ul></li><li>也可在外部变更文件后显式调用 <code>agent.ReloadWorkspace()</code>。</li></ul>
+<h3 id="62-workspace-附件上传配置与运行机制" data-sec="6-workspace-规范skills-与附件上传">6.2 Workspace 附件上传配置与运行机制<a class="anchor" href="#62-workspace-附件上传配置与运行机制" aria-label="复制小节链接">#</a></h3>
+<p>当配置了 <code>Workspace.Dir</code>（或启用了 <code>Builtins.FS</code> 且设置 <code>RootDir</code>）时，Workspace 附件上传能力<strong>默认自动开启</strong>（也可通过 <code>Workspace.Uploads</code> 精细控制或显式关闭）：</p>
+<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">Workspace: agentkit.WorkspaceConfig{
+	Dir: "/srv/ops-workspace",
+	Uploads: agentkit.WorkspaceUploadConfig{
+		Enabled:            agentkit.Bool(true),        // nil 时只要存在工作区根目录即自动开启
+		Dir:                ".agentkit/uploads",        // 相对工作区根目录的路径（默认 ".agentkit/uploads"）
+		MaxFileBytes:       20 * 1024 * 1024,           // 单文件上限（默认 20 MiB）
+		MaxFilesPerRequest: 10,                         // 单次请求最多文件数（默认 10）
+		AllowedExtensions:  []string{".log", ".txt", ".json", ".yaml", ".csv", ".png", ".jpg"},
+	},
+}</code></pre></div></figure>
+<h4 id="安全隔离与存储路径" data-sec="6-workspace-规范skills-与附件上传">安全隔离与存储路径</h4>
+<ul><li><strong>延迟建目录</strong>：初始化 <code>NewUploadStore</code> 时不会在磁盘创建 <code>.agentkit/uploads</code>，首次实际上传时按需创建。</li><li><strong>操作者与会话隔离</strong>：文件落盘路径为 <code>&lt;UploadDir&gt;/&lt;actorSlug-sha256前8位&gt;/&lt;sessionId&gt;/&lt;YYYYMMDD-HHMMSS&gt;-&lt;6位hex&gt;-&lt;安全文件名&gt;</code>；不同 <code>Actor.ID</code> 间严格隔离，跨操作者访问/引用返回 <code>403</code>。</li><li><strong>路径与符号链接防逃逸</strong>：拒绝绝对路径、<code>..</code> 穿越及路径中任意层级的符号链接。</li><li><strong>安全下载响应头</strong>：<code>GET /api/uploads/...</code> 强制携带 <code>X-Content-Type-Options: nosniff</code>、<code>Content-Security-Policy: sandbox</code>；仅受限光栅图（PNG / JPEG / GIF / WebP）以 <code>inline</code> 展示，HTML / SVG / 脚本 / 文本等一律强制 <code>Content-Disposition: attachment</code> 下载。</li><li><strong>会话删除联动清理</strong>：调用 <code>DELETE /api/sessions/{id}</code> 时自动删除该操作者在此会话下上传的工作区附件目录。</li></ul>
+<h4 id="模型上下文感知与视觉联动" data-sec="6-workspace-规范skills-与附件上传">模型上下文感知与视觉联动</h4>
+<ol><li><strong>System Prompt 感知</strong>：自动注入 <code>[Workspace Attachments]</code> 指引，明确提示工具需传入工作区相对路径。</li><li><strong>当轮与历史轮次感知</strong>：每次 <code>POST /api/chat</code>（或 <code>Agent.Run</code>）都会在当轮 user 消息副本中注入：<ul><li><code>[Uploaded Attachments (This Turn)]</code>：列出本轮随请求提交的附件原名、工作区相对路径、MIME 类型及大小；</li><li><code>[Workspace Attachments (Earlier in Session)]</code>：列出同会话早期上传（已去重、最多保留最近 20 个）的附件路径，确保多轮追问无需重复上传即可继续让 <code>read_file</code> / <code>grep_search</code> / <code>read_image</code> 读取。</li></ul></li><li><strong>内联 <code>data:</code> 自动落盘与 Vision 支持</strong>：<ul><li>若客户端以 <code>data:...;base64,...</code> 形式在消息 <code>parts</code> 中提交图片/文件且开启了工作区上传，服务端会在流式执行前自动将其落盘到当前会话上传目录。</li><li>若 <code>LLMConfig.SupportsVision == true</code>，当轮及最近上传的光栅图片（最多 3 张、每张 ≤ 4 MiB）会自动转码为视觉模型可识别的多模态图片输入；若 <code>SupportsVision == false</code>，则仅注入文本路径上下文并提示模型调用 <code>read_image</code>（如已注册）。</li></ul></li></ol>
+<h2 id="7-工具体系内置套件--自定义工具" data-sec="7-工具体系内置套件--自定义工具">7. 工具体系（内置套件 + 自定义工具）<a class="anchor" href="#7-工具体系内置套件--自定义工具" aria-label="复制章节链接">#</a></h2>
+<h3 id="71-内置工具套件configbuiltins" data-sec="7-工具体系内置套件--自定义工具">7.1 内置工具套件（<code>Config.Builtins</code>）<a class="anchor" href="#71-内置工具套件configbuiltins" aria-label="复制小节链接">#</a></h3>
+<p>可使用预设函数快速配置，或按需精细组合：</p>
+<ul><li><code>agentkit.BuiltinsReadOnly(workDir)</code>：只读文件系统（7 个）+ 只读命令白名单 <code>run_cmd</code> + 运行时诊断（5 个）+ <code>ask_user</code> 表单工具。</li><li><code>agentkit.BuiltinsStandard(workDir)</code>：在 <code>ReadOnly</code> 基础上开启文件写工具（需审批）、<code>run_cmd</code> 可写及受控 <code>run_shell</code>（需审批）。</li></ul>
+<p>各套件完整工具清单：</p>
+<div class="table-wrap"><table><thead><tr><th class="al-left">套件</th><th class="al-left">配置字段</th><th class="al-left">包含工具</th><th class="al-left">审批/安全说明</th></tr></thead><tbody><tr><td class="al-left">文件系统与图像</td><td class="al-left"><code>Builtins.FS</code> (<code>*BuiltinFSConfig</code>)</td><td class="al-left">只读 7 个：<code>read_file</code>、<code>read_image</code>、<code>list_dir</code>、<code>find_files</code>、<code>grep_search</code>、<code>stat_file</code>、<code>tail_file</code><br>可写 4 个（<code>AllowWrite: true</code>）：<code>write_file</code>、<code>edit_file</code>、<code>move_file</code>、<code>delete_file</code></td><td class="al-left">严格限制在 <code>RootDir</code>（默认 <code>Workspace.Dir</code>）内并防御 symlink 逃逸；写工具默认 <code>RequireConfirm=true</code></td></tr><tr><td class="al-left">命令与 Shell</td><td class="al-left"><code>Builtins.Exec</code> (<code>*BuiltinExecConfig</code>)</td><td class="al-left"><code>run_cmd</code>；当 <code>EnableShell: true</code> 时增加 <code>run_shell</code></td><td class="al-left"><code>run_cmd</code> 非 <code>AllowWrite</code> 模式仅放行只读白名单命令并拦截写操作子命令；自动清理密钥环境变量、Unix 进程组超时强杀</td></tr><tr><td class="al-left">运行时诊断</td><td class="al-left"><code>Builtins.Runtime: true</code></td><td class="al-left"><code>runtime_stats</code>、<code>runtime_gc_stats</code>、<code>runtime_health</code>、<code>runtime_goroutines</code>、<code>system_info</code></td><td class="al-left">全部只读，采集 Go 内存、GC、<code>pprof</code> 协程栈聚合与主机信息</td></tr><tr><td class="al-left">HTTP 探测</td><td class="al-left"><code>Builtins.HTTP</code> (<code>*BuiltinHTTPConfig</code>)</td><td class="al-left"><code>http_get</code>；配置 <code>AllowMethods</code>（如 <code>POST</code>/<code>PUT</code>/<code>PATCH</code>/<code>DELETE</code>）时增加 <code>http_request</code></td><td class="al-left">必填 <code>AllowedHosts</code> 白名单；默认 <code>AllowPrivateIPs=false</code> 拦截环回/内网/元数据 IP 防 SSRF；<code>http_request</code> 默认 <code>RequireConfirm=true</code></td></tr><tr><td class="al-left">人工交互表单</td><td class="al-left"><code>Builtins.HumanForm: true</code></td><td class="al-left"><code>ask_user</code></td><td class="al-left">触发结构化表单中断等待前端提交</td></tr></tbody></table></div>
+<p>也可按需从独立子包按单个工具导入：<code>github.com/SummerTea/agentkit/tools/fs</code>、<code>github.com/SummerTea/agentkit/tools/exec</code>、<code>github.com/SummerTea/agentkit/tools/runtime</code>（<code>runtime.All()</code> 返回 5 个诊断工具）。</p>
+<h3 id="72-编写自定义业务工具" data-sec="7-工具体系内置套件--自定义工具">7.2 编写自定义业务工具<a class="anchor" href="#72-编写自定义业务工具" aria-label="复制小节链接">#</a></h3>
+<p>推荐使用泛型 <code>NewTypedTool[In]</code>（只读）或 <code>NewMutationTool[In]</code>（默认 <code>ReadOnly=false</code> 且 <code>RequireConfirm=true</code>），结构体支持 <code>json</code>、<code>desc</code>/<code>description</code>、<code>enum</code>、<code>required</code> 标签：</p>
+<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">type QueryOrderInput struct {
+	OrderID string `json:"orderId" desc:"订单号"`
+	Env     string `json:"env,omitempty" desc:"环境" enum:"staging,prod"`
+}
+
+queryOrderTool := agentkit.NewTypedTool("query_order",
+	"查询订单状态与最近一次支付流水",
+	func(ctx context.Context, in QueryOrderInput) (any, error) {
+		actor, _ := agentkit.ActorFromContext(ctx)
+		sessionID := agentkit.SessionIDFromContext(ctx)
+		pageCtx := agentkit.PageContextFromContext(ctx)
+		return map[string]any{
+			"orderId":   in.OrderID,
+			"operator":  actor.ID,
+			"sessionId": sessionID,
+			"tenant":    pageCtx["tenant"],
+			"status":    "paid",
+		}, nil
+	},
+)
+
+type RestartInput struct {
+	Service string `json:"service" desc:"目标微服务名"`
+}
+
+// 写操作工具：默认 ReadOnly=false、RequireConfirm=true
+restartTool := agentkit.NewMutationTool("restart_service",
+	"重启指定微服务实例",
+	func(ctx context.Context, in RestartInput) (any, error) {
+		return map[string]any{"restarted": in.Service}, nil
+	},
+)
+
+// 支持链式修饰器按需调整属性：
+// .Writable() / .ReadOnlyTool() / .WithConfirm() / .WithoutConfirm()
+fastWriteTool := agentkit.NewTypedTool("append_note", "写入临时备注", handler).
+	Writable().
+	WithoutConfirm()
+
+agent.RegisterTools(queryOrderTool, restartTool, fastWriteTool)</code></pre></div></figure>
+<p>高级接口：</p>
+<ul><li><strong><code>NewFuncTool</code> + <code>ObjectSchema</code></strong>：手写 JSON Schema，完全控制 <code>args json.RawMessage</code> 解析。</li><li><strong><code>MultimodalTool</code></strong>：返回 <code>*ToolOutput{Text, Images}</code>，使工具结果同时向前端渲染缩略图与向 Vision 模型传图。</li><li><strong><code>FormTool</code></strong>：实现 <code>BuildForm(ctx, args) (FormSpec, error)</code>，在 <code>Execute</code> 中通过 <code>agentkit.FormSubmissionFromContext(ctx)</code> 读取人工填报的表单值与审批备注。</li></ul>
+<h2 id="8-hitl-人工审批与交互式表单" data-sec="8-hitl-人工审批与交互式表单">8. HITL 人工审批与交互式表单<a class="anchor" href="#8-hitl-人工审批与交互式表单" aria-label="复制章节链接">#</a></h2>
+<h3 id="81-三种审批模式configapprovalmode" data-sec="8-hitl-人工审批与交互式表单">8.1 三种审批模式（<code>Config.ApprovalMode</code>）<a class="anchor" href="#81-三种审批模式configapprovalmode" aria-label="复制小节链接">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th class="al-left">模式</th><th class="al-left">常量</th><th class="al-left">行为说明</th></tr></thead><tbody><tr><td class="al-left"><code>auto</code>（默认）</td><td class="al-left"><code>ApprovalModeAuto</code></td><td class="al-left">调用 <code>Config.ApprovalJudge</code> 或 <code>LLM.JudgeModel</code>（缺省回退 <code>SummaryModel</code> / 主模型）进行旁路风险评估；低风险自动放行并下发 <code>data-approval-auto</code>，高风险或评估失败（fail-closed）暂停并转人工审批</td></tr><tr><td class="al-left"><code>yolo</code></td><td class="al-left"><code>ApprovalModeYolo</code></td><td class="al-left">自动放行标记为 <code>RequireConfirm()</code> 的工具（仍强制校验 <code>ReadOnlyMode</code>，且 <code>ask_user</code> / <code>FormTool</code> 依然暂停等待人工表单输入）</td></tr><tr><td class="al-left"><code>strict</code></td><td class="al-left"><code>ApprovalModeStrict</code></td><td class="al-left">所有标记 <code>RequireConfirm()</code> 的工具一律暂停等待人工确认</td></tr></tbody></table></div>
+<ul><li>开启 <code>Config.AllowApprovalModeOverride: true</code> 后，Web UI 输入栏将开放 <code>Auto / YOLO / Strict</code> 切换器，客户端可在每次聊天请求中通过 <code>approvalMode</code> 覆盖默认模式。</li><li>可通过 <code>Config.ApprovalJudge</code> 注入自定义业务规则（替代旁路 LLM 调用）：<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">ApprovalJudge: func(_ context.Context, in agentkit.ApprovalJudgeInput) (agentkit.ApprovalJudgeResult, error) {
+	if strings.Contains(in.Arguments, `"env":"prod"`) {
+		return agentkit.ApprovalJudgeResult{
+			RequireHuman: true,
+			RiskLevel:    "high",
+			Reason:       "涉及生产环境变更，需人工确认",
+		}, nil
+	}
+	return agentkit.ApprovalJudgeResult{RequireHuman: false, RiskLevel: "low", Reason: "非生产变更自动放行"}, nil
+},</code></pre></div></figure></li></ul>
+<h3 id="82-中断恢复与-ask_user-表单" data-sec="8-hitl-人工审批与交互式表单">8.2 中断恢复与 <code>ask_user</code> 表单<a class="anchor" href="#82-中断恢复与-ask_user-表单" aria-label="复制小节链接">#</a></h3>
+<ul><li>工具触发审批或 <code>ask_user</code> 时，<code>/api/chat</code> 流向前端发送 <code>data-interrupt</code> 事件并以 <code>finishReason: "interrupted"</code> 结束；断点状态持久化至 <code>CheckpointStore</code>，刷新页面后调用 <code>GET /api/sessions/{id}</code> 仍可从 <code>pendingInterrupt</code> 恢复展示审批卡片。</li><li><code>ask_user</code>（<code>FormField.Type</code>）支持 6 种表单控件：<code>text</code>、<code>textarea</code>、<code>number</code>、<code>boolean</code>、<code>select</code>、<code>multiselect</code>。</li><li>前端提交决策后调用 <code>POST /api/chat/resume</code>（携带 <code>sessionId</code>、<code>checkpointId</code>、<code>decisions</code>），后端严格校验 <code>Actor.ID</code> 归属权（跨操作者返回 <code>403</code>），恢复 Eino ADK 执行并在完成后自动删除对应 Checkpoint。</li></ul>
+<h2 id="9-斜杠指令xxx-slash-commands" data-sec="9-斜杠指令xxx-slash-commands">9. 斜杠指令（<code>/xxx</code> Slash Commands）<a class="anchor" href="#9-斜杠指令xxx-slash-commands" aria-label="复制章节链接">#</a></h2>
+<p>框架默认内置 8 个常用斜杠指令：</p>
+<div class="table-wrap"><table><thead><tr><th class="al-left">指令</th><th class="al-left">别名</th><th class="al-left">类型</th><th class="al-left">说明</th></tr></thead><tbody><tr><td class="al-left"><code>/help</code></td><td class="al-left">-</td><td class="al-left"><code>action</code></td><td class="al-left">汇总输出可用指令、工具与 Skills 清单</td></tr><tr><td class="al-left"><code>/status</code></td><td class="al-left">-</td><td class="al-left"><code>action</code></td><td class="al-left">展示实例名、模型能力、上下文窗口、存储引擎、运行时长等实时快照</td></tr><tr><td class="al-left"><code>/new</code></td><td class="al-left"><code>/clear</code></td><td class="al-left"><code>client</code></td><td class="al-left">新建空白对话会话</td></tr><tr><td class="al-left"><code>/compact</code></td><td class="al-left">-</td><td class="al-left"><code>client</code></td><td class="al-left">手动压缩当前会话上下文</td></tr><tr><td class="al-left"><code>/tools</code></td><td class="al-left">-</td><td class="al-left"><code>client</code></td><td class="al-left">打开工具与能力面板</td></tr><tr><td class="al-left"><code>/skills</code></td><td class="al-left"><code>/agents</code></td><td class="al-left"><code>client</code></td><td class="al-left">查看工作区 Skills 与 <code>AGENTS.md</code></td></tr><tr><td class="al-left"><code>/logs</code></td><td class="al-left">-</td><td class="al-left"><code>client</code></td><td class="al-left">打开审计日志面板</td></tr><tr><td class="al-left"><code>/export</code></td><td class="al-left">-</td><td class="al-left"><code>client</code></td><td class="al-left">导出当前对话为 Markdown 文件</td></tr></tbody></table></div>
+<h3 id="注册自定义业务指令agentregistercommands" data-sec="9-斜杠指令xxx-slash-commands">注册自定义业务指令（<code>agent.RegisterCommands</code>）<a class="anchor" href="#注册自定义业务指令agentregistercommands" aria-label="复制小节链接">#</a></h3>
+<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">agent.RegisterCommands(
+	// 1. Action 指令：Go 后端直连处理，零 LLM Token 消耗，毫秒返回 Markdown
+	agentkit.SlashCommand{
+		Name:        "cluster",
+		Aliases:     []string{"cls"},
+		Category:    "运维诊断",
+		ArgsHint:    "[region]",
+		Description: "实时查看集群健康摘要",
+		Kind:        agentkit.CommandKindAction,
+		Hidden: func(_ context.Context, actor agentkit.Actor) bool {
+			return len(actor.Roles) == 0 // 支持按角色对特定用户隐藏
+		},
+		Handler: func(_ context.Context, req agentkit.CommandRequest) (agentkit.CommandResult, error) {
+			return agentkit.CommandResult{
+				Markdown: fmt.Sprintf("### 集群概况 (%s)\n- 状态：`healthy`", req.Args),
+				Notice:   "集群数据已刷新",
+			}, nil
+		},
+	},
+	// 2. Prompt 指令：由 Go 组装标准化排查模板后再交给 LLM 执行
+	agentkit.SlashCommand{
+		Name:        "rca",
+		Category:    "运维诊断",
+		ArgsHint:    "&lt;service&gt;",
+		Description: "发起服务根因排查",
+		Kind:        agentkit.CommandKindPrompt,
+		Handler: func(_ context.Context, req agentkit.CommandRequest) (agentkit.CommandResult, error) {
+			return agentkit.CommandResult{
+				Prompt: fmt.Sprintf("请调用工具排查服务 `%s` 的延迟与错误率，并给出止血建议。", req.Args),
+			}, nil
+		},
+	},
+	// 3. Client 反向宿主动作指令：触发宿主页面 postMessage 回调（agentkit:action）
+	agentkit.SlashCommand{
+		Name:        "open-grafana",
+		Category:    "快捷跳转",
+		Description: "通知宿主页面打开监控大盘",
+		Kind:        agentkit.CommandKindAction,
+		Handler: func(_ context.Context, _ agentkit.CommandRequest) (agentkit.CommandResult, error) {
+			return agentkit.CommandResult{ClientAction: "host:open_grafana"}, nil
+		},
+	},
+)</code></pre></div></figure>
+<h2 id="10-持久化存储postgresql--sqlite--memory" data-sec="10-持久化存储postgresql--sqlite--memory">10. 持久化存储（PostgreSQL / SQLite / Memory）<a class="anchor" href="#10-持久化存储postgresql--sqlite--memory" aria-label="复制章节链接">#</a></h2>
+<ul><li>未配置 <code>Database</code> 且未自定义 <code>SessionStore</code> / <code>CheckpointStore</code> / <code>AuditStore</code> 时，默认使用进程内并发安全的 <code>MemoryStore</code>。</li><li>生产环境建议配置 <code>Config.Database</code>（仅支持 <strong>PostgreSQL</strong> 与 <strong>SQLite</strong>）。<code>agentkit</code> 根包零 SQL 驱动依赖，由宿主二进制负责 blank import 对应驱动（如 <code>_ "github.com/lib/pq"</code>、<code>_ "github.com/jackc/pgx/v5/stdlib"</code> 或 <code>_ "github.com/mattn/go-sqlite3"</code>）。</li></ul>
+<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">// 方式一：复用宿主已有 *sql.DB 连接池（推荐）
+Database: agentkit.DatabaseConfig{
+	DB:          pgDB,
+	Dialect:     agentkit.DialectPostgres, // 或 agentkit.DialectSQLite
+	TablePrefix: "agentkit_ops_",          // 默认 "agentkit_"；多实例共享库时建议区分前缀
+	AutoMigrate: agentkit.Bool(true),      // 启动时幂等建表，默认 true
+}
+
+// 方式二：由 agentkit 打开并管理连接池（Agent.Close() 时自动关闭）
+Database: agentkit.DatabaseConfig{
+	Driver:       "postgres",
+	DSN:          os.Getenv("AGENTKIT_PG_DSN"),
+	Dialect:      agentkit.DialectPostgres,
+	TablePrefix:  "agentkit_",
+	MaxOpenConns: 16,
+	MaxIdleConns: 4,
+}</code></pre></div></figure>
+<p>自动创建的 4 张核心表（以默认前缀 <code>agentkit_</code> 为例）：</p>
+<ul><li><code>agentkit_sessions</code>：会话元数据（<code>id</code>、<code>actor_id</code>、<code>title</code>、<code>model</code>、<code>total_tokens</code> 等）。</li><li><code>agentkit_messages</code>：消息明细（<code>seq</code>、<code>role</code>、<code>content</code>、<code>reasoning</code>、<code>tool_call_id</code>、<code>tool_name</code>、<code>tool_args</code> 等）。</li><li><code>agentkit_checkpoints</code>：HITL 中断检查点及 <code>updated_at</code>（支持 <code>PruneCheckpoints</code> 按 <code>CheckpointTTL</code> 自动裁剪）。</li><li><code>agentkit_audit_logs</code>：全链路审计日志（按 <code>actor_id</code>、<code>session_id</code>、<code>action</code> 建索引）。</li></ul>
+<p>也可显式构造 <code>store, err := agentkit.NewSQLStore(db, agentkit.DialectPostgres, "agentkit_")</code> 单独注入到 <code>SessionStore</code> / <code>CheckpointStore</code> / <code>AuditStore</code>。</p>
+<h2 id="11-前端嵌入主题定制与跨窗口桥接" data-sec="11-前端嵌入主题定制与跨窗口桥接">11. 前端嵌入、主题定制与跨窗口桥接<a class="anchor" href="#11-前端嵌入主题定制与跨窗口桥接" aria-label="复制章节链接">#</a></h2>
+<h3 id="111-一行悬浮抽屉--内联挂件embedjs" data-sec="11-前端嵌入主题定制与跨窗口桥接">11.1 一行悬浮抽屉 / 内联挂件（<code>/embed.js</code>）<a class="anchor" href="#111-一行悬浮抽屉--内联挂件embedjs" aria-label="复制小节链接">#</a></h3>
+<p>在任何现有业务前端页面直接引入 <code>/embed.js</code> 即可快速嵌入 Copilot 抽屉或内联容器：</p>
+<figure class="code" data-lang="html"><div class="code-head"><span class="code-lang">HTML</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-html">&lt;script src="/_agent/embed.js"&gt;&lt;/script&gt;
+&lt;script&gt;
+  const copilot = AgentKit.mountDrawer({
+    baseUrl: "/_agent",
+    title: "智能运维助手",
+    buttonLabel: "Ops Copilot",
+    position: "right", // "right" | "left"
+    width: 460,
+    token: sessionToken,
+    theme: "light",
+    context: { page: "service-detail", service: "payments" },
+    onAction: (action, payload) =&gt; {
+      // 响应服务端 ClientAction: "host:&lt;name&gt;" 发出的反向宿主动作
+      console.log("host action:", action, payload);
+    },
+  });
+
+  // 业务页面切换路由或更新上下文时动态同步：
+  copilot.setContext({ page: "alerts", service: "gateway" });
+  copilot.setToken(refreshedToken);
+  copilot.setTheme("dark", { "--ak-accent": "#0f766e" });
+&lt;/script&gt;</code></pre></div></figure>
+<p>也支持 <code>AgentKit.mountInline("#container", { ... })</code> 直接渲染到指定 DOM 元素，控制器支持 <code>setToken</code>、<code>setTheme</code>、<code>setContext</code>、<code>setLayout</code>、<code>destroy</code>（<code>mountDrawer</code> 额外提供 <code>open</code>、<code>close</code>、<code>toggle</code>、<code>isOpen</code>）。</p>
+<h3 id="112-iframe-postmessage-桥接协议与跨域嵌入" data-sec="11-前端嵌入主题定制与跨窗口桥接">11.2 <code>iframe</code> <code>postMessage</code> 桥接协议与跨域嵌入<a class="anchor" href="#112-iframe-postmessage-桥接协议与跨域嵌入" aria-label="复制小节链接">#</a></h3>
+<p>当将页面以 <code>&lt;iframe&gt;</code> 嵌入其他系统时：</p>
+<ol><li>默认同源限制：<code>Config.FrameAncestors</code> 默认为 <code>"'self'"</code>，同时下发 <code>X-Frame-Options: SAMEORIGIN</code>。如需跨域嵌入（例如 <code>https://console.example.com</code>），需显式配置：<ul><li>服务端：<code>Config.FrameAncestors: "https://console.example.com"</code></li><li><code>iframe</code> URL 查询参数：<code>"/_agent/?allowedOrigin=https%3A%2F%2Fconsole.example.com"</code></li></ul></li><li><strong>协议消息</strong>：<ul><li>子页面就绪后向 <code>window.parent</code> 发送 <code>{ type: "agentkit:ready" }</code>。</li><li>宿主可发送：<ul><li><code>agentkit:init</code>（一次性推送 <code>token</code>、<code>theme</code>、<code>cssVars</code>、<code>customCSS</code>、<code>context</code>、<code>layout</code>、<code>sidebarOpen</code>）</li><li><code>agentkit:auth</code>（更新 <code>token</code>）</li><li><code>agentkit:theme</code>（更新 <code>theme</code>、<code>cssVars</code>、<code>customCSS</code>）</li><li><code>agentkit:context</code>（更新宿主 <code>context</code>，每次聊天将作为 <code>pageContext</code> 送达后端 <code>PromptProvider</code> 与工具）</li><li><code>agentkit:layout</code>（切换 <code>layout</code>: <code>"console" | "centered" | "compact"</code> 及 <code>sidebarOpen</code>）</li></ul></li><li>反向宿主动作：子页面发送 <code>{ type: "agentkit:action", action, payload }</code>。</li></ul></li></ol>
+<h3 id="113-主题变量自定义-css欢迎页与宿主静态资源" data-sec="11-前端嵌入主题定制与跨窗口桥接">11.3 主题变量、自定义 CSS、欢迎页与宿主静态资源<a class="anchor" href="#113-主题变量自定义-css欢迎页与宿主静态资源" aria-label="复制小节链接">#</a></h3>
+<p>UI 全部样式基于 <code>--ak-*</code> CSS 变量，支持三层换肤：</p>
+<ol><li><strong><code>UIConfig.Theme</code></strong>：设置 <code>DefaultMode</code>（<code>"light" | "dark" | "system"</code>）、<code>AccentColor</code>、<code>SurfaceBg</code>、<code>SidebarBg</code>，以及 <code>Tokens</code>（覆盖 <code>:root</code>）与 <code>DarkTokens</code>（覆盖 <code>:root[data-theme="dark"]</code>）。常用变量：<code>--ak-bg</code>、<code>--ak-sidebar-bg</code>、<code>--ak-surface</code>、<code>--ak-accent</code>、<code>--ak-accent-hover</code>、<code>--ak-accent-soft</code>、<code>--ak-user-bg</code>、<code>--ak-border</code>、<code>--ak-radius-lg</code>。</li><li><strong><code>UIConfig.CustomCSS</code> / <code>CustomCSSURL</code></strong>：服务端自动在 <code>./custom.css</code> 输出并在 <code>index.html</code> 中注入 <code>&lt;link&gt;</code>。</li><li><strong><code>UIConfig.AssetsFS</code></strong>：将宿主静态文件（如 Logo SVG/PNG）通过 <code>embed.FS</code> 挂至 <code>/host-assets/*</code>。</li><li><strong><code>WelcomePage</code> 与动态 <code>WelcomeProvider</code></strong>：支持 <code>"console"</code> / <code>"centered"</code> / <code>"compact"</code> 布局、自定义 <code>LogoURL</code>/<code>LogoSVG</code>、<code>Badge</code>、快捷卡片（绑定 <code>Prompt</code> 或 <code>Command</code>）以及随操作者与 <code>PageContext</code> 实时变化的 <code>WelcomeProvider(ctx, actor, pageCtx)</code>。</li></ol>
+<h2 id="12-go-进程内编程式调用headless--cron--worker" data-sec="12-go-进程内编程式调用headless--cron--worker">12. Go 进程内编程式调用（Headless / Cron / Worker）<a class="anchor" href="#12-go-进程内编程式调用headless--cron--worker" aria-label="复制章节链接">#</a></h2>
+<p>无需走 HTTP 传输，可在定时任务、告警回调或 CLI 工具中直接复用同一套工具、Prompt、Workspace、Guardrails、SessionStore 和审计链路：</p>
+<figure class="code" data-lang="go"><div class="code-head"><span class="code-lang">Go</span><button class="copy" type="button" aria-label="复制代码">复制</button></div><div class="code-body"><div class="gutter" aria-hidden="true"></div><pre><code class="language-go">// 1. 极简单轮问答（遇到 HITL 中断则返回错误）
+answer, err := agent.Ask(ctx, agentkit.Actor{ID: "cron-bot", Name: "Cron"}, "检查当前 Go 运行时健康状态并总结")
+
+// 2. 完整可控执行（支持多轮会话延续、附件、单次额外提示词、流式文本回调及 HITL 摘要）
+att, err := agent.SaveAttachment(ctx, actor, "nightly-rca-1", "panic.log", bytes.NewReader(logBytes))
+if err != nil {
+	return err
+}
+
+out, err := agent.Run(ctx, agentkit.RunInput{
+	SessionID:         "nightly-rca-1",
+	Actor:             actor,
+	Prompt:            "结合附带日志排查 panic 原因",
+	PageContext:       agentkit.PageContext{"env": "prod"},
+	ApprovalMode:      agentkit.ApprovalModeYolo,
+	ExtraSystemPrompt: "输出 JSON 摘要与关键堆栈行号。",
+	Attachments:       []agentkit.Attachment{att},
+	OnTextDelta: func(delta string) {
+		fmt.Print(delta)
+	},
+})</code></pre></div></figure>
+<p>若 <code>out.Interrupted != nil</code>，说明命中审批或表单中断，可通过 <code>out.Interrupted.CheckpointID</code> 与 <code>out.Interrupted.Requests</code> 记录或转交人工处理。</p>
+<h2 id="13-http-api-速查表" data-sec="13-http-api-速查表">13. HTTP API 速查表<a class="anchor" href="#13-http-api-速查表" aria-label="复制章节链接">#</a></h2>
+<p>所有路径均相对于 <code>Agent</code> 挂载前缀（例如挂载于 <code>/_agent</code> 时为 <code>/_agent/api/...</code>）：</p>
+<div class="table-wrap"><table><thead><tr><th class="al-left">方法与路径</th><th class="al-left">鉴权</th><th class="al-left">说明</th></tr></thead><tbody><tr><td class="al-left"><code>GET /api/health</code></td><td class="al-left">无需</td><td class="al-left">健康探针，返回 <code>{"status":"ok"}</code></td></tr><tr><td class="al-left"><code>GET /api/config</code></td><td class="al-left">可选（影响动态字段）</td><td class="al-left">返回 UI 配置、模型信息、工具/技能/指令列表、Workspace 元信息及 <code>uploads</code> 限额；支持 <code>?context=&lt;JSON&gt;</code></td></tr><tr><td class="al-left"><code>POST /api/chat</code></td><td class="al-left">必须</td><td class="al-left">流式对话（Vercel AI SDK UI Message Stream v1 SSE）；支持 <code>messages</code>、<code>pageContext</code>、<code>attachments</code>、<code>approvalMode</code></td></tr><tr><td class="al-left"><code>POST /api/chat/resume</code></td><td class="al-left">必须</td><td class="al-left">恢复 HITL 审批或 <code>ask_user</code> 表单中断（<code>sessionId</code>、<code>checkpointId</code>、<code>decisions</code>）</td></tr><tr><td class="al-left"><code>POST /api/uploads</code></td><td class="al-left">必须</td><td class="al-left"><code>multipart/form-data</code>（字段 <code>files</code> 或 <code>file</code>，可选 <code>sessionId</code>）上传附件到工作区</td></tr><tr><td class="al-left"><code>GET/HEAD /api/uploads/{relPath}</code></td><td class="al-left">必须</td><td class="al-left">安全读取归属附件（限同 <code>Actor.ID</code>；含 <code>nosniff</code> + <code>sandbox</code> CSP）</td></tr><tr><td class="al-left"><code>DELETE /api/uploads/{relPath}</code></td><td class="al-left">必须</td><td class="al-left">删除归属附件</td></tr><tr><td class="al-left"><code>GET /api/sessions</code></td><td class="al-left">必须</td><td class="al-left">获取当前操作者的历史会话列表</td></tr><tr><td class="al-left"><code>GET /api/sessions/{id}</code></td><td class="al-left">必须（同 Actor）</td><td class="al-left">获取会话消息、估算 <code>contextUsage</code>、<code>pendingInterrupt</code> 与工作区 <code>attachments</code></td></tr><tr><td class="al-left"><code>POST /api/sessions/{id}/compact</code></td><td class="al-left">必须（同 Actor）</td><td class="al-left">手动触发会话上下文摘要压缩</td></tr><tr><td class="al-left"><code>DELETE /api/sessions/{id}</code></td><td class="al-left">必须（同 Actor）</td><td class="al-left">删除会话并清理关联中断检查点及工作区会话附件</td></tr><tr><td class="al-left"><code>POST /api/commands/{name}</code></td><td class="al-left">必须</td><td class="al-left">执行 <code>/xxx</code> 指令，返回 <code>markdown</code> / <code>notice</code> / <code>prompt</code> / <code>clientAction</code></td></tr><tr><td class="al-left"><code>GET /api/logs</code></td><td class="al-left">必须</td><td class="al-left">查询审计日志（<code>sessionId</code>、<code>action</code>、<code>limit</code>、<code>offset</code>、<code>scope=self|all</code>）</td></tr><tr><td class="al-left"><code>GET /custom.css</code></td><td class="al-left">无需</td><td class="al-left">服务端生成的主题 Token 覆盖与 <code>CustomCSS</code> 样式表</td></tr><tr><td class="al-left"><code>GET /embed.js</code></td><td class="al-left">无需</td><td class="al-left">悬浮抽屉 / 内联容器嵌入脚本</td></tr><tr><td class="al-left"><code>GET /host-assets/{path}</code></td><td class="al-left">无需</td><td class="al-left">托管在 <code>UIConfig.AssetsFS</code> 中的宿主静态资源</td></tr></tbody></table></div>
+<h2 id="14-生产上线检查清单与常见问题" data-sec="14-生产上线检查清单与常见问题">14. 生产上线检查清单与常见问题<a class="anchor" href="#14-生产上线检查清单与常见问题" aria-label="复制章节链接">#</a></h2>
+<h3 id="上线前检查清单" data-sec="14-生产上线检查清单与常见问题">上线前检查清单<a class="anchor" href="#上线前检查清单" aria-label="复制小节链接">#</a></h3>
+<ul><li class="task "><span class="cb" aria-hidden="true"></span><span class="task-body">已配置非空的 <code>ActorResolver</code>（验证未带凭据请求稳定返回 <code>401</code>）。</span></li><li class="task "><span class="cb" aria-hidden="true"></span><span class="task-body">已为多实例场景设置独立的 <code>Database.TablePrefix</code> 与挂载前缀。</span></li><li class="task "><span class="cb" aria-hidden="true"></span><span class="task-body">已正确配置 <code>Config.ApprovalMode</code> 与 <code>CheckpointStore</code>（使用 <code>SQLStore</code> 确保进程重启后审批断点不丢失）。</span></li><li class="task "><span class="cb" aria-hidden="true"></span><span class="task-body">启用了 <code>Builtins.FS</code> / <code>Builtins.Exec</code> / <code>Workspace.Uploads</code> 时，确认 <code>Workspace.Dir</code> 指向受控沙箱目录且配置了合理的 <code>AllowedExtensions</code> 与 <code>MaxFileBytes</code>。</span></li><li class="task "><span class="cb" aria-hidden="true"></span><span class="task-body">启用了 <code>Builtins.HTTP</code> 时，严格收敛 <code>AllowedHosts</code> 并保持 <code>AllowPrivateIPs: false</code>。</span></li><li class="task "><span class="cb" aria-hidden="true"></span><span class="task-body">反向代理（Nginx / Ingress）已针对 <code>/api/chat</code> 与 <code>/api/chat/resume</code> 关闭缓冲，且 <code>client_max_body_size</code> 大于等于上传限额。</span></li><li class="task "><span class="cb" aria-hidden="true"></span><span class="task-body">若前端需要长期运行于 <code>iframe</code> 中，已准确设置 <code>FrameAncestors</code> 与 <code>?allowedOrigin=...</code>。</span></li></ul>
+<h3 id="常见问题排查" data-sec="14-生产上线检查清单与常见问题">常见问题排查<a class="anchor" href="#常见问题排查" aria-label="复制小节链接">#</a></h3>
+<ol><li><strong>前端请求全部报 <code>401 Unauthorized</code></strong>：检查 <code>Config.ActorResolver</code> 是否为 <code>nil</code>；若通过 <code>embed.js</code> 或 <code>iframe</code> 嵌入，确保 <code>token</code> 与 <code>allowedOrigin</code> 已通过 <code>postMessage</code> 正确送达。</li><li><strong>模型回复“找不到上传文件”或用错了路径</strong>：检查是否同时配置了 <code>Workspace.Dir</code>（或 <code>Builtins.FS.RootDir</code>）并启用了 <code>Builtins.FS</code>（或注册了自定义读文件工具），确保工具的 <code>RootDir</code> 与 <code>Workspace.Dir</code> 一致。</li><li><strong>非 Vision 模型收到图片报错</strong>：确认 <code>LLMConfig.SupportsVision</code> 设为 <code>false</code>，框架会自动降级为工作区相对路径文本提示而不向模型发送 <code>image_url</code> 多模态块。</li><li><strong>工具在 <code>auto</code> 模式下直接失败 <code>CONFIRMATION_REQUIRED</code></strong>：检查是否未配置 <code>CheckpointStore</code>（或旁路 <code>JudgeModel</code> 调用超时/失败且未设置自定义 <code>ApprovalJudge</code>）。</li><li><strong>自定义 <code>ui/src</code> 后页面未生效</strong>：修改前端源码后必须在 <code>ui/</code> 目录执行 <code>pnpm build</code> 更新 <code>ui/dist/</code> 再重新编译 Go 二进制。</li></ol>
+    </article>
+    <footer class="doc-foot">
+      <span>AgentKit SDK · Integration Guide</span>
+      <span>单文件离线版 · 无外部依赖</span>
+    </footer>
+  </div>
+</main>
+
+<aside class="rail" id="rail" aria-label="本页小节"><div class="rail-head">本页小节</div><div class="rail-group" data-sec="1-概述与架构"><a class="rail-link rail-sec" href="#1-概述与架构">1. 概述与架构</a></div><div class="rail-group" data-sec="2-快速接入5-分钟跑通"><a class="rail-link rail-sec" href="#2-快速接入5-分钟跑通">2. 快速接入（5 分钟跑通）</a><a class="rail-link" href="#21-最小完整-nethttp-示例">2.1 最小完整 <code>net/http</code> 示例</a><a class="rail-link" href="#22-环境变量速配llmconfigfromenv">2.2 环境变量速配（<code>LLMConfigFromEnv</code>）</a><a class="rail-link" href="#23-路由挂载与反向代理配置">2.3 路由挂载与反向代理配置</a><a class="rail-link" href="#24-headless-无前端构建agentkit_noui">2.4 Headless 无前端构建（<code>agentkit_noui</code>）</a></div><div class="rail-group" data-sec="3-身份认证安全护栏与审计"><a class="rail-link rail-sec" href="#3-身份认证安全护栏与审计">3. 身份认证、安全护栏与审计</a><a class="rail-link" href="#31-actorresolver-认证解析器">3.1 <code>ActorResolver</code> 认证解析器</a><a class="rail-link" href="#32-安全护栏限流与默认边界参数">3.2 安全护栏、限流与默认边界参数</a><a class="rail-link" href="#33-敏感信息脱敏redactor与审计日志audithook--auditstore">3.3 敏感信息脱敏（<code>Redactor</code>）与审计日志（<code>AuditHook</code> / <code>AuditStore</code>）</a></div><div class="rail-group" data-sec="4-llm-通道与上下文管理"><a class="rail-link rail-sec" href="#4-llm-通道与上下文管理">4. LLM 通道与上下文管理</a></div><div class="rail-group" data-sec="5-自定义-system-prompt-扩展与系统时间上下文"><a class="rail-link rail-sec" href="#5-自定义-system-prompt-扩展与系统时间上下文">5. 自定义 System Prompt 扩展与系统时间上下文</a><a class="rail-link" href="#51-system-prompt-组装顺序">5.1 System Prompt 组装顺序</a><a class="rail-link" href="#52-扩展-system-prompt-的四种方式">5.2 扩展 System Prompt 的四种方式</a><a class="rail-link" href="#53-每轮系统时间上下文system-time-context">5.3 每轮系统时间上下文（<code>[System Time Context]</code>）</a></div><div class="rail-group" data-sec="6-workspace-规范skills-与附件上传"><a class="rail-link rail-sec" href="#6-workspace-规范skills-与附件上传">6. Workspace 规范、Skills 与附件上传</a><a class="rail-link" href="#61-agentsmd-与渐进式-skills-加载">6.1 <code>AGENTS.md</code> 与渐进式 Skills 加载</a><a class="rail-link" href="#62-workspace-附件上传配置与运行机制">6.2 Workspace 附件上传配置与运行机制</a></div><div class="rail-group" data-sec="7-工具体系内置套件--自定义工具"><a class="rail-link rail-sec" href="#7-工具体系内置套件--自定义工具">7. 工具体系（内置套件 + 自定义工具）</a><a class="rail-link" href="#71-内置工具套件configbuiltins">7.1 内置工具套件（<code>Config.Builtins</code>）</a><a class="rail-link" href="#72-编写自定义业务工具">7.2 编写自定义业务工具</a></div><div class="rail-group" data-sec="8-hitl-人工审批与交互式表单"><a class="rail-link rail-sec" href="#8-hitl-人工审批与交互式表单">8. HITL 人工审批与交互式表单</a><a class="rail-link" href="#81-三种审批模式configapprovalmode">8.1 三种审批模式（<code>Config.ApprovalMode</code>）</a><a class="rail-link" href="#82-中断恢复与-ask_user-表单">8.2 中断恢复与 <code>ask_user</code> 表单</a></div><div class="rail-group" data-sec="9-斜杠指令xxx-slash-commands"><a class="rail-link rail-sec" href="#9-斜杠指令xxx-slash-commands">9. 斜杠指令（<code>/xxx</code> Slash Commands）</a><a class="rail-link" href="#注册自定义业务指令agentregistercommands">注册自定义业务指令（<code>agent.RegisterCommands</code>）</a></div><div class="rail-group" data-sec="10-持久化存储postgresql--sqlite--memory"><a class="rail-link rail-sec" href="#10-持久化存储postgresql--sqlite--memory">10. 持久化存储（PostgreSQL / SQLite / Memory）</a></div><div class="rail-group" data-sec="11-前端嵌入主题定制与跨窗口桥接"><a class="rail-link rail-sec" href="#11-前端嵌入主题定制与跨窗口桥接">11. 前端嵌入、主题定制与跨窗口桥接</a><a class="rail-link" href="#111-一行悬浮抽屉--内联挂件embedjs">11.1 一行悬浮抽屉 / 内联挂件（<code>/embed.js</code>）</a><a class="rail-link" href="#112-iframe-postmessage-桥接协议与跨域嵌入">11.2 <code>iframe</code> <code>postMessage</code> 桥接协议与跨域嵌入</a><a class="rail-link" href="#113-主题变量自定义-css欢迎页与宿主静态资源">11.3 主题变量、自定义 CSS、欢迎页与宿主静态资源</a></div><div class="rail-group" data-sec="12-go-进程内编程式调用headless--cron--worker"><a class="rail-link rail-sec" href="#12-go-进程内编程式调用headless--cron--worker">12. Go 进程内编程式调用（Headless / Cron / Worker）</a></div><div class="rail-group" data-sec="13-http-api-速查表"><a class="rail-link rail-sec" href="#13-http-api-速查表">13. HTTP API 速查表</a></div><div class="rail-group" data-sec="14-生产上线检查清单与常见问题"><a class="rail-link rail-sec" href="#14-生产上线检查清单与常见问题">14. 生产上线检查清单与常见问题</a><a class="rail-link" href="#上线前检查清单">上线前检查清单</a><a class="rail-link" href="#常见问题排查">常见问题排查</a></div></aside>
+
+<button class="to-top" id="toTop" type="button" aria-label="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5.5 11.5L12 5l6.5 6.5"/></svg>
+</button>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var root = document.documentElement;
+  var doc = document.getElementById('doc');
+  var sidebar = document.getElementById('sidebar');
+  var rail = document.getElementById('rail');
+  var pbar = document.getElementById('pbar');
+  var searchInput = document.getElementById('searchInput');
+  var searchWrap = document.getElementById('searchWrap');
+  var searchCount = document.getElementById('searchCount');
+  var toastEl = document.getElementById('toast');
+  var toTop = document.getElementById('toTop');
+  var overlay = document.getElementById('overlay');
+  var burger = document.getElementById('burger');
+  var themeBtn = document.getElementById('themeBtn');
+  var linesBtn = document.getElementById('linesBtn');
+  var kbd = document.getElementById('kbd');
+
+  /* ---------------- toast ---------------- */
+  var toastTimer = null;
+  function toast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 1700);
+  }
+
+  /* ---------------- clipboard ---------------- */
+  function legacyCopy(text) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-1000px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(function () { return true; },
+        function () { return legacyCopy(text); });
+    }
+    return Promise.resolve(legacyCopy(text));
+  }
+
+  /* ---------------- theme ---------------- */
+  var THEME_KEY = 'agentkit-doc-theme';
+  function systemDark() {
+    return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+  function currentTheme() {
+    return root.getAttribute('data-theme') || (systemDark() ? 'dark' : 'light');
+  }
+  function syncThemeBtn() {
+    var t = currentTheme();
+    themeBtn.setAttribute('aria-label', t === 'dark' ? '切换到浅色主题' : '切换到深色主题');
+    themeBtn.setAttribute('title', t === 'dark' ? '切换到浅色主题' : '切换到深色主题');
+  }
+  (function initTheme() {
+    var saved = null;
+    try { saved = localStorage.getItem(THEME_KEY); } catch (e) { saved = null; }
+    if (saved === 'light' || saved === 'dark') { root.setAttribute('data-theme', saved); }
+    syncThemeBtn();
+  })();
+  themeBtn.addEventListener('click', function () {
+    var next = currentTheme() === 'dark' ? 'light' : 'dark';
+    root.setAttribute('data-theme', next);
+    try { localStorage.setItem(THEME_KEY, next); } catch (e) {}
+    syncThemeBtn();
+  });
+
+  /* ---------------- line numbers ---------------- */
+  var LINES_KEY = 'agentkit-doc-lines';
+  function linesOn() { return root.getAttribute('data-linenos') !== 'off'; }
+  function syncLinesBtn() {
+    linesBtn.setAttribute('aria-pressed', linesOn() ? 'true' : 'false');
+    linesBtn.classList.toggle('is-on', linesOn());
+  }
+  (function initLines() {
+    var saved = null;
+    try { saved = localStorage.getItem(LINES_KEY); } catch (e) { saved = null; }
+    root.setAttribute('data-linenos', saved === 'off' ? 'off' : 'on');
+    syncLinesBtn();
+  })();
+  linesBtn.addEventListener('click', function () {
+    var next = linesOn() ? 'off' : 'on';
+    root.setAttribute('data-linenos', next);
+    try { localStorage.setItem(LINES_KEY, next); } catch (e) {}
+    syncLinesBtn();
+  });
+
+  /* ---------------- syntax highlighting ---------------- */
+  var RULES = {
+    go: [
+      ['com', /\/\/[^\n]*|\/\*[\s\S]*?\*\//],
+      ['str', /"(?:[^"\\\n]|\\.)*"|`[^`]*`|'(?:[^'\\\n]|\\.)*'/],
+      ['num', /\b(?:0[xX][0-9a-fA-F]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)\b/],
+      ['kw', /\b(?:package|import|func|return|if|else|for|range|var|const|type|struct|interface|map|chan|go|defer|select|switch|case|default|break|continue|fallthrough|goto|nil|true|false|iota)\b/],
+      ['typ', /\b(?:string|int|int8|int16|int32|int64|uint|uint8|uint16|uint32|uint64|float32|float64|bool|byte|rune|error|any|make|len|cap|append|new|panic|recover|context|time|http|json|fmt|strings|bytes|os|log|embed|fs)\b/]
+    ],
+    bash: [
+      ['com', /#[^\n]*/],
+      ['str', /"(?:[^"\\]|\\.)*"|'[^']*'/],
+      ['kw', /\b(?:go|build|run|test|install|export|cd|echo|if|then|fi|for|do|done|set|local|return|sudo|pnpm|npm|node|python3|make)\b/],
+      ['punct', /(?:^|\s)--?[A-Za-z][\w-]*/],
+      ['num', /\b\d+\b/]
+    ],
+    nginx: [
+      ['com', /#[^\n]*/],
+      ['str', /"(?:[^"\\]|\\.)*"|'[^']*'/],
+      ['str', /\b[a-z][a-z0-9+.-]*:\/\/[^\s;]+/],
+      ['kw', /\b(?:location|server|upstream|listen|proxy_pass|proxy_http_version|proxy_buffering|proxy_cache|proxy_set_header|proxy_read_timeout|chunked_transfer_encoding|client_max_body_size|include|add_header|if|return|on|off)\b/],
+      ['num', /\b\d+[kmgKMG]?\b/]
+    ],
+    html: [
+      ['com', /<!--[\s\S]*?-->/],
+      ['tag', /<\/?[a-zA-Z][\w:-]*/],
+      ['attr', /\s[a-zA-Z_:][\w:.-]*(?==)/],
+      ['str', /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/],
+      ['kw', /\b(?:const|let|var|function|return|new|if|else|for|while|await|async|typeof|true|false|null)\b/],
+      ['typ', /\b(?:console|window|document|AgentKit|navigator|localStorage)\b/],
+      ['num', /\b\d+(?:\.\d+)?\b/]
+    ],
+    json: [
+      ['attr', /"(?:[^"\\]|\\.)*"(?=\s*:)/],
+      ['str', /"(?:[^"\\]|\\.)*"/],
+      ['kw', /\b(?:true|false|null)\b/],
+      ['num', /-?\b\d+(?:\.\d+)?\b/]
+    ]
+  };
+
+  function escHtml(s) {
+    return s.replace(/[&<>]/g, function (c) {
+      return c === '&' ? '&amp;' : (c === '<' ? '&lt;' : '&gt;');
+    });
+  }
+
+  function highlight(code, lang) {
+    var rules = RULES[lang];
+    if (!rules) { return escHtml(code); }
+    var parts = [];
+    for (var r = 0; r < rules.length; r++) { parts.push('(' + rules[r][1].source + ')'); }
+    var re = new RegExp(parts.join('|'), 'g');
+    var out = '';
+    var last = 0;
+    var m;
+    while ((m = re.exec(code)) !== null) {
+      if (m[0] === '') { re.lastIndex++; continue; }
+      if (m.index > last) { out += escHtml(code.slice(last, m.index)); }
+      var cls = 'kw';
+      for (var g = 1; g <= rules.length; g++) {
+        if (m[g] !== undefined && m[g] !== '') { cls = rules[g - 1][0]; break; }
+      }
+      out += '<span class="tok-' + cls + '">' + escHtml(m[0]) + '</span>';
+      last = m.index + m[0].length;
+    }
+    out += escHtml(code.slice(last));
+    return out;
+  }
+
+  var codeFigs = doc.querySelectorAll('figure.code');
+  Array.prototype.forEach.call(codeFigs, function (fig) {
+    var codeEl = fig.querySelector('code');
+    var gutter = fig.querySelector('.gutter');
+    var btn = fig.querySelector('.copy');
+    var lang = fig.getAttribute('data-lang') || 'text';
+    var raw = codeEl.textContent;
+    codeEl.innerHTML = highlight(raw, lang);
+
+    var total = raw.split('\n').length;
+    var nums = [];
+    for (var k = 1; k <= total; k++) { nums.push(k); }
+    gutter.textContent = nums.join('\n');
+
+    btn.addEventListener('click', function () {
+      copyText(raw).then(function (ok) {
+        btn.textContent = ok ? '已复制' : '复制失败';
+        if (ok) { btn.classList.add('done'); }
+        toast(ok ? '代码已复制到剪贴板' : '复制失败，请手动选择');
+        setTimeout(function () { btn.textContent = '复制'; btn.classList.remove('done'); }, 1700);
+      });
+    });
+  });
+
+  /* ---------------- scroll spy ---------------- */
+  var heads = Array.prototype.slice.call(doc.querySelectorAll('h2[id], h3[id]'));
+  var navLinks = {};
+  Array.prototype.forEach.call(sidebar.querySelectorAll('a[href^="#"]'), function (a) {
+    navLinks[a.getAttribute('href').slice(1)] = a;
+  });
+  var railGroups = {};
+  if (rail) {
+    Array.prototype.forEach.call(rail.querySelectorAll('.rail-group'), function (g) {
+      railGroups[g.getAttribute('data-sec')] = g;
+    });
+  }
+  var lastActive = null;
+
+  function updateSpy() {
+    if (!heads.length) { return; }
+    var line = 104;
+    var active = heads[0];
+    for (var k = 0; k < heads.length; k++) {
+      if (heads[k].getBoundingClientRect().top <= line) { active = heads[k]; } else { break; }
+    }
+    if (!active || lastActive === active.id) { return; }
+    lastActive = active.id;
+    var secId = active.getAttribute('data-sec') || active.id;
+
+    Array.prototype.forEach.call(sidebar.querySelectorAll('.active'), function (el) {
+      el.classList.remove('active');
+    });
+    Array.prototype.forEach.call(sidebar.querySelectorAll('.is-current'), function (el) {
+      el.classList.remove('is-current');
+    });
+    var link = navLinks[active.id];
+    if (link) {
+      link.classList.add('active');
+      var secEl = link.closest('.nav-sec');
+      if (secEl) { secEl.classList.add('is-current'); }
+      var box = sidebar.getBoundingClientRect();
+      var lb = link.getBoundingClientRect();
+      if (lb.top < box.top + 12) {
+        sidebar.scrollTop -= (box.top + 12 - lb.top);
+      } else if (lb.bottom > box.bottom - 12) {
+        sidebar.scrollTop += (lb.bottom - box.bottom + 12);
+      }
+    }
+    if (rail) {
+      for (var key in railGroups) {
+        if (Object.prototype.hasOwnProperty.call(railGroups, key)) {
+          railGroups[key].classList.toggle('is-active', key === secId);
+        }
+      }
+      Array.prototype.forEach.call(rail.querySelectorAll('a'), function (a) {
+        a.classList.toggle('active', a.getAttribute('href') === '#' + active.id);
+      });
+    }
+  }
+
+  /* ---------------- progress + back to top ---------------- */
+  function onScroll() {
+    var st = window.pageYOffset || document.documentElement.scrollTop || 0;
+    var h = document.documentElement.scrollHeight - window.innerHeight;
+    var p = h > 0 ? Math.min(1, Math.max(0, st / h)) : 0;
+    pbar.style.transform = 'scaleX(' + p + ')';
+    toTop.classList.toggle('show', st > 480);
+    updateSpy();
+  }
+  var ticking = false;
+  window.addEventListener('scroll', function () {
+    if (!ticking) {
+      ticking = true;
+      window.requestAnimationFrame(function () { onScroll(); ticking = false; });
+    }
+  }, { passive: true });
+  window.addEventListener('resize', onScroll);
+  toTop.addEventListener('click', function () {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+
+  /* ---------------- search ---------------- */
+  var marks = [];
+  function clearMarks() {
+    if (!marks.length) { return; }
+    for (var k = 0; k < marks.length; k++) {
+      var m = marks[k];
+      var parent = m.parentNode;
+      if (!parent) { continue; }
+      parent.replaceChild(document.createTextNode(m.textContent), m);
+      parent.normalize();
+    }
+    marks = [];
+  }
+
+  function highlightBody(q) {
+    clearMarks();
+    if (!q) { return 0; }
+    var walker = document.createTreeWalker(doc, NodeFilter.SHOW_TEXT, {
+      acceptNode: function (node) {
+        if (!node.nodeValue || !node.nodeValue.trim()) { return NodeFilter.FILTER_REJECT; }
+        var p = node.parentElement;
+        if (!p) { return NodeFilter.FILTER_REJECT; }
+        if (p.closest('mark.hit, script, style, .anchor, .code-head, .gutter')) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    var nodes = [];
+    var n;
+    while ((n = walker.nextNode())) { nodes.push(n); }
+
+    var lq = q.toLowerCase();
+    var count = 0;
+    for (var k = 0; k < nodes.length; k++) {
+      if (count >= 300) { break; }
+      var node = nodes[k];
+      var text = node.nodeValue;
+      var lower = text.toLowerCase();
+      var idx = lower.indexOf(lq);
+      if (idx < 0) { continue; }
+      var frag = document.createDocumentFragment();
+      var last = 0;
+      while (idx >= 0 && count < 300) {
+        if (idx > last) { frag.appendChild(document.createTextNode(text.slice(last, idx))); }
+        var mk = document.createElement('mark');
+        mk.className = 'hit';
+        mk.textContent = text.substr(idx, q.length);
+        frag.appendChild(mk);
+        marks.push(mk);
+        count++;
+        last = idx + q.length;
+        idx = lower.indexOf(lq, last);
+      }
+      if (last < text.length) { frag.appendChild(document.createTextNode(text.slice(last))); }
+      node.parentNode.replaceChild(frag, node);
+    }
+    return count;
+  }
+
+  var navSecs = Array.prototype.slice.call(sidebar.querySelectorAll('.nav-sec'));
+
+  // index every section / subsection body text so search filters on content, not just titles
+  var bodyIndex = (function () {
+    var sec = {};
+    var sub = {};
+    var heads = doc.querySelectorAll('h2[id], h3[id]');
+    for (var i = 0; i < heads.length; i++) {
+      var h = heads[i];
+      var isH2 = h.tagName === 'H2';
+      var t = h.textContent;
+      var n = h.nextElementSibling;
+      while (n) {
+        if (n.tagName === 'H2' || (!isH2 && n.tagName === 'H3')) { break; }
+        t += ' ' + (n.textContent || '');
+        n = n.nextElementSibling;
+      }
+      if (isH2) { sec[h.id] = t.toLowerCase(); } else { sub[h.id] = t.toLowerCase(); }
+    }
+    return { sec: sec, sub: sub };
+  })();
+
+  function filterNav(q) {
+    var lq = q.toLowerCase();
+    for (var k = 0; k < navSecs.length; k++) {
+      var sec = navSecs[k];
+      var secLink = sec.querySelector('a');
+      var secId = secLink ? secLink.getAttribute('href').slice(1) : '';
+      var selfHit = !lq || (sec.getAttribute('data-text') || '').toLowerCase().indexOf(lq) >= 0;
+      var bodyHit = !lq || (bodyIndex.sec[secId] || '').indexOf(lq) >= 0;
+      var subs = sec.querySelectorAll('.nav-sub li');
+      for (var j = 0; j < subs.length; j++) {
+        var a = subs[j].querySelector('a');
+        var sid = a ? a.getAttribute('href').slice(1) : '';
+        var hit = !lq || (bodyIndex.sub[sid] || '').indexOf(lq) >= 0;
+        subs[j].classList.toggle('hide', !hit);
+      }
+      sec.classList.toggle('hide', !(selfHit || bodyHit));
+      sec.classList.toggle('self-hit', !!lq && selfHit);
+    }
+  }
+
+  var searchTimer = null;
+  searchInput.addEventListener('input', function () {
+    var q = searchInput.value.trim();
+    searchWrap.classList.toggle('has-value', !!q);
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(function () {
+      filterNav(q);
+      var hits = highlightBody(q);
+      searchCount.textContent = q ? (hits > 0 ? hits + ' 处' : '无匹配') : '';
+    }, 70);
+  });
+  searchInput.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') {
+      searchInput.value = '';
+      searchInput.dispatchEvent(new Event('input'));
+      searchInput.blur();
+    }
+  });
+
+  /* ---------------- keyboard ---------------- */
+  document.addEventListener('keydown', function (e) {
+    var tag = (document.activeElement && document.activeElement.tagName) || '';
+    if ((e.metaKey || e.ctrlKey) && (e.key === 'k' || e.key === 'K')) {
+      e.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+      return;
+    }
+    if (e.key === 'Escape' && document.body.classList.contains('nav-open')) {
+      document.body.classList.remove('nav-open');
+      return;
+    }
+    if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA') {
+      e.preventDefault();
+      searchInput.focus();
+    }
+  });
+
+  /* ---------------- anchor copy ---------------- */
+  doc.addEventListener('click', function (e) {
+    var a = e.target.closest ? e.target.closest('a.anchor') : null;
+    if (!a) { return; }
+    var href = a.getAttribute('href');
+    var url = window.location.href.split('#')[0] + href;
+    copyText(url).then(function (ok) {
+      toast(ok ? '章节链接已复制' : '复制失败');
+    });
+  });
+
+  /* ---------------- drawer ---------------- */
+  burger.addEventListener('click', function () {
+    document.body.classList.toggle('nav-open');
+  });
+  overlay.addEventListener('click', function () {
+    document.body.classList.remove('nav-open');
+  });
+  sidebar.addEventListener('click', function (e) {
+    if (e.target.closest && e.target.closest('a')) {
+      document.body.classList.remove('nav-open');
+    }
+  });
+
+  /* ---------------- platform hint ---------------- */
+  if (kbd && !/Mac|iPhone|iPad|iPod/.test(navigator.platform || '')) {
+    kbd.textContent = 'Ctrl K';
+  }
+
+  onScroll();
+  updateSpy();
+})();
+</script>
+</body>
+</html>

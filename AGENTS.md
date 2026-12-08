@@ -3,7 +3,7 @@
 This repository is `agentkit`, a domain-agnostic embeddable Go Web Agent SDK built on CloudWeGo Eino and Vercel AI SDK UI Message Stream v1 (`@assistant-ui/react-ai-sdk`).
 
 ## Conventions
-- Root `package agentkit` MUST only import Go standard library packages and `agentkit/internal/*`.
+- Root `package agentkit` MUST only import Go standard library packages and `github.com/SummerTea/agentkit/internal/*`.
 - Prefer calling read-only diagnostic and workspace tools (`runtime_*`, `read_file`, `list_dir`, `find_files`, `grep_search`, `run_cmd`) before answering codebase or runtime questions.
 - Report exact file paths, line numbers, and observed metrics; never fabricate outputs.
 
