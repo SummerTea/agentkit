@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"agentkit/internal/datastream"
+	"github.com/SummerTea/agentkit/internal/datastream"
 
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/adk"
@@ -24,15 +24,22 @@ import (
 
 // LLMOptions configures the underlying OpenAI-compatible ChatModel inside internal/engine.
 type LLMOptions struct {
-	BaseURL     string
-	APIKey      string
-	Model       string
-	Temperature *float32
-	MaxTokens   *int
-	HTTPTimeout time.Duration
+	BaseURL         string
+	APIKey          string
+	Model           string
+	Temperature     *float32
+	MaxTokens       *int
+	HTTPTimeout     time.Duration
+	HTTPClient      *http.Client
+	Headers         map[string]string
+	SupportsVision  bool
+	ReasoningEffort string
+	SummaryModel    *LLMOptions
+	JudgeModel      *LLMOptions
+	JudgeTimeout    time.Duration
 }
 
-// CheckpointStore mirrors adk.CheckPointStore for Phase 2 interrupt/resume persistence.
+// CheckpointStore mirrors adk.CheckPointStore for HITL interrupt/resume persistence.
 type CheckpointStore interface {
 	Get(ctx context.Context, checkpointID string) ([]byte, bool, error)
 	Set(ctx context.Context, checkpointID string, data []byte) error
@@ -44,10 +51,26 @@ type RunRequest struct {
 	Description     string
 	SystemPrompt    string
 	ThreadID        string
+	CheckpointID    string
 	Messages        []datastream.UIMessage
 	Tools           []ToolSpec
 	Guardrails      GuardrailOptions
 	CheckpointStore CheckpointStore
+	EmitToolMeta    bool
+}
+
+// ResumeRunRequest resumes an interrupted agent turn from a persisted CheckpointID.
+type ResumeRunRequest struct {
+	AgentName       string
+	Description     string
+	SystemPrompt    string
+	ThreadID        string
+	CheckpointID    string
+	Decisions       map[string]ResumeDecision
+	Tools           []ToolSpec
+	Guardrails      GuardrailOptions
+	CheckpointStore CheckpointStore
+	EmitToolMeta    bool
 }
 
 // RecordedMessage captures a sanitized assistant or tool message produced during a run.
@@ -55,8 +78,10 @@ type RecordedMessage struct {
 	ID         string
 	Role       string
 	Content    string
+	Reasoning  string
 	ToolCallID string
 	ToolName   string
+	ToolArgs   string
 }
 
 // RunResult summarizes the messages and token usage produced during a run.
@@ -65,41 +90,169 @@ type RunResult struct {
 	PromptTokens     int
 	CompletionTokens int
 	TotalTokens      int
+	ToolDurations    map[string]int64
+	Interrupted      *InterruptedResult
+	AutoApprovals    []AutoApprovalInfo
 }
 
 // Engine encapsulates Eino ADK execution and AI SDK UI Message Stream v1 translation.
 type Engine struct {
-	chatModel model.ToolCallingChatModel
+	chatModel      model.ToolCallingChatModel
+	summaryModel   model.ToolCallingChatModel
+	judgeModel     model.ToolCallingChatModel
+	judgeTimeout   time.Duration
+	supportsVision bool
+	modelName      string
 }
 
-// NewOpenAIChatModel constructs an Eino OpenAI-compatible ChatModel.
-func NewOpenAIChatModel(ctx context.Context, opts LLMOptions) (*openai.ChatModel, error) {
+type headerRoundTripper struct {
+	base    http.RoundTripper
+	headers map[string]string
+}
+
+func (h *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	cloned := req.Clone(req.Context())
+	for k, v := range h.headers {
+		cloned.Header.Set(k, v)
+	}
+	base := h.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(cloned)
+}
+
+func buildHTTPClient(opts LLMOptions) *http.Client {
 	timeout := opts.HTTPTimeout
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
+	var client http.Client
+	if opts.HTTPClient != nil {
+		client = *opts.HTTPClient
+		if client.Timeout <= 0 {
+			client.Timeout = timeout
+		}
+	} else {
+		client.Timeout = timeout
+	}
+	if len(opts.Headers) > 0 {
+		copied := make(map[string]string, len(opts.Headers))
+		for k, v := range opts.Headers {
+			if strings.TrimSpace(k) != "" {
+				copied[k] = v
+			}
+		}
+		if len(copied) > 0 {
+			client.Transport = &headerRoundTripper{
+				base:    client.Transport,
+				headers: copied,
+			}
+		}
+	}
+	return &client
+}
+
+// NewOpenAIChatModel constructs an Eino OpenAI-compatible ChatModel.
+func NewOpenAIChatModel(ctx context.Context, opts LLMOptions) (*openai.ChatModel, error) {
+	var effort openai.ReasoningEffortLevel
+	switch strings.ToLower(strings.TrimSpace(opts.ReasoningEffort)) {
+	case "low":
+		effort = openai.ReasoningEffortLevelLow
+	case "medium":
+		effort = openai.ReasoningEffortLevelMedium
+	case "high":
+		effort = openai.ReasoningEffortLevelHigh
+	}
+
 	return openai.NewChatModel(ctx, &openai.ChatModelConfig{
-		BaseURL:     opts.BaseURL,
-		APIKey:      opts.APIKey,
-		Model:       opts.Model,
-		Temperature: opts.Temperature,
-		MaxTokens:   opts.MaxTokens,
-		HTTPClient:  &http.Client{Timeout: timeout},
+		BaseURL:         opts.BaseURL,
+		APIKey:          opts.APIKey,
+		Model:           opts.Model,
+		Temperature:     opts.Temperature,
+		MaxTokens:       opts.MaxTokens,
+		HTTPClient:      buildHTTPClient(opts),
+		ReasoningEffort: effort,
 	})
 }
 
-// New creates an Engine backed by an OpenAI-compatible ChatModel.
+func initSubChatModel(ctx context.Context, baseOpts LLMOptions, sub *LLMOptions, role string) (model.ToolCallingChatModel, error) {
+	if sub == nil || (sub.Model == "" && sub.BaseURL == "" && sub.APIKey == "") {
+		return nil, nil
+	}
+	resolved := *sub
+	if resolved.BaseURL == "" {
+		resolved.BaseURL = baseOpts.BaseURL
+	}
+	if resolved.APIKey == "" {
+		resolved.APIKey = baseOpts.APIKey
+	}
+	if resolved.Model == "" {
+		resolved.Model = baseOpts.Model
+	}
+	if resolved.HTTPTimeout <= 0 {
+		resolved.HTTPTimeout = baseOpts.HTTPTimeout
+	}
+	if len(resolved.Headers) == 0 && len(baseOpts.Headers) > 0 {
+		resolved.Headers = baseOpts.Headers
+	}
+	m, err := NewOpenAIChatModel(ctx, resolved)
+	if err != nil {
+		return nil, fmt.Errorf("engine: init %s model: %w", role, err)
+	}
+	return m, nil
+}
+
+// New creates an Engine backed by an OpenAI-compatible ChatModel (and optional SummaryModel / JudgeModel).
 func New(ctx context.Context, opts LLMOptions) (*Engine, error) {
 	cm, err := NewOpenAIChatModel(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
-	return &Engine{chatModel: cm}, nil
+	sumModel, err := initSubChatModel(ctx, opts, opts.SummaryModel, "summary")
+	if err != nil {
+		return nil, err
+	}
+	judgeModel, err := initSubChatModel(ctx, opts, opts.JudgeModel, "judge")
+	if err != nil {
+		return nil, err
+	}
+	return &Engine{
+		chatModel:      cm,
+		summaryModel:   sumModel,
+		judgeModel:     judgeModel,
+		judgeTimeout:   opts.JudgeTimeout,
+		supportsVision: opts.SupportsVision,
+		modelName:      opts.Model,
+	}, nil
 }
 
 // NewWithModel creates an Engine with an injected ToolCallingChatModel (for deterministic testing).
 func NewWithModel(cm model.ToolCallingChatModel) *Engine {
 	return &Engine{chatModel: cm}
+}
+
+// NewWithModels creates an Engine with injected main and sidecar judge models (for testing).
+func NewWithModels(chatModel, judgeModel model.ToolCallingChatModel) *Engine {
+	return &Engine{chatModel: chatModel, judgeModel: judgeModel}
+}
+
+// NewWithVisionModel creates an Engine with an injected ToolCallingChatModel and vision capability toggle.
+func NewWithVisionModel(cm model.ToolCallingChatModel, supportsVision bool) *Engine {
+	return &Engine{chatModel: cm, supportsVision: supportsVision}
+}
+
+// ModelName returns the configured model identifier.
+func (e *Engine) ModelName() string {
+	if e == nil {
+		return ""
+	}
+	return e.modelName
+}
+
+// SupportsVision reports whether image parts should be passed directly to the model.
+func (e *Engine) SupportsVision() bool {
+	return e != nil && e.supportsVision
 }
 
 // NewChatAgent constructs an Eino ADK ChatModelAgent and Runner.
@@ -139,7 +292,11 @@ func UserMessage(content string) *schema.Message {
 
 // Summarize condenses older conversation history into a concise, structured summary using the LLM.
 func (e *Engine) Summarize(ctx context.Context, transcript string) (string, error) {
-	if e.chatModel == nil {
+	targetModel := e.summaryModel
+	if targetModel == nil {
+		targetModel = e.chatModel
+	}
+	if targetModel == nil {
 		return "", errors.New("engine: chat model is not configured")
 	}
 	msgs := []*schema.Message{
@@ -148,7 +305,7 @@ func (e *Engine) Summarize(ctx context.Context, transcript string) (string, erro
 		),
 		schema.UserMessage("Compact the following conversation history:\n\n" + transcript),
 	}
-	resp, err := e.chatModel.Generate(ctx, msgs)
+	resp, err := targetModel.Generate(ctx, msgs)
 	if err != nil {
 		return "", err
 	}
@@ -160,18 +317,41 @@ func (e *Engine) Summarize(ctx context.Context, transcript string) (string, erro
 
 // RunStream executes the Eino ADK Runner and emits AI SDK UI Message Stream v1 chunks via emit.
 func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(datastream.Chunk) error) (*RunResult, error) {
-	if e.chatModel == nil {
+	if e == nil || e.chatModel == nil {
 		return nil, errors.New("engine: chat model is not configured")
 	}
 
-	var stepBudget atomic.Int64
-	einoTools := make([]tool.BaseTool, 0, len(req.Tools))
-	for _, ts := range req.Tools {
-		einoTools = append(einoTools, newGuardedTool(ts, req.Guardrails, &stepBudget))
+	inputMsgs := toSchemaMessages(req.Messages, e.supportsVision)
+	if len(inputMsgs) == 0 {
+		return nil, errors.New("engine: at least one input message is required")
 	}
 
-	maxIter := req.Guardrails.MaxSteps + 2
-	if req.Guardrails.MaxSteps <= 0 {
+	guard := req.Guardrails
+	guard.HasCheckpointStore = req.CheckpointStore != nil
+	if guard.SessionID == "" {
+		guard.SessionID = req.ThreadID
+	}
+	if guard.UserIntent == "" {
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if strings.EqualFold(req.Messages[i].Role, "user") {
+				guard.UserIntent = req.Messages[i].TextContent()
+				break
+			}
+		}
+	}
+	if guard.JudgeApproval == nil {
+		guard.JudgeApproval = e.JudgeApproval
+	}
+
+	var stepBudget atomic.Int64
+	sidecar := newRunToolSidecar()
+	einoTools := make([]tool.BaseTool, 0, len(req.Tools))
+	for _, ts := range req.Tools {
+		einoTools = append(einoTools, buildEinoTool(ts, guard, &stepBudget, sidecar, e.supportsVision))
+	}
+
+	maxIter := guard.MaxSteps + 2
+	if guard.MaxSteps <= 0 {
 		maxIter = 10
 	}
 
@@ -189,11 +369,89 @@ func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(datast
 		return nil, fmt.Errorf("engine: build chat agent: %w", err)
 	}
 
-	inputMsgs := toSchemaMessages(req.Messages)
-	if len(inputMsgs) == 0 {
-		return nil, errors.New("engine: at least one input message is required")
+	cpID := strings.TrimSpace(req.CheckpointID)
+	if cpID == "" && req.CheckpointStore != nil {
+		cpID = "cp_" + uuid.NewString()
 	}
 
+	var runOpts []adk.AgentRunOption
+	if cpID != "" && req.CheckpointStore != nil {
+		runOpts = append(runOpts, adk.WithCheckPointID(cpID))
+	}
+
+	iter := runner.Run(ctx, inputMsgs, runOpts...)
+	return e.runIterator(iter, cpID, guard, sidecar, req.EmitToolMeta, emit)
+}
+
+// ResumeStream resumes an interrupted Eino ADK Runner from CheckpointID with operator decisions.
+func (e *Engine) ResumeStream(ctx context.Context, req ResumeRunRequest, emit func(datastream.Chunk) error) (*RunResult, error) {
+	if e == nil || e.chatModel == nil {
+		return nil, errors.New("engine: chat model is not configured")
+	}
+	if req.CheckpointStore == nil {
+		return nil, errors.New("engine: checkpoint store is required to resume")
+	}
+	cpID := strings.TrimSpace(req.CheckpointID)
+	if cpID == "" {
+		return nil, errors.New("engine: checkpoint id is required")
+	}
+
+	guard := req.Guardrails
+	guard.HasCheckpointStore = true
+	if guard.SessionID == "" {
+		guard.SessionID = req.ThreadID
+	}
+	if guard.JudgeApproval == nil {
+		guard.JudgeApproval = e.JudgeApproval
+	}
+
+	var stepBudget atomic.Int64
+	sidecar := newRunToolSidecar()
+	einoTools := make([]tool.BaseTool, 0, len(req.Tools))
+	for _, ts := range req.Tools {
+		einoTools = append(einoTools, buildEinoTool(ts, guard, &stepBudget, sidecar, e.supportsVision))
+	}
+
+	maxIter := guard.MaxSteps + 2
+	if guard.MaxSteps <= 0 {
+		maxIter = 10
+	}
+
+	runner, err := NewChatAgent(
+		ctx,
+		req.AgentName,
+		req.Description,
+		req.SystemPrompt,
+		e.chatModel,
+		einoTools,
+		maxIter,
+		req.CheckpointStore,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("engine: build chat agent: %w", err)
+	}
+
+	targets := make(map[string]any, len(req.Decisions))
+	for id, decision := range req.Decisions {
+		targets[id] = decision
+	}
+
+	iter, err := runner.ResumeWithParams(ctx, cpID, &adk.ResumeParams{Targets: targets})
+	if err != nil {
+		return nil, fmt.Errorf("engine: resume checkpoint %s: %w", cpID, err)
+	}
+
+	return e.runIterator(iter, cpID, guard, sidecar, req.EmitToolMeta, emit)
+}
+
+func (e *Engine) runIterator(
+	iter *adk.AsyncIterator[*adk.AgentEvent],
+	checkpointID string,
+	guard GuardrailOptions,
+	sidecar *runToolSidecar,
+	emitToolMeta bool,
+	emit func(datastream.Chunk) error,
+) (*RunResult, error) {
 	assistantMsgID := "msg_" + uuid.NewString()
 	if err := emit(datastream.StartChunk{
 		Type:      "start",
@@ -202,8 +460,9 @@ func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(datast
 		return nil, err
 	}
 
-	result := &RunResult{}
-	iter := runner.Run(ctx, inputMsgs)
+	result := &RunResult{
+		ToolDurations: make(map[string]int64),
+	}
 	stepOpen := false
 
 	for {
@@ -224,6 +483,36 @@ func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(datast
 			})
 			return result, ev.Err
 		}
+
+		if ev.Action != nil && ev.Action.Interrupted != nil {
+			reqs := extractInterruptRequests(ev.Action.Interrupted.InterruptContexts)
+			if len(reqs) > 0 {
+				if stepOpen {
+					if err := emit(datastream.FinishStepChunk{Type: "finish-step"}); err != nil {
+						return result, err
+					}
+					stepOpen = false
+				}
+				result.Interrupted = &InterruptedResult{
+					CheckpointID: checkpointID,
+					Requests:     reqs,
+				}
+				if err := emit(datastream.DataChunk{
+					Type: "data-interrupt",
+					Data: result.Interrupted,
+				}); err != nil {
+					return result, err
+				}
+				if err := emit(datastream.FinishChunk{
+					Type:         "finish",
+					FinishReason: "interrupted",
+				}); err != nil {
+					return result, err
+				}
+				return result, nil
+			}
+		}
+
 		if ev.Output == nil || ev.Output.MessageOutput == nil {
 			continue
 		}
@@ -239,9 +528,14 @@ func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(datast
 				return result, err
 			}
 			stepOpen = true
+		} else if !stepOpen {
+			if err := emit(datastream.StartStepChunk{Type: "start-step"}); err != nil {
+				return result, err
+			}
+			stepOpen = true
 		}
 
-		if err := handleMessageVariant(mv, req.Guardrails.Redact, emit, result); err != nil {
+		if err := handleMessageVariant(mv, guard.Redact, sidecar, emitToolMeta, emit, result); err != nil {
 			if stepOpen {
 				_ = emit(datastream.FinishStepChunk{Type: "finish-step"})
 			}
@@ -268,12 +562,78 @@ func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(datast
 	return result, nil
 }
 
-func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, emit func(datastream.Chunk) error, result *RunResult) error {
+func extractInterruptRequests(ctxs []*adk.InterruptCtx) []InterruptRequest {
+	var out []InterruptRequest
+	collect := func(rootOnly bool) {
+		for _, ic := range ctxs {
+			if ic == nil || (rootOnly && !ic.IsRootCause) {
+				continue
+			}
+			var req InterruptRequest
+			switch info := ic.Info.(type) {
+			case InterruptRequest:
+				req = info
+			case *InterruptRequest:
+				if info != nil {
+					req = *info
+				}
+			default:
+				if rootOnly {
+					req = InterruptRequest{
+						Kind:     InterruptKindApproval,
+						ToolName: "tool",
+						Reason:   fmt.Sprint(ic.Info),
+					}
+				} else {
+					continue
+				}
+			}
+			req.InterruptID = ic.ID
+			out = append(out, req)
+		}
+	}
+	collect(true)
+	if len(out) == 0 {
+		collect(false)
+	}
+	return out
+}
+
+func extractToolMessageText(msg *schema.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if msg.Content != "" {
+		return msg.Content
+	}
+	if len(msg.UserInputMultiContent) > 0 {
+		var sb strings.Builder
+		for _, p := range msg.UserInputMultiContent {
+			if p.Type == schema.ChatMessagePartTypeText && p.Text != "" {
+				if sb.Len() > 0 {
+					sb.WriteByte('\n')
+				}
+				sb.WriteString(p.Text)
+			}
+		}
+		return sb.String()
+	}
+	return ""
+}
+
+func handleMessageVariant(
+	mv *adk.MessageVariant,
+	redact func(string) string,
+	sidecar *runToolSidecar,
+	emitToolMeta bool,
+	emit func(datastream.Chunk) error,
+	result *RunResult,
+) error {
 	if mv == nil {
 		return nil
 	}
 
-	// Tool result message -> tool-output-available
+	// Tool result message -> tool-output-available (+ optional data-tool-meta).
 	if mv.Role == schema.Tool {
 		msg, err := mv.GetMessage()
 		if err != nil {
@@ -282,7 +642,7 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 		if msg == nil {
 			return nil
 		}
-		content := msg.Content
+		content := extractToolMessageText(msg)
 		if redact != nil {
 			content = redact(content)
 		}
@@ -291,30 +651,101 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 			toolCallID = "call_" + uuid.NewString()
 		}
 
+		redactedArgs, durMs, hasDur, images, autoInfo := sidecar.take(toolCallID)
+		if hasDur {
+			if result.ToolDurations == nil {
+				result.ToolDurations = make(map[string]int64)
+			}
+			result.ToolDurations[toolCallID] = durMs
+		}
+
 		var parsedOutput any = content
 		var jsonVal any
 		if err := json.Unmarshal([]byte(content), &jsonVal); err == nil {
 			parsedOutput = jsonVal
 		}
 
+		sseOutput := parsedOutput
+		if len(images) > 0 {
+			uiImgs := make([]map[string]any, 0, len(images))
+			for _, img := range images {
+				dataURL := img.URL
+				if dataURL == "" && img.Base64 != "" {
+					dataURL = fmt.Sprintf("data:%s;base64,%s", img.MimeType, img.Base64)
+				}
+				if dataURL == "" {
+					continue
+				}
+				uiImgs = append(uiImgs, map[string]any{
+					"path":      img.Path,
+					"mimeType":  img.MimeType,
+					"dataUrl":   dataURL,
+					"width":     img.Width,
+					"height":    img.Height,
+					"sizeBytes": img.SizeBytes,
+				})
+			}
+			if len(uiImgs) > 0 {
+				if m, ok := parsedOutput.(map[string]any); ok {
+					cloned := make(map[string]any, len(m)+1)
+					for k, v := range m {
+						cloned[k] = v
+					}
+					cloned["_images"] = uiImgs
+					sseOutput = cloned
+				} else {
+					sseOutput = map[string]any{
+						"text":    parsedOutput,
+						"_images": uiImgs,
+					}
+				}
+			}
+		}
+
 		if err := emit(datastream.ToolOutputAvailableChunk{
 			Type:       "tool-output-available",
 			ToolCallID: toolCallID,
-			Output:     parsedOutput,
+			Output:     sseOutput,
 		}); err != nil {
 			return err
 		}
+		if emitToolMeta && hasDur {
+			if err := emit(datastream.DataChunk{
+				Type: "data-tool-meta",
+				Data: map[string]any{
+					"toolCallId": toolCallID,
+					"durationMs": durMs,
+				},
+			}); err != nil {
+				return err
+			}
+		}
+		if autoInfo != nil {
+			result.AutoApprovals = append(result.AutoApprovals, *autoInfo)
+			if err := emit(datastream.DataChunk{
+				Type: "data-approval-auto",
+				Data: autoInfo,
+			}); err != nil {
+				return err
+			}
+		}
+
 		result.Produced = append(result.Produced, RecordedMessage{
 			ID:         "msg_" + uuid.NewString(),
 			Role:       "tool",
 			Content:    content,
 			ToolCallID: toolCallID,
 			ToolName:   msg.ToolName,
+			ToolArgs:   redactedArgs,
 		})
 		return nil
 	}
 
 	// Assistant message (streaming or non-streaming).
+	reasoningPartID := "rsn_" + uuid.NewString()
+	var reasoningBuf strings.Builder
+	reasoningStarted := false
+
 	textPartID := "txt_" + uuid.NewString()
 	var textBuf strings.Builder
 	textStarted := false
@@ -327,6 +758,17 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 	}
 	toolCallsByKey := make(map[string]*activeToolCall)
 	var toolCallOrder []string
+
+	closeReasoning := func() error {
+		if reasoningStarted {
+			reasoningStarted = false
+			return emit(datastream.ReasoningEndChunk{
+				Type: "reasoning-end",
+				ID:   reasoningPartID,
+			})
+		}
+		return nil
+	}
 
 	closeText := func() error {
 		if textStarted {
@@ -356,7 +798,30 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 			}
 		}
 
+		if chunk.ReasoningContent != "" {
+			if !reasoningStarted {
+				reasoningStarted = true
+				if err := emit(datastream.ReasoningStartChunk{
+					Type: "reasoning-start",
+					ID:   reasoningPartID,
+				}); err != nil {
+					return err
+				}
+			}
+			reasoningBuf.WriteString(chunk.ReasoningContent)
+			if err := emit(datastream.ReasoningDeltaChunk{
+				Type:  "reasoning-delta",
+				ID:    reasoningPartID,
+				Delta: chunk.ReasoningContent,
+			}); err != nil {
+				return err
+			}
+		}
+
 		if chunk.Content != "" {
+			if err := closeReasoning(); err != nil {
+				return err
+			}
 			if !textStarted {
 				textStarted = true
 				if err := emit(datastream.TextStartChunk{
@@ -396,6 +861,9 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 				}
 			}
 			if !active.started && active.name != "" {
+				if err := closeReasoning(); err != nil {
+					return err
+				}
 				if err := closeText(); err != nil {
 					return err
 				}
@@ -430,11 +898,12 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 				break
 			}
 			if err != nil {
-				if textBuf.Len() > 0 {
+				if textBuf.Len() > 0 || reasoningBuf.Len() > 0 {
 					result.Produced = append(result.Produced, RecordedMessage{
-						ID:      "msg_" + uuid.NewString(),
-						Role:    "assistant",
-						Content: textBuf.String(),
+						ID:        "msg_" + uuid.NewString(),
+						Role:      "assistant",
+						Content:   textBuf.String(),
+						Reasoning: reasoningBuf.String(),
 					})
 				}
 				return err
@@ -449,6 +918,9 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 		}
 	}
 
+	if err := closeReasoning(); err != nil {
+		return err
+	}
 	if err := closeText(); err != nil {
 		return err
 	}
@@ -476,11 +948,12 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 		}
 	}
 
-	if textBuf.Len() > 0 {
+	if textBuf.Len() > 0 || reasoningBuf.Len() > 0 {
 		result.Produced = append(result.Produced, RecordedMessage{
-			ID:      "msg_" + uuid.NewString(),
-			Role:    "assistant",
-			Content: textBuf.String(),
+			ID:        "msg_" + uuid.NewString(),
+			Role:      "assistant",
+			Content:   textBuf.String(),
+			Reasoning: reasoningBuf.String(),
 		})
 	}
 	return nil
@@ -496,7 +969,7 @@ func toolCallKey(tc schema.ToolCall, fallbackIdx int) string {
 	return fmt.Sprintf("pos:%d", fallbackIdx)
 }
 
-func toSchemaMessages(in []datastream.UIMessage) []*schema.Message {
+func toSchemaMessages(in []datastream.UIMessage, supportsVision bool) []*schema.Message {
 	out := make([]*schema.Message, 0, len(in))
 	for _, m := range in {
 		content := m.TextContent()
@@ -504,7 +977,63 @@ func toSchemaMessages(in []datastream.UIMessage) []*schema.Message {
 		case "system", "developer":
 			continue
 		case "user":
-			out = append(out, schema.UserMessage(content))
+			files := m.FileParts()
+			if len(files) == 0 {
+				out = append(out, schema.UserMessage(content))
+				continue
+			}
+			if !supportsVision {
+				var notes []string
+				for _, f := range files {
+					if _, isWorkspaceUpload := datastream.ParseAttachmentURL(f.URL); isWorkspaceUpload {
+						continue
+					}
+					if strings.HasPrefix(strings.ToLower(f.MediaType), "image/") {
+						label := f.Filename
+						if label == "" {
+							label = "image"
+						}
+						notes = append(notes, fmt.Sprintf("[已附带图片: %s (%s) — 当前模型未开启 SupportsVision]", label, f.MediaType))
+					}
+				}
+				combined := content
+				if len(notes) > 0 {
+					if combined != "" {
+						combined += "\n\n"
+					}
+					combined += strings.Join(notes, "\n")
+				}
+				out = append(out, schema.UserMessage(combined))
+				continue
+			}
+
+			var multi []schema.MessageInputPart
+			if content != "" {
+				multi = append(multi, schema.MessageInputPart{
+					Type: schema.ChatMessagePartTypeText,
+					Text: content,
+				})
+			}
+			for _, f := range files {
+				if !strings.HasPrefix(strings.ToLower(f.MediaType), "image/") {
+					continue
+				}
+				imgPart := buildInputImagePart(f.MediaType, f.URL)
+				if imgPart != nil {
+					multi = append(multi, schema.MessageInputPart{
+						Type:  schema.ChatMessagePartTypeImageURL,
+						Image: imgPart,
+					})
+				}
+			}
+			if len(multi) == 0 {
+				out = append(out, schema.UserMessage(content))
+			} else {
+				out = append(out, &schema.Message{
+					Role:                  schema.User,
+					UserInputMultiContent: multi,
+				})
+			}
 		case "assistant":
 			if content != "" {
 				out = append(out, schema.AssistantMessage(content, nil))
@@ -514,6 +1043,38 @@ func toSchemaMessages(in []datastream.UIMessage) []*schema.Message {
 		}
 	}
 	return out
+}
+
+func buildInputImagePart(mediaType, rawURL string) *schema.MessageInputImage {
+	if strings.HasPrefix(rawURL, "data:") {
+		header, data, ok := strings.Cut(strings.TrimPrefix(rawURL, "data:"), ",")
+		if ok && strings.Contains(header, ";base64") {
+			mime := strings.TrimSuffix(header, ";base64")
+			if mime == "" {
+				mime = mediaType
+			}
+			b64 := data
+			return &schema.MessageInputImage{
+				MessagePartCommon: schema.MessagePartCommon{
+					Base64Data: &b64,
+					MIMEType:   mime,
+				},
+				Detail: schema.ImageURLDetailAuto,
+			}
+		}
+		return nil
+	}
+	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+		return nil
+	}
+	u := rawURL
+	return &schema.MessageInputImage{
+		MessagePartCommon: schema.MessagePartCommon{
+			URL:      &u,
+			MIMEType: mediaType,
+		},
+		Detail: schema.ImageURLDetailAuto,
+	}
 }
 
 func formatErrorText(err error) string {

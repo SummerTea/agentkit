@@ -1,12 +1,23 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/SummerTea/agentkit/internal/builtin"
+	"github.com/SummerTea/agentkit/internal/datastream"
+	"github.com/SummerTea/agentkit/internal/engine"
+
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 )
 
 func TestServerRateLimitAndSessionOwnership(t *testing.T) {
@@ -112,5 +123,213 @@ func TestServerRateLimitAndSessionOwnership(t *testing.T) {
 	h.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusTooManyRequests {
 		t.Fatalf("second POST expected 429 rate limit, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+}
+
+type captureServerModel struct {
+	seenUserMsgs []string
+}
+
+func (m *captureServerModel) Generate(_ context.Context, input []*schema.Message, _ ...model.Option) (*schema.Message, error) {
+	for i := len(input) - 1; i >= 0; i-- {
+		if input[i].Role == schema.User {
+			m.seenUserMsgs = append(m.seenUserMsgs, input[i].Content)
+			break
+		}
+	}
+	return schema.AssistantMessage("ok", nil), nil
+}
+
+func (m *captureServerModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	msg, err := m.Generate(ctx, input, opts...)
+	if err != nil {
+		return nil, err
+	}
+	sr, sw := schema.Pipe[*schema.Message](2)
+	go func() {
+		defer sw.Close()
+		sw.Send(msg, nil)
+	}()
+	return sr, nil
+}
+
+func (m *captureServerModel) WithTools(_ []*schema.ToolInfo) (model.ToolCallingChatModel, error) {
+	return m, nil
+}
+
+func TestServerUploadRoutesSecurityAndTurnTimeInjection(t *testing.T) {
+	root := t.TempDir()
+	uploads, err := builtin.NewUploadStore(builtin.UploadConfig{
+		RootDir:            root,
+		MaxFileBytes:       2048,
+		MaxFilesPerRequest: 3,
+		AllowedExtensions:  []string{".png", ".html", ".log"},
+	})
+	if err != nil {
+		t.Fatalf("NewUploadStore failed: %v", err)
+	}
+
+	curTime := time.Date(2026, 12, 8, 15, 30, 0, 0, time.FixedZone("CST", 8*3600))
+	mockModel := &captureServerModel{}
+	eng := engine.NewWithModel(mockModel)
+
+	h, err := New(Dependencies{
+		AgentName: "upload-srv",
+		UI:        UIConfigPayload{DisableUI: true},
+		Uploads:   uploads,
+		Now:       func() time.Time { return curTime },
+		GetEngine: func() *engine.Engine { return eng },
+		GetTools:  func() []engine.ToolSpec { return nil },
+		ResolveActor: func(_ context.Context, r *http.Request) (ActorInfo, error) {
+			switch r.Header.Get("X-Actor") {
+			case "alice":
+				return ActorInfo{ID: "alice", Name: "Alice"}, nil
+			case "bob":
+				return ActorInfo{ID: "bob", Name: "Bob"}, nil
+			default:
+				return ActorInfo{}, http.ErrNoCookie
+			}
+		},
+		BuildPrompt: func(_ context.Context, _ ActorInfo, _ map[string]any) (string, error) {
+			return "sys", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+
+	// 1. Multipart upload with PNG + HTML
+	pngBytes, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	_ = mw.WriteField("sessionId", "s-up-1")
+	wImg, _ := mw.CreateFormFile("files", "diagram.png")
+	_, _ = wImg.Write(pngBytes)
+	wHTML, _ := mw.CreateFormFile("files", "report.html")
+	_, _ = wHTML.Write([]byte("<script>alert(1)</script>"))
+	_ = mw.Close()
+
+	recUp := httptest.NewRecorder()
+	reqUp := httptest.NewRequest(http.MethodPost, "/api/uploads", &mp)
+	reqUp.Header.Set("Content-Type", mw.FormDataContentType())
+	reqUp.Header.Set("X-Actor", "alice")
+	h.ServeHTTP(recUp, reqUp)
+	if recUp.Code != http.StatusOK {
+		t.Fatalf("POST /api/uploads failed: %d %s", recUp.Code, recUp.Body.String())
+	}
+	var upResp struct {
+		Attachments []datastream.WorkspaceAttachment `json:"attachments"`
+	}
+	if err := json.Unmarshal(recUp.Body.Bytes(), &upResp); err != nil || len(upResp.Attachments) != 2 {
+		t.Fatalf("unexpected upload response: err=%v body=%s", err, recUp.Body.String())
+	}
+	pngAtt, htmlAtt := upResp.Attachments[0], upResp.Attachments[1]
+
+	// 2. GET image serves inline with nosniff + sandbox CSP; GET html forces attachment + octet-stream.
+	recGetImg := httptest.NewRecorder()
+	reqGetImg := httptest.NewRequest(http.MethodGet, "/api/uploads/"+pngAtt.Path, nil)
+	reqGetImg.Header.Set("X-Actor", "alice")
+	h.ServeHTTP(recGetImg, reqGetImg)
+	if recGetImg.Code != http.StatusOK ||
+		recGetImg.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		recGetImg.Header().Get("Content-Security-Policy") != "sandbox" ||
+		!strings.HasPrefix(recGetImg.Header().Get("Content-Disposition"), "inline") {
+		t.Fatalf("unexpected GET image headers: code=%d hdr=%v", recGetImg.Code, recGetImg.Header())
+	}
+
+	recGetHTML := httptest.NewRecorder()
+	reqGetHTML := httptest.NewRequest(http.MethodGet, "/api/uploads/"+htmlAtt.Path, nil)
+	reqGetHTML.Header.Set("X-Actor", "alice")
+	h.ServeHTTP(recGetHTML, reqGetHTML)
+	if recGetHTML.Code != http.StatusOK ||
+		!strings.HasPrefix(recGetHTML.Header().Get("Content-Disposition"), "attachment") ||
+		recGetHTML.Header().Get("Content-Type") != "application/octet-stream" {
+		t.Fatalf("unexpected GET html headers: code=%d hdr=%v", recGetHTML.Code, recGetHTML.Header())
+	}
+
+	// Cross-actor GET/DELETE -> 403; traversal -> 400.
+	recBobGet := httptest.NewRecorder()
+	reqBobGet := httptest.NewRequest(http.MethodGet, "/api/uploads/"+pngAtt.Path, nil)
+	reqBobGet.Header.Set("X-Actor", "bob")
+	h.ServeHTTP(recBobGet, reqBobGet)
+	if recBobGet.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-actor GET, got %d", recBobGet.Code)
+	}
+
+	recTrav := httptest.NewRecorder()
+	reqTrav := httptest.NewRequest(http.MethodGet, "/api/uploads/../secret.txt", nil)
+	reqTrav.Header.Set("X-Actor", "alice")
+	h.ServeHTTP(recTrav, reqTrav)
+	if recTrav.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for traversal GET, got %d", recTrav.Code)
+	}
+
+	// 3. Disallowed extension -> 400; oversized -> 413.
+	var badExt bytes.Buffer
+	mwBad := multipart.NewWriter(&badExt)
+	wSh, _ := mwBad.CreateFormFile("file", "run.sh")
+	_, _ = wSh.Write([]byte("echo hi"))
+	_ = mwBad.Close()
+	recBadExt := httptest.NewRecorder()
+	reqBadExt := httptest.NewRequest(http.MethodPost, "/api/uploads", &badExt)
+	reqBadExt.Header.Set("Content-Type", mwBad.FormDataContentType())
+	reqBadExt.Header.Set("X-Actor", "alice")
+	h.ServeHTTP(recBadExt, reqBadExt)
+	if recBadExt.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for disallowed ext, got %d (%s)", recBadExt.Code, recBadExt.Body.String())
+	}
+
+	var bigBuf bytes.Buffer
+	mwBig := multipart.NewWriter(&bigBuf)
+	wBig, _ := mwBig.CreateFormFile("file", "big.log")
+	_, _ = wBig.Write(bytes.Repeat([]byte("X"), 3000))
+	_ = mwBig.Close()
+	recBig := httptest.NewRecorder()
+	reqBig := httptest.NewRequest(http.MethodPost, "/api/uploads", &bigBuf)
+	reqBig.Header.Set("Content-Type", mwBig.FormDataContentType())
+	reqBig.Header.Set("X-Actor", "alice")
+	h.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized upload, got %d (%s)", recBig.Code, recBig.Body.String())
+	}
+
+	// 4. DELETE /api/uploads/... (403 for bob, 204 for alice, 404 after).
+	recBobDel := httptest.NewRecorder()
+	reqBobDel := httptest.NewRequest(http.MethodDelete, "/api/uploads/"+htmlAtt.Path, nil)
+	reqBobDel.Header.Set("X-Actor", "bob")
+	h.ServeHTTP(recBobDel, reqBobDel)
+	if recBobDel.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-actor DELETE, got %d", recBobDel.Code)
+	}
+
+	recDel := httptest.NewRecorder()
+	reqDel := httptest.NewRequest(http.MethodDelete, "/api/uploads/"+htmlAtt.Path, nil)
+	reqDel.Header.Set("X-Actor", "alice")
+	h.ServeHTTP(recDel, reqDel)
+	if recDel.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for owner DELETE, got %d", recDel.Code)
+	}
+
+	recDelAgain := httptest.NewRecorder()
+	reqDelAgain := httptest.NewRequest(http.MethodDelete, "/api/uploads/"+htmlAtt.Path, nil)
+	reqDelAgain.Header.Set("X-Actor", "alice")
+	h.ServeHTTP(recDelAgain, reqDelAgain)
+	if recDelAgain.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after delete, got %d", recDelAgain.Code)
+	}
+
+	// 5. /api/chat injects Dependencies.Now per turn.
+	chatBody, _ := json.Marshal(map[string]any{
+		"id": "s-up-1",
+		"messages": []map[string]any{
+			{"id": "u1", "role": "user", "parts": []map[string]string{{"type": "text", "text": "what time is it?"}}},
+		},
+	})
+	recChat := httptest.NewRecorder()
+	reqChat := httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader(chatBody))
+	reqChat.Header.Set("X-Actor", "alice")
+	h.ServeHTTP(recChat, reqChat)
+	if recChat.Code != http.StatusOK || len(mockModel.seenUserMsgs) != 1 || !strings.Contains(mockModel.seenUserMsgs[0], "2026-12-08T15:30:00+08:00") {
+		t.Fatalf("expected server Now timestamp injected into chat turn, code=%d seen=%v", recChat.Code, mockModel.seenUserMsgs)
 	}
 }

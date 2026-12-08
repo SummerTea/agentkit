@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"agentkit/internal/datastream"
+	"github.com/SummerTea/agentkit/internal/datastream"
 
 	"github.com/cloudwego/eino/schema"
 )
@@ -58,8 +58,8 @@ func TestEngineBlocksConfirmRequiredAndWriteTools(t *testing.T) {
 		Messages:  []datastream.UIMessage{{ID: "u1", Role: "user", Content: json.RawMessage(`"restart"`)}},
 		Tools:     []ToolSpec{confirmTool},
 		Guardrails: GuardrailOptions{
-			MaxSteps:                  3,
-			AllowConfirmRequiredTools: false,
+			MaxSteps:     3,
+			ApprovalMode: ApprovalModeStrict,
 		},
 	}, func(ch datastream.Chunk) error {
 		if ec, ok := ch.(datastream.ErrorChunk); ok {
@@ -71,7 +71,7 @@ func TestEngineBlocksConfirmRequiredAndWriteTools(t *testing.T) {
 		t.Fatalf("expected ErrToolConfirmationRequired, got %v", err)
 	}
 	if confirmTool.called {
-		t.Fatal("confirm-required tool must not execute when AllowConfirmRequiredTools=false")
+		t.Fatal("confirm-required tool must not execute without a CheckpointStore in strict mode")
 	}
 	if !strings.Contains(gotErrText, "CONFIRMATION_REQUIRED") {
 		t.Fatalf("expected CONFIRMATION_REQUIRED error chunk, got %q", gotErrText)

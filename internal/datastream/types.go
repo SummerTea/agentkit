@@ -5,6 +5,7 @@ package datastream
 import (
 	"encoding/json"
 	"strings"
+	"time"
 )
 
 // Stream protocol header required by AI SDK v5+ / @assistant-ui/react-ai-sdk.
@@ -13,12 +14,41 @@ const (
 	HeaderStreamProtocolVersion = "v1"
 )
 
+// WorkspaceAttachment describes a file uploaded to and persisted inside the workspace.
+type WorkspaceAttachment struct {
+	ID         string    `json:"id,omitempty"`
+	Name       string    `json:"name,omitempty"`
+	Path       string    `json:"path"`
+	MediaType  string    `json:"mediaType,omitempty"`
+	SizeBytes  int64     `json:"sizeBytes,omitempty"`
+	IsImage    bool      `json:"isImage,omitempty"`
+	URL        string    `json:"url,omitempty"`
+	UploadedAt time.Time `json:"uploadedAt,omitempty"`
+}
+
 // ChatRequest represents the JSON body sent by AI SDK useChat / DefaultChatTransport to POST /api/chat.
 type ChatRequest struct {
-	ID          string         `json:"id"`
-	Messages    []UIMessage    `json:"messages"`
-	PageContext map[string]any `json:"pageContext,omitempty"`
-	Trigger     string         `json:"trigger,omitempty"`
+	ID           string                `json:"id"`
+	Messages     []UIMessage           `json:"messages"`
+	PageContext  map[string]any        `json:"pageContext,omitempty"`
+	Attachments  []WorkspaceAttachment `json:"attachments,omitempty"`
+	Trigger      string                `json:"trigger,omitempty"`
+	ApprovalMode string                `json:"approvalMode,omitempty"`
+}
+
+// ResumeDecisionPayload carries the operator's approval or structured form submission for one interrupt ID.
+type ResumeDecisionPayload struct {
+	Approved bool           `json:"approved"`
+	Comment  string         `json:"comment,omitempty"`
+	FormData map[string]any `json:"formData,omitempty"`
+}
+
+// ResumeRequest represents the JSON body sent to POST /api/chat/resume.
+type ResumeRequest struct {
+	SessionID    string                           `json:"sessionId"`
+	CheckpointID string                           `json:"checkpointId"`
+	ApprovalMode string                           `json:"approvalMode,omitempty"`
+	Decisions    map[string]ResumeDecisionPayload `json:"decisions"`
 }
 
 // UIMessage matches AI SDK v5/v6/v7 UIMessage shape (parts array) while also accepting
@@ -34,6 +64,9 @@ type UIMessage struct {
 type UIMessagePart struct {
 	Type       string          `json:"type"`
 	Text       string          `json:"text,omitempty"`
+	MediaType  string          `json:"mediaType,omitempty"`
+	Filename   string          `json:"filename,omitempty"`
+	URL        string          `json:"url,omitempty"`
 	ToolCallID string          `json:"toolCallId,omitempty"`
 	ToolName   string          `json:"toolName,omitempty"`
 	Input      json.RawMessage `json:"input,omitempty"`
@@ -82,6 +115,20 @@ func (m UIMessage) TextContent() string {
 	return string(m.Content)
 }
 
+// FileParts returns all file/image attachment parts attached to this message.
+func (m UIMessage) FileParts() []UIMessagePart {
+	if len(m.Parts) == 0 {
+		return nil
+	}
+	var out []UIMessagePart
+	for _, p := range m.Parts {
+		if p.Type == "file" && p.URL != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // ContextUsage reports token consumption against MaxContextTokens.
 type ContextUsage struct {
 	PromptTokens     int     `json:"promptTokens,omitempty"`
@@ -124,6 +171,22 @@ type TextEndChunk struct {
 	ID   string `json:"id"`
 }
 
+type ReasoningStartChunk struct {
+	Type string `json:"type"` // "reasoning-start"
+	ID   string `json:"id"`
+}
+
+type ReasoningDeltaChunk struct {
+	Type  string `json:"type"` // "reasoning-delta"
+	ID    string `json:"id"`
+	Delta string `json:"delta"`
+}
+
+type ReasoningEndChunk struct {
+	Type string `json:"type"` // "reasoning-end"
+	ID   string `json:"id"`
+}
+
 type ToolInputStartChunk struct {
 	Type       string `json:"type"` // "tool-input-start"
 	ToolCallID string `json:"toolCallId"`
@@ -155,7 +218,7 @@ type ToolOutputErrorChunk struct {
 	ErrorText  string `json:"errorText"`
 }
 
-// DataChunk emits custom `data-*` parts (e.g., "data-usage", "data-compacted").
+// DataChunk emits custom `data-*` parts (e.g., "data-usage", "data-compacted", "data-tool-meta").
 type DataChunk struct {
 	Type string `json:"type"`
 	Data any    `json:"data"`

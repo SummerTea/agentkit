@@ -63,3 +63,42 @@ func DefaultPromptProvider(basePrompt string) PromptProvider {
 		return sb.String(), nil
 	})
 }
+
+// PromptSection returns a PromptProvider that emits a "[title]\ncontent" section,
+// or an empty string when content is blank.
+func PromptSection(title, content string) PromptProvider {
+	t := strings.TrimSpace(title)
+	c := strings.TrimSpace(content)
+	return PromptFunc(func(_ context.Context, _ Actor, _ PageContext) (string, error) {
+		if c == "" {
+			return "", nil
+		}
+		if t == "" {
+			return c, nil
+		}
+		return fmt.Sprintf("[%s]\n%s", t, c), nil
+	})
+}
+
+// ComposePromptProviders evaluates providers in order and joins non-empty sections with blank lines.
+func ComposePromptProviders(providers ...PromptProvider) PromptProvider {
+	copied := make([]PromptProvider, 0, len(providers))
+	for _, p := range providers {
+		if p != nil {
+			copied = append(copied, p)
+		}
+	}
+	return PromptFunc(func(ctx context.Context, actor Actor, pageCtx PageContext) (string, error) {
+		sections := make([]string, 0, len(copied))
+		for _, p := range copied {
+			part, err := p.SystemPrompt(ctx, actor, pageCtx)
+			if err != nil {
+				return "", err
+			}
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				sections = append(sections, trimmed)
+			}
+		}
+		return strings.Join(sections, "\n\n"), nil
+	})
+}

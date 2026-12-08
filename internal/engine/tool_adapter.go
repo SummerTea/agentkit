@@ -5,11 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
+	"github.com/SummerTea/agentkit/internal/builtin"
+
 	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 	"github.com/eino-contrib/jsonschema"
 )
@@ -19,10 +24,27 @@ var (
 	ErrMaxStepsExceeded = errors.New("agentkit: maximum tool steps exceeded")
 	// ErrToolReadOnlyViolation is returned when a non-read-only tool is invoked while ReadOnlyMode is enabled.
 	ErrToolReadOnlyViolation = errors.New("agentkit: tool blocked by read-only mode")
-	// ErrToolConfirmationRequired is returned in V1 when a tool marked RequireConfirm() is invoked
-	// without AllowConfirmRequiredTools enabled.
-	ErrToolConfirmationRequired = errors.New("agentkit: tool requires human confirmation (reserved for Phase 2)")
+	// ErrToolConfirmationRequired is returned when a tool marked RequireConfirm() is invoked
+	// under non-YOLO mode without an active CheckpointStore.
+	ErrToolConfirmationRequired = errors.New("agentkit: tool requires human confirmation (checkpoint store required)")
 )
+
+// ToolImage mirrors agentkit.ToolImage inside internal/engine.
+type ToolImage struct {
+	Path      string `json:"path,omitempty"`
+	MimeType  string `json:"mimeType"`
+	Base64    string `json:"base64,omitempty"`
+	URL       string `json:"url,omitempty"`
+	Width     int    `json:"width,omitempty"`
+	Height    int    `json:"height,omitempty"`
+	SizeBytes int64  `json:"sizeBytes,omitempty"`
+}
+
+// ToolOutput mirrors agentkit.ToolOutput inside internal/engine.
+type ToolOutput struct {
+	Text   string      `json:"text"`
+	Images []ToolImage `json:"images,omitempty"`
+}
 
 // ToolSpec mirrors agentkit.Tool inside internal/engine to avoid circular imports.
 type ToolSpec interface {
@@ -34,31 +56,121 @@ type ToolSpec interface {
 	Execute(ctx context.Context, args json.RawMessage) (string, error)
 }
 
+// MultimodalToolSpec extends ToolSpec for tools returning image attachments alongside text.
+type MultimodalToolSpec interface {
+	ToolSpec
+	ExecuteMultimodal(ctx context.Context, args json.RawMessage) (*ToolOutput, error)
+}
+
+// FormToolSpec mirrors builtin.FormToolSpec for interactive human feedback form tools.
+type FormToolSpec = builtin.FormToolSpec
+
 // GuardrailOptions configures per-run tool safety limits and hooks.
 type GuardrailOptions struct {
-	MaxSteps                  int
-	ToolTimeout               time.Duration
-	MaxToolOutputBytes        int
-	ReadOnlyMode              bool
-	AllowConfirmRequiredTools bool
-	Redact                    func(string) string
-	OnAudit                   func(ctx context.Context, toolName, status string, dur time.Duration, errMsg string)
+	MaxSteps           int
+	ToolTimeout        time.Duration
+	MaxToolOutputBytes int
+	ReadOnlyMode       bool
+	ApprovalMode       string
+	HasCheckpointStore bool
+	SessionID          string
+	UserIntent         string
+	JudgeApproval      ApprovalJudgeFunc
+	OnAutoApproved     func(ctx context.Context, info AutoApprovalInfo)
+	OnJudgeAudit       func(ctx context.Context, toolName, toolArgs string, res ApprovalJudgeResult, err error, dur time.Duration)
+	Redact             func(string) string
+	OnAudit            func(ctx context.Context, toolName, toolArgs, status string, dur time.Duration, errMsg string)
+}
+
+type runToolSidecar struct {
+	mu            sync.Mutex
+	images        map[string][]ToolImage
+	durations     map[string]int64
+	args          map[string]string
+	autoApprovals map[string]AutoApprovalInfo
+}
+
+func newRunToolSidecar() *runToolSidecar {
+	return &runToolSidecar{
+		images:        make(map[string][]ToolImage),
+		durations:     make(map[string]int64),
+		args:          make(map[string]string),
+		autoApprovals: make(map[string]AutoApprovalInfo),
+	}
+}
+
+func (s *runToolSidecar) recordAutoApproval(callID string, info AutoApprovalInfo) {
+	if s == nil || callID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info.ToolCallID = callID
+	s.autoApprovals[callID] = info
+}
+
+func (s *runToolSidecar) record(callID, redactedArgs string, durMs int64, imgs []ToolImage) {
+	if callID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if redactedArgs != "" {
+		s.args[callID] = redactedArgs
+	}
+	s.durations[callID] = durMs
+	if len(imgs) > 0 {
+		s.images[callID] = append([]ToolImage(nil), imgs...)
+	}
+}
+
+func (s *runToolSidecar) take(callID string) (redactedArgs string, durMs int64, hasDur bool, imgs []ToolImage, autoInfo *AutoApprovalInfo) {
+	if s == nil || callID == "" {
+		return "", 0, false, nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	redactedArgs = s.args[callID]
+	delete(s.args, callID)
+	durMs, hasDur = s.durations[callID]
+	delete(s.durations, callID)
+	imgs = s.images[callID]
+	delete(s.images, callID)
+	if info, ok := s.autoApprovals[callID]; ok {
+		copied := info
+		autoInfo = &copied
+		delete(s.autoApprovals, callID)
+	}
+	return redactedArgs, durMs, hasDur, imgs, autoInfo
 }
 
 type guardedTool struct {
 	spec       ToolSpec
 	guard      GuardrailOptions
 	stepBudget *atomic.Int64
+	sidecar    *runToolSidecar
 }
 
 var _ tool.InvokableTool = (*guardedTool)(nil)
 
-func newGuardedTool(spec ToolSpec, guard GuardrailOptions, stepBudget *atomic.Int64) *guardedTool {
-	return &guardedTool{
+type guardedEnhancedTool struct {
+	*guardedTool
+	multi MultimodalToolSpec
+}
+
+var _ tool.EnhancedInvokableTool = (*guardedEnhancedTool)(nil)
+
+func buildEinoTool(spec ToolSpec, guard GuardrailOptions, stepBudget *atomic.Int64, sidecar *runToolSidecar, supportsVision bool) tool.BaseTool {
+	gt := &guardedTool{
 		spec:       spec,
 		guard:      guard,
 		stepBudget: stepBudget,
+		sidecar:    sidecar,
 	}
+	if mt, ok := spec.(MultimodalToolSpec); ok && supportsVision {
+		return &guardedEnhancedTool{guardedTool: gt, multi: mt}
+	}
+	return gt
 }
 
 func (g *guardedTool) Info(_ context.Context) (*schema.ToolInfo, error) {
@@ -77,31 +189,236 @@ func (g *guardedTool) Info(_ context.Context) (*schema.ToolInfo, error) {
 	return info, nil
 }
 
-func (g *guardedTool) InvokableRun(ctx context.Context, argumentsInJSON string, _ ...tool.Option) (string, error) {
-	start := time.Now()
-
-	// Phase 1 security policy: fail-closed on RequireConfirm tools unless explicitly allowed.
-	if g.spec.RequireConfirm() && !g.guard.AllowConfirmRequiredTools {
-		g.audit(ctx, "denied", time.Since(start), ErrToolConfirmationRequired.Error())
-		return "", ErrToolConfirmationRequired
-	}
-	if g.guard.ReadOnlyMode && !g.spec.ReadOnly() {
-		g.audit(ctx, "denied", time.Since(start), ErrToolReadOnlyViolation.Error())
-		return "", ErrToolReadOnlyViolation
-	}
-
+func (g *guardedTool) consumeStepBudget(ctx context.Context, start time.Time, redactedArgs string) error {
 	if g.guard.MaxSteps > 0 && g.stepBudget != nil {
 		used := g.stepBudget.Add(1)
 		if int(used) > g.guard.MaxSteps {
-			g.audit(ctx, "denied", time.Since(start), ErrMaxStepsExceeded.Error())
-			return "", ErrMaxStepsExceeded
+			g.audit(ctx, redactedArgs, "denied", time.Since(start), ErrMaxStepsExceeded.Error())
+			return ErrMaxStepsExceeded
 		}
 	}
+	return nil
+}
 
-	runCtx := ctx
+func (g *guardedTool) checkInterruptOrApprove(ctx context.Context, start time.Time, rawArgs, redactedArgs string) (context.Context, string, bool, error) {
+	if g.guard.ReadOnlyMode && !g.spec.ReadOnly() {
+		g.audit(ctx, redactedArgs, "denied", time.Since(start), ErrToolReadOnlyViolation.Error())
+		return ctx, "", false, ErrToolReadOnlyViolation
+	}
+
+	callID := compose.GetToolCallID(ctx)
+	wasInterrupted, _, savedState := tool.GetInterruptState[InterruptState](ctx)
+	if wasInterrupted {
+		isTarget, hasData, decision := tool.GetResumeContext[ResumeDecision](ctx)
+		if !isTarget {
+			return ctx, "", false, tool.StatefulInterrupt(ctx, savedState.Request, savedState)
+		}
+		if !hasData || !decision.Approved {
+			status := "rejected"
+			reason := strings.TrimSpace(decision.Comment)
+			if savedState.Request.Kind == InterruptKindForm {
+				status = "cancelled"
+				if reason == "" {
+					reason = "user cancelled form input"
+				}
+			} else if reason == "" {
+				reason = "user rejected tool execution"
+			}
+			g.audit(ctx, redactedArgs, status, time.Since(start), reason)
+			if g.sidecar != nil {
+				g.sidecar.record(callID, redactedArgs, time.Since(start).Milliseconds(), nil)
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"status":   status,
+				"toolName": g.spec.Name(),
+				"reason":   reason,
+			})
+			return ctx, string(payload), true, nil
+		}
+		if savedState.Request.Kind == InterruptKindForm {
+			ctx = builtin.WithFormSubmission(ctx, decision.FormData, decision.Comment)
+		}
+		return ctx, "", false, nil
+	}
+
+	if ft, ok := g.spec.(FormToolSpec); ok {
+		formArgs := json.RawMessage(rawArgs)
+		if len(strings.TrimSpace(rawArgs)) == 0 {
+			formArgs = json.RawMessage("{}")
+		}
+		formSpec, err := ft.BuildForm(ctx, formArgs)
+		if err != nil {
+			g.audit(ctx, redactedArgs, "error", time.Since(start), err.Error())
+			return ctx, "", false, err
+		}
+		req := InterruptRequest{
+			Kind:       InterruptKindForm,
+			ToolCallID: callID,
+			ToolName:   g.spec.Name(),
+			ToolDesc:   g.spec.Description(),
+			Arguments:  redactedArgs,
+			Reason:     formSpec.Title,
+			Form:       &formSpec,
+		}
+		g.audit(ctx, redactedArgs, "interrupted", time.Since(start), formSpec.Title)
+		return ctx, "", false, tool.StatefulInterrupt(ctx, req, InterruptState{
+			Request:   req,
+			Arguments: rawArgs,
+		})
+	}
+
+	if !g.spec.RequireConfirm() {
+		return ctx, "", false, nil
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(g.guard.ApprovalMode))
+	if mode == "" {
+		mode = ApprovalModeAuto
+	}
+	if mode != ApprovalModeYolo && !g.guard.HasCheckpointStore {
+		g.audit(ctx, redactedArgs, "denied", time.Since(start), ErrToolConfirmationRequired.Error())
+		return ctx, "", false, ErrToolConfirmationRequired
+	}
+
+	switch mode {
+	case ApprovalModeYolo:
+		info := AutoApprovalInfo{
+			ToolCallID: callID,
+			ToolName:   g.spec.Name(),
+			Mode:       ApprovalModeYolo,
+			RiskLevel:  "low",
+			Reason:     "bypassed by YOLO approval mode",
+		}
+		if g.sidecar != nil {
+			g.sidecar.recordAutoApproval(callID, info)
+		}
+		if g.guard.OnAutoApproved != nil {
+			g.guard.OnAutoApproved(ctx, info)
+		}
+		return ctx, "", false, nil
+
+	case ApprovalModeStrict:
+		req := InterruptRequest{
+			Kind:       InterruptKindApproval,
+			ToolCallID: callID,
+			ToolName:   g.spec.Name(),
+			ToolDesc:   g.spec.Description(),
+			Arguments:  redactedArgs,
+			Reason:     "strict approval mode requires explicit operator confirmation",
+			RiskLevel:  "high",
+		}
+		g.audit(ctx, redactedArgs, "interrupted", time.Since(start), req.Reason)
+		return ctx, "", false, tool.StatefulInterrupt(ctx, req, InterruptState{
+			Request:   req,
+			Arguments: rawArgs,
+		})
+
+	default: // ApprovalModeAuto
+		judgeStart := time.Now()
+		var res ApprovalJudgeResult
+		var jerr error
+		if g.guard.JudgeApproval == nil {
+			res = ApprovalJudgeResult{
+				RequireHuman: true,
+				RiskLevel:    "high",
+				Reason:       "approval judge unavailable; defaulting to human confirmation",
+			}
+			jerr = errors.New("approval judge not configured")
+		} else {
+			res, jerr = g.guard.JudgeApproval(ctx, ApprovalJudgeInput{
+				SessionID:   g.guard.SessionID,
+				UserIntent:  g.guard.UserIntent,
+				ToolName:    g.spec.Name(),
+				Description: g.spec.Description(),
+				Arguments:   redactedArgs,
+				ReadOnly:    g.spec.ReadOnly(),
+			})
+		}
+		if g.guard.OnJudgeAudit != nil {
+			g.guard.OnJudgeAudit(ctx, g.spec.Name(), redactedArgs, res, jerr, time.Since(judgeStart))
+		}
+		if jerr == nil && !res.RequireHuman {
+			info := AutoApprovalInfo{
+				ToolCallID: callID,
+				ToolName:   g.spec.Name(),
+				Mode:       ApprovalModeAuto,
+				RiskLevel:  res.RiskLevel,
+				Reason:     res.Reason,
+			}
+			if g.sidecar != nil {
+				g.sidecar.recordAutoApproval(callID, info)
+			}
+			if g.guard.OnAutoApproved != nil {
+				g.guard.OnAutoApproved(ctx, info)
+			}
+			return ctx, "", false, nil
+		}
+		reason := strings.TrimSpace(res.Reason)
+		if reason == "" && jerr != nil {
+			reason = fmt.Sprintf("auto-judge error (requiring human review): %v", jerr)
+		}
+		risk := res.RiskLevel
+		if risk == "" {
+			risk = "medium"
+		}
+		req := InterruptRequest{
+			Kind:       InterruptKindApproval,
+			ToolCallID: callID,
+			ToolName:   g.spec.Name(),
+			ToolDesc:   g.spec.Description(),
+			Arguments:  redactedArgs,
+			Reason:     reason,
+			RiskLevel:  risk,
+		}
+		g.audit(ctx, redactedArgs, "interrupted", time.Since(start), reason)
+		return ctx, "", false, tool.StatefulInterrupt(ctx, req, InterruptState{
+			Request:   req,
+			Arguments: rawArgs,
+		})
+	}
+}
+
+func (g *guardedTool) sanitizeArgs(raw string) string {
+	s := raw
+	if s == "" {
+		s = "{}"
+	}
+	if g.guard.Redact != nil {
+		s = g.guard.Redact(s)
+	}
+	return TruncateUTF8(s, 4096)
+}
+
+func (g *guardedTool) sanitizeTextOutput(out string) (string, string) {
+	if g.guard.Redact != nil {
+		out = g.guard.Redact(out)
+	}
+	status := "ok"
+	if g.guard.MaxToolOutputBytes > 0 && len(out) > g.guard.MaxToolOutputBytes {
+		out = TruncateUTF8(out, g.guard.MaxToolOutputBytes)
+		status = "truncated"
+	}
+	return out, status
+}
+
+func (g *guardedTool) InvokableRun(ctx context.Context, argumentsInJSON string, _ ...tool.Option) (string, error) {
+	start := time.Now()
+	redactedArgs := g.sanitizeArgs(argumentsInJSON)
+	execCtx, shortCircuit, handled, err := g.checkInterruptOrApprove(ctx, start, argumentsInJSON, redactedArgs)
+	if err != nil {
+		return "", err
+	}
+	if handled {
+		return shortCircuit, nil
+	}
+	if err := g.consumeStepBudget(execCtx, start, redactedArgs); err != nil {
+		return "", err
+	}
+
+	runCtx := execCtx
 	var cancel context.CancelFunc
 	if g.guard.ToolTimeout > 0 {
-		runCtx, cancel = context.WithTimeout(ctx, g.guard.ToolTimeout)
+		runCtx, cancel = context.WithTimeout(execCtx, g.guard.ToolTimeout)
 		defer cancel()
 	}
 
@@ -110,30 +427,122 @@ func (g *guardedTool) InvokableRun(ctx context.Context, argumentsInJSON string, 
 		args = json.RawMessage("{}")
 	}
 
-	out, err := g.spec.Execute(runCtx, args)
+	var out string
+	var imgs []ToolImage
+
+	if mt, ok := g.spec.(MultimodalToolSpec); ok {
+		var res *ToolOutput
+		res, err = mt.ExecuteMultimodal(runCtx, args)
+		if err == nil && res != nil {
+			out = res.Text
+			imgs = res.Images
+		}
+	} else {
+		out, err = g.spec.Execute(runCtx, args)
+	}
+
+	dur := time.Since(start)
 	if err != nil {
-		g.audit(ctx, "error", time.Since(start), err.Error())
+		g.audit(ctx, redactedArgs, "error", dur, err.Error())
+		if g.sidecar != nil {
+			g.sidecar.record(compose.GetToolCallID(ctx), redactedArgs, dur.Milliseconds(), nil)
+		}
 		return "", err
 	}
 
-	// Mandatory redaction BEFORE truncation and BEFORE returning to LLM or storage.
-	if g.guard.Redact != nil {
-		out = g.guard.Redact(out)
+	out, status := g.sanitizeTextOutput(out)
+	g.audit(ctx, redactedArgs, status, dur, "")
+	if g.sidecar != nil {
+		g.sidecar.record(compose.GetToolCallID(ctx), redactedArgs, dur.Milliseconds(), imgs)
 	}
-
-	status := "ok"
-	if g.guard.MaxToolOutputBytes > 0 && len(out) > g.guard.MaxToolOutputBytes {
-		out = TruncateUTF8(out, g.guard.MaxToolOutputBytes)
-		status = "truncated"
-	}
-
-	g.audit(ctx, status, time.Since(start), "")
 	return out, nil
 }
 
-func (g *guardedTool) audit(ctx context.Context, status string, dur time.Duration, errMsg string) {
+func (g *guardedEnhancedTool) InvokableRun(ctx context.Context, toolArgument *schema.ToolArgument, _ ...tool.Option) (*schema.ToolResult, error) {
+	start := time.Now()
+	rawArgs := "{}"
+	if toolArgument != nil && toolArgument.Text != "" {
+		rawArgs = toolArgument.Text
+	}
+	redactedArgs := g.sanitizeArgs(rawArgs)
+	execCtx, shortCircuit, handled, err := g.checkInterruptOrApprove(ctx, start, rawArgs, redactedArgs)
+	if err != nil {
+		return nil, err
+	}
+	if handled {
+		return &schema.ToolResult{
+			Parts: []schema.ToolOutputPart{{
+				Type: schema.ToolPartTypeText,
+				Text: shortCircuit,
+			}},
+		}, nil
+	}
+	if err := g.consumeStepBudget(execCtx, start, redactedArgs); err != nil {
+		return nil, err
+	}
+
+	runCtx := execCtx
+	var cancel context.CancelFunc
+	if g.guard.ToolTimeout > 0 {
+		runCtx, cancel = context.WithTimeout(execCtx, g.guard.ToolTimeout)
+		defer cancel()
+	}
+
+	var res *ToolOutput
+	res, err = g.multi.ExecuteMultimodal(runCtx, json.RawMessage(rawArgs))
+	dur := time.Since(start)
+	if err != nil {
+		g.audit(ctx, redactedArgs, "error", dur, err.Error())
+		if g.sidecar != nil {
+			g.sidecar.record(compose.GetToolCallID(ctx), redactedArgs, dur.Milliseconds(), nil)
+		}
+		return nil, err
+	}
+
+	text := ""
+	var imgs []ToolImage
+	if res != nil {
+		text = res.Text
+		imgs = res.Images
+	}
+	text, status := g.sanitizeTextOutput(text)
+	g.audit(ctx, redactedArgs, status, dur, "")
+	if g.sidecar != nil {
+		g.sidecar.record(compose.GetToolCallID(ctx), redactedArgs, dur.Milliseconds(), imgs)
+	}
+
+	parts := []schema.ToolOutputPart{
+		{
+			Type: schema.ToolPartTypeText,
+			Text: text,
+		},
+	}
+	for _, img := range imgs {
+		imgPart := &schema.ToolOutputImage{
+			MessagePartCommon: schema.MessagePartCommon{
+				MIMEType: img.MimeType,
+			},
+		}
+		if img.Base64 != "" {
+			b64 := img.Base64
+			imgPart.Base64Data = &b64
+		} else if img.URL != "" {
+			u := img.URL
+			imgPart.URL = &u
+		} else {
+			continue
+		}
+		parts = append(parts, schema.ToolOutputPart{
+			Type:  schema.ToolPartTypeImage,
+			Image: imgPart,
+		})
+	}
+	return &schema.ToolResult{Parts: parts}, nil
+}
+
+func (g *guardedTool) audit(ctx context.Context, toolArgs, status string, dur time.Duration, errMsg string) {
 	if g.guard.OnAudit != nil {
-		g.guard.OnAudit(ctx, g.spec.Name(), status, dur, errMsg)
+		g.guard.OnAudit(ctx, g.spec.Name(), toolArgs, status, dur, errMsg)
 	}
 }
 
@@ -145,7 +554,11 @@ func TruncateUTF8(s string, maxBytes int) string {
 		return s
 	}
 	if maxBytes <= len(truncationSuffix) {
-		return s[:maxBytes]
+		limit := maxBytes
+		for limit > 0 && !utf8.RuneStart(s[limit]) {
+			limit--
+		}
+		return s[:limit]
 	}
 	limit := maxBytes - len(truncationSuffix)
 	for limit > 0 && !utf8.RuneStart(s[limit]) {

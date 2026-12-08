@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"agentkit/internal/datastream"
+	"github.com/SummerTea/agentkit/internal/datastream"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -244,7 +244,7 @@ func TestEngineMaxStepsGuardrail(t *testing.T) {
 		},
 		Guardrails: GuardrailOptions{
 			MaxSteps: 2,
-			OnAudit: func(_ context.Context, _, status string, _ time.Duration, _ string) {
+			OnAudit: func(_ context.Context, _, _, status string, _ time.Duration, _ string) {
 				if status == "denied" {
 					auditDenied++
 				}

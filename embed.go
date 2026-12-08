@@ -1,6 +1,13 @@
+//go:build !agentkit_noui
+
 package agentkit
 
-import "embed"
+import (
+	"embed"
+	"io/fs"
+)
 
 //go:embed all:ui/dist
-var uiDistFS embed.FS
+var embeddedUIDistFS embed.FS
+
+var uiDistFS fs.FS = embeddedUIDistFS

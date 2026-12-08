@@ -1,6 +1,6 @@
-module agentkit
+module github.com/SummerTea/agentkit
 
-go 1.27.4
+go 1.22
 
 require (
 	github.com/bytedance/sonic v1.15.5
@@ -8,7 +8,6 @@ require (
 	github.com/cloudwego/eino-ext/components/model/openai v0.1.13
 	github.com/eino-contrib/jsonschema v1.0.3
 	github.com/google/uuid v1.6.0
-	github.com/lib/pq v1.12.3
 )
 
 require (

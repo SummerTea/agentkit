@@ -3,13 +3,20 @@ package agentkit
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"testing/fstest"
+	"time"
 
-	"agentkit/internal/engine"
+	"github.com/SummerTea/agentkit/internal/engine"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -265,5 +272,1230 @@ func TestDefaultRedactor(t *testing.T) {
 	}
 	if !strings.Contains(out, "[REDACTED]") {
 		t.Fatalf("expected [REDACTED] in output, got %q", out)
+	}
+}
+
+func TestBuiltinsTypedToolCommandsCustomCSSWelcomeAndAuditLogs(t *testing.T) {
+	dir := t.TempDir()
+	assetsFS := fstest.MapFS{
+		"brand.svg": &fstest.MapFile{Data: []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)},
+	}
+
+	type serviceQuery struct {
+		Service  string `json:"service" desc:"Target service name"`
+		Severity string `json:"severity,omitempty" enum:"critical,warning"`
+	}
+	typedTool := NewTypedTool("check_svc", "Check a service", func(_ context.Context, in serviceQuery) (any, error) {
+		return map[string]any{"service": in.Service, "severity": in.Severity, "ok": true}, nil
+	})
+
+	a, err := newWithEngine(Config{
+		Name:      "console-agent",
+		Workspace: WorkspaceConfig{Dir: dir},
+		LLM: LLMConfig{
+			Model:          "mock-pro",
+			ContextWindow:  128000,
+			SupportsVision: true,
+		},
+		Builtins: BuiltinToolsConfig{
+			FS:      &BuiltinFSConfig{Enabled: true, RootDir: dir},
+			Exec:    &BuiltinExecConfig{Enabled: true, WorkDir: dir},
+			Runtime: true,
+		},
+		UI: UIConfig{
+			Title: "Ops Workbench",
+			Theme: ThemeConfig{
+				DefaultMode: "dark",
+				AccentColor: "#0f766e",
+				Tokens:      map[string]string{"--ak-sidebar-width": "240px"},
+			},
+			CustomCSS:    ".ak-header { letter-spacing: 0; }",
+			CustomCSSURL: "https://cdn.example.com/override.css",
+			AssetsFS:     assetsFS,
+			WelcomePage: WelcomeConfig{
+				Layout: "console",
+				Badge:  "PROD",
+				Cards: []WelcomeCard{
+					{Category: "Ops", Title: "Cluster", Command: "/cluster"},
+				},
+			},
+			WelcomeProvider: func(_ context.Context, actor Actor, pageCtx PageContext) WelcomeConfig {
+				svc, _ := pageCtx["service"].(string)
+				if svc != "" {
+					return WelcomeConfig{Subtitle: "Focused on " + svc + " (" + actor.ID + ")"}
+				}
+				return WelcomeConfig{}
+			},
+		},
+		ActorResolver: func(_ context.Context, r *http.Request) (Actor, error) {
+			switch r.Header.Get("X-User") {
+			case "sre":
+				return Actor{ID: "u-sre", Name: "SRE", Roles: []string{"sre"}}, nil
+			case "viewer":
+				return Actor{ID: "u-view", Name: "Viewer", Roles: []string{"viewer"}}, nil
+			default:
+				return Actor{}, ErrUnauthenticated
+			}
+		},
+	}, engine.NewWithModel(&staticMockModel{reply: "ok"}))
+	if err != nil {
+		t.Fatalf("newWithEngine failed: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+
+	a.RegisterTools(typedTool)
+	a.RegisterCommands(
+		SlashCommand{
+			Name:        "cluster",
+			Category:    "运维诊断",
+			Description: "Inspect cluster status",
+			Kind:        CommandKindAction,
+			Handler: func(_ context.Context, req CommandRequest) (CommandResult, error) {
+				return CommandResult{Markdown: "Cluster OK args=" + req.Args, Notice: "done"}, nil
+			},
+		},
+		SlashCommand{
+			Name:        "secret-cmd",
+			Description: "Admin only",
+			Kind:        CommandKindAction,
+			Hidden: func(_ context.Context, actor Actor) bool {
+				return actor.ID != "u-sre"
+			},
+		},
+	)
+
+	// 1. Verify TypedTool execution & schema.
+	if !strings.Contains(string(typedTool.ParametersSchema()), `"critical"`) || !strings.Contains(string(typedTool.ParametersSchema()), `"required":["service"]`) {
+		t.Fatalf("unexpected TypedTool schema: %s", string(typedTool.ParametersSchema()))
+	}
+	tOut, err := typedTool.Execute(context.Background(), json.RawMessage(`{"service":"payments"}`))
+	if err != nil || !strings.Contains(tOut, `"payments"`) {
+		t.Fatalf("TypedTool Execute failed: err=%v out=%s", err, tOut)
+	}
+
+	// 2. Verify builtin tools count: 7 FS + 1 Exec + 5 Runtime + 1 TypedTool = 14.
+	tools := a.snapshotTools()
+	if len(tools) != 14 {
+		t.Fatalf("expected 14 registered tools, got %d", len(tools))
+	}
+
+	// 3. Verify GET /api/config reflects dynamic WelcomeProvider, commands, theme, model, contextWindow.
+	recCfg := httptest.NewRecorder()
+	reqCfg := httptest.NewRequest(http.MethodGet, `/api/config?context=%7B%22service%22%3A%22payments%22%7D`, nil)
+	reqCfg.Header.Set("X-User", "sre")
+	a.Handler().ServeHTTP(recCfg, reqCfg)
+	if recCfg.Code != http.StatusOK {
+		t.Fatalf("/api/config status=%d", recCfg.Code)
+	}
+	cfgBody := recCfg.Body.String()
+	for _, want := range []string{
+		`"maxContextTokens":128000`,
+		`"model":"mock-pro"`,
+		`"supportsVision":true`,
+		`"hasCustomCSS":true`,
+		`"hasAuditLogs":true`,
+		`"Focused on payments (u-sre)"`,
+		`"name":"cluster"`,
+		`"name":"secret-cmd"`,
+		`"name":"read_image"`,
+		`"name":"system_info"`,
+	} {
+		if !strings.Contains(cfgBody, want) {
+			t.Fatalf("/api/config missing %s in %s", want, cfgBody)
+		}
+	}
+
+	// Viewer should NOT see hidden command secret-cmd.
+	recViewerCfg := httptest.NewRecorder()
+	reqViewerCfg := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	reqViewerCfg.Header.Set("X-User", "viewer")
+	a.Handler().ServeHTTP(recViewerCfg, reqViewerCfg)
+	if strings.Contains(recViewerCfg.Body.String(), `"secret-cmd"`) {
+		t.Fatal("expected hidden command secret-cmd to be omitted for viewer")
+	}
+
+	// 4. Verify GET /custom.css, index.html stylesheet injection, and /host-assets/.
+	recCSS := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recCSS, httptest.NewRequest(http.MethodGet, "/custom.css", nil))
+	if recCSS.Code != http.StatusOK || !strings.Contains(recCSS.Body.String(), "--ak-accent: #0f766e") || !strings.Contains(recCSS.Body.String(), ".ak-header") {
+		t.Fatalf("/custom.css unexpected: code=%d body=%s", recCSS.Code, recCSS.Body.String())
+	}
+
+	recHTML := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(recHTML.Body.String(), `href="./custom.css"`) || !strings.Contains(recHTML.Body.String(), `href="https://cdn.example.com/override.css"`) {
+		t.Fatalf("expected custom CSS links injected in index.html, got %s", recHTML.Body.String())
+	}
+
+	recAsset := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recAsset, httptest.NewRequest(http.MethodGet, "/host-assets/brand.svg", nil))
+	if recAsset.Code != http.StatusOK || !strings.Contains(recAsset.Body.String(), "<svg") {
+		t.Fatalf("expected host asset svg, got %d %s", recAsset.Code, recAsset.Body.String())
+	}
+
+	// 5. Execute custom slash command & built-in /status, then inspect GET /api/logs.
+	recCmd := httptest.NewRecorder()
+	reqCmd := httptest.NewRequest(http.MethodPost, "/api/commands/cluster", strings.NewReader(`{"args":"prod","sessionId":"s-1"}`))
+	reqCmd.Header.Set("X-User", "sre")
+	a.Handler().ServeHTTP(recCmd, reqCmd)
+	if recCmd.Code != http.StatusOK || !strings.Contains(recCmd.Body.String(), "Cluster OK args=prod") {
+		t.Fatalf("POST /api/commands/cluster failed: %d %s", recCmd.Code, recCmd.Body.String())
+	}
+
+	recStatus := httptest.NewRecorder()
+	reqStatus := httptest.NewRequest(http.MethodPost, "/api/commands/status", strings.NewReader(`{}`))
+	reqStatus.Header.Set("X-User", "sre")
+	a.Handler().ServeHTTP(recStatus, reqStatus)
+	if recStatus.Code != http.StatusOK || !strings.Contains(recStatus.Body.String(), "console-agent") {
+		t.Fatalf("POST /api/commands/status failed: %d %s", recStatus.Code, recStatus.Body.String())
+	}
+
+	// Viewer cannot query scope=all logs (403); SRE can query scope=all logs (200).
+	recViewerLogs := httptest.NewRecorder()
+	reqViewerLogs := httptest.NewRequest(http.MethodGet, "/api/logs?scope=all", nil)
+	reqViewerLogs.Header.Set("X-User", "viewer")
+	a.Handler().ServeHTTP(recViewerLogs, reqViewerLogs)
+	if recViewerLogs.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer scope=all logs, got %d", recViewerLogs.Code)
+	}
+
+	recLogs := httptest.NewRecorder()
+	reqLogs := httptest.NewRequest(http.MethodGet, "/api/logs?scope=all", nil)
+	reqLogs.Header.Set("X-User", "sre")
+	a.Handler().ServeHTTP(recLogs, reqLogs)
+	if recLogs.Code != http.StatusOK || !strings.Contains(recLogs.Body.String(), `"/cluster"`) {
+		t.Fatalf("GET /api/logs failed: %d %s", recLogs.Code, recLogs.Body.String())
+	}
+
+	// 6. Hot-swap LLM config via UpdateLLM and verify /api/config reflects updated model.
+	if err := a.UpdateLLM(LLMConfig{Model: "hot-swapped-v2", BaseURL: "http://127.0.0.1:1/v1", APIKey: "k"}); err != nil {
+		t.Fatalf("UpdateLLM failed: %v", err)
+	}
+	recCfg2 := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recCfg2, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	if !strings.Contains(recCfg2.Body.String(), `"model":"hot-swapped-v2"`) {
+		t.Fatalf("expected /api/config to reflect hot-swapped model, got %s", recCfg2.Body.String())
+	}
+}
+
+type scriptedHTTPMockModel struct {
+	mu          sync.Mutex
+	turns       []*schema.Message
+	idx         int
+	lastSystem  string
+	seenSystems []string
+}
+
+func (m *scriptedHTTPMockModel) Generate(ctx context.Context, input []*schema.Message, _ ...model.Option) (*schema.Message, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, msg := range input {
+		if msg.Role == schema.System {
+			m.lastSystem = msg.Content
+			m.seenSystems = append(m.seenSystems, msg.Content)
+		}
+	}
+	if len(m.turns) == 0 {
+		return schema.AssistantMessage("ok", nil), nil
+	}
+	i := m.idx
+	if i >= len(m.turns) {
+		i = len(m.turns) - 1
+	}
+	m.idx++
+	return m.turns[i], nil
+}
+
+func (m *scriptedHTTPMockModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	msg, err := m.Generate(ctx, input, opts...)
+	if err != nil {
+		return nil, err
+	}
+	sr, sw := schema.Pipe[*schema.Message](2)
+	go func() {
+		defer sw.Close()
+		sw.Send(msg, nil)
+	}()
+	return sr, nil
+}
+
+func (m *scriptedHTTPMockModel) WithTools(_ []*schema.ToolInfo) (model.ToolCallingChatModel, error) {
+	return m, nil
+}
+
+func parseDataInterruptFromSSE(t *testing.T, sse string) engine.InterruptedResult {
+	t.Helper()
+	for _, line := range strings.Split(sse, "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		var wrap struct {
+			Type string                   `json:"type"`
+			Data engine.InterruptedResult `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(payload), &wrap); err == nil && wrap.Type == "data-interrupt" {
+			return wrap.Data
+		}
+	}
+	t.Fatalf("data-interrupt chunk not found in SSE:\n%s", sse)
+	return engine.InterruptedResult{}
+}
+
+func TestStage3HTTPHITLWorkspaceAndHumanForm(t *testing.T) {
+	wsFS := fstest.MapFS{
+		"AGENTS.md": &fstest.MapFile{
+			Data: []byte("Rule-Alpha: always explain risk before restart."),
+		},
+		".agents/skills/ops-triage/SKILL.md": &fstest.MapFile{
+			Data: []byte("---\nname: ops-triage\ndescription: Triage service outages.\n---\nSkillBody-Beta: inspect error rate first."),
+		},
+	}
+
+	idx0 := 0
+	var execMu sync.Mutex
+	execCount := 0
+	restartTool := &FuncTool{
+		ToolName:     "restart_service",
+		ToolDesc:     "Restart target microservice",
+		IsReadOnly:   false,
+		NeedsConfirm: true,
+		Handler: func(_ context.Context, args json.RawMessage) (string, error) {
+			execMu.Lock()
+			execCount++
+			execMu.Unlock()
+			return `{"restarted":true,"args":` + string(args) + `}`, nil
+		},
+	}
+
+	mockModel := &scriptedHTTPMockModel{
+		turns: []*schema.Message{
+			// Turn 1: low-risk call auto-approved by ApprovalJudge.
+			{
+				Role: schema.Assistant,
+				ToolCalls: []schema.ToolCall{{
+					Index:    &idx0,
+					ID:       "call_low",
+					Type:     "function",
+					Function: schema.FunctionCall{Name: "restart_service", Arguments: `{"env":"sandbox"}`},
+				}},
+			},
+			schema.AssistantMessage("Sandbox service restarted cleanly.", nil),
+			// Turn 2: high-risk call triggers approval interrupt, then resumes approved.
+			{
+				Role: schema.Assistant,
+				ToolCalls: []schema.ToolCall{{
+					Index:    &idx0,
+					ID:       "call_prod",
+					Type:     "function",
+					Function: schema.FunctionCall{Name: "restart_service", Arguments: `{"env":"prod"}`},
+				}},
+			},
+			schema.AssistantMessage("Production service restarted after approval.", nil),
+			// Turn 3: ask_user interactive form pause + resume.
+			{
+				Role: schema.Assistant,
+				ToolCalls: []schema.ToolCall{{
+					Index:    &idx0,
+					ID:       "call_form",
+					Type:     "function",
+					Function: schema.FunctionCall{Name: "ask_user", Arguments: `{"title":"Rollout Options","fields":[{"name":"region","type":"select","options":["cn","us"],"required":true}]}`},
+				}},
+			},
+			schema.AssistantMessage("Configured rollout region.", nil),
+			// Turn 4: per-request approvalMode=yolo bypasses confirmation cleanly.
+			{
+				Role: schema.Assistant,
+				ToolCalls: []schema.ToolCall{{
+					Index:    &idx0,
+					ID:       "call_yolo",
+					Type:     "function",
+					Function: schema.FunctionCall{Name: "restart_service", Arguments: `{"env":"prod-yolo"}`},
+				}},
+			},
+			schema.AssistantMessage("YOLO restart done.", nil),
+		},
+	}
+
+	a, err := newWithEngine(Config{
+		Name:                      "ops-hitl",
+		ApprovalMode:              ApprovalModeAuto,
+		AllowApprovalModeOverride: true,
+		ApprovalJudge: func(_ context.Context, in ApprovalJudgeInput) (ApprovalJudgeResult, error) {
+			if strings.Contains(in.Arguments, "sandbox") {
+				return ApprovalJudgeResult{RequireHuman: false, RiskLevel: "low", Reason: "sandbox safe"}, nil
+			}
+			return ApprovalJudgeResult{RequireHuman: true, RiskLevel: "high", Reason: "production target requires operator confirmation"}, nil
+		},
+		Workspace: WorkspaceConfig{
+			FS:              wsFS,
+			SkillPromptMode: "auto",
+		},
+		Builtins: BuiltinToolsConfig{
+			HumanForm: true,
+		},
+		ActorResolver: func(_ context.Context, r *http.Request) (Actor, error) {
+			u := strings.TrimSpace(r.Header.Get("X-User"))
+			if u == "" {
+				u = "alice"
+			}
+			return Actor{ID: u, Name: u}, nil
+		},
+	}, engine.NewWithModel(mockModel))
+	if err != nil {
+		t.Fatalf("newWithEngine failed: %v", err)
+	}
+	a.RegisterTools(restartTool)
+
+	// 1. Verify /api/config exposes HITL and Workspace metadata + ask_user tool.
+	recCfg := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recCfg, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	cfgBody := recCfg.Body.String()
+	for _, want := range []string{`"approvalMode":"auto"`, `"allowApprovalModeOverride":true`, `"skillPromptMode":"auto"`, `"workspaceRoot":"embedded"`, `"ask_user"`} {
+		if !strings.Contains(cfgBody, want) {
+			t.Fatalf("/api/config missing %s in %s", want, cfgBody)
+		}
+	}
+
+	// 2. Turn 1: low-risk call auto-approves + system prompt proactively contains AGENTS.md & skill body.
+	chatReq1 := `{"id":"sess-hitl-1","messages":[{"id":"u1","role":"user","parts":[{"type":"text","text":"restart sandbox"}]}]}`
+	rec1 := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(chatReq1)))
+	sse1 := rec1.Body.String()
+	if !strings.Contains(sse1, `"type":"data-approval-auto"`) || !strings.Contains(sse1, `"finishReason":"stop"`) {
+		t.Fatalf("expected auto-approved stop SSE, got:\n%s", sse1)
+	}
+	mockModel.mu.Lock()
+	sys := mockModel.lastSystem
+	mockModel.mu.Unlock()
+	if !strings.Contains(sys, "Rule-Alpha:") || !strings.Contains(sys, "SkillBody-Beta:") {
+		t.Fatalf("expected AGENTS.md and preloaded SKILL.md body in system prompt, got:\n%s", sys)
+	}
+
+	// 3. Turn 2: high-risk call pauses -> GET /api/sessions/{id} shows pendingInterrupt -> cross-actor resume gets 403 -> owner approves.
+	chatReq2 := `{"id":"sess-hitl-2","messages":[{"id":"u2","role":"user","parts":[{"type":"text","text":"restart prod"}]}]}`
+	rec2 := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(chatReq2)))
+	sse2 := rec2.Body.String()
+	if !strings.Contains(sse2, `"finishReason":"interrupted"`) {
+		t.Fatalf("expected finishReason=interrupted, got:\n%s", sse2)
+	}
+	int2 := parseDataInterruptFromSSE(t, sse2)
+	if len(int2.Requests) != 1 || int2.Requests[0].Kind != engine.InterruptKindApproval {
+		t.Fatalf("unexpected interrupt payload: %+v", int2)
+	}
+
+	recSess := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recSess, httptest.NewRequest(http.MethodGet, "/api/sessions/sess-hitl-2", nil))
+	if recSess.Code != http.StatusOK || !strings.Contains(recSess.Body.String(), `"pendingInterrupt"`) || !strings.Contains(recSess.Body.String(), int2.CheckpointID) {
+		t.Fatalf("expected GET /api/sessions/sess-hitl-2 to include pendingInterrupt, got %d %s", recSess.Code, recSess.Body.String())
+	}
+
+	resumePayload, _ := json.Marshal(map[string]any{
+		"sessionId":    "sess-hitl-2",
+		"checkpointId": int2.CheckpointID,
+		"decisions": map[string]any{
+			int2.Requests[0].InterruptID: map[string]any{"approved": true, "comment": "ticket-99"},
+		},
+	})
+	reqCross := httptest.NewRequest(http.MethodPost, "/api/chat/resume", strings.NewReader(string(resumePayload)))
+	reqCross.Header.Set("X-User", "intruder")
+	recCross := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recCross, reqCross)
+	if recCross.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-actor resume, got %d (%s)", recCross.Code, recCross.Body.String())
+	}
+
+	recRes2 := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recRes2, httptest.NewRequest(http.MethodPost, "/api/chat/resume", strings.NewReader(string(resumePayload))))
+	if recRes2.Code != http.StatusOK || !strings.Contains(recRes2.Body.String(), `"finishReason":"stop"`) {
+		t.Fatalf("expected resume stop stream, got %d:\n%s", recRes2.Code, recRes2.Body.String())
+	}
+
+	recSessAfter := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recSessAfter, httptest.NewRequest(http.MethodGet, "/api/sessions/sess-hitl-2", nil))
+	if strings.Contains(recSessAfter.Body.String(), `"pendingInterrupt"`) {
+		t.Fatalf("expected pendingInterrupt cleared after completion, got %s", recSessAfter.Body.String())
+	}
+
+	// 4. Verify ask_user interactive form pause + resume with formData.
+	chatReq3 := `{"id":"sess-form-1","messages":[{"id":"u3","role":"user","parts":[{"type":"text","text":"configure rollout"}]}]}`
+	rec3 := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(chatReq3)))
+	intForm := parseDataInterruptFromSSE(t, rec3.Body.String())
+	if len(intForm.Requests) != 1 || intForm.Requests[0].Kind != engine.InterruptKindForm || intForm.Requests[0].Form == nil {
+		t.Fatalf("expected ask_user form interrupt, got %+v", intForm)
+	}
+	formResumeBody, _ := json.Marshal(map[string]any{
+		"sessionId":    "sess-form-1",
+		"checkpointId": intForm.CheckpointID,
+		"decisions": map[string]any{
+			intForm.Requests[0].InterruptID: map[string]any{
+				"approved": true,
+				"formData": map[string]any{"region": "cn"},
+			},
+		},
+	})
+	recResForm := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recResForm, httptest.NewRequest(http.MethodPost, "/api/chat/resume", strings.NewReader(string(formResumeBody))))
+	if !strings.Contains(recResForm.Body.String(), `"region":"cn"`) || !strings.Contains(recResForm.Body.String(), `"finishReason":"stop"`) {
+		t.Fatalf("expected resumed ask_user SSE with submitted region, got:\n%s", recResForm.Body.String())
+	}
+
+	// 5. Verify per-request approvalMode="yolo" override bypasses prod confirmation.
+	chatReq4 := `{"id":"sess-yolo-1","approvalMode":"yolo","messages":[{"id":"u4","role":"user","parts":[{"type":"text","text":"yolo prod restart"}]}]}`
+	rec4 := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec4, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(chatReq4)))
+	if !strings.Contains(rec4.Body.String(), `"mode":"yolo"`) || !strings.Contains(rec4.Body.String(), `"finishReason":"stop"`) {
+		t.Fatalf("expected YOLO override bypass, got:\n%s", rec4.Body.String())
+	}
+
+	execMu.Lock()
+	finalCalls := execCount
+	execMu.Unlock()
+	if finalCalls != 3 {
+		t.Fatalf("expected 3 executed restart_service calls (auto, approved, yolo), got %d", finalCalls)
+	}
+
+	// 6. Audit logs record run.interrupted, approval.resume, approval.judge, and approval.auto.
+	recLogs := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recLogs, httptest.NewRequest(http.MethodGet, "/api/logs?limit=50", nil))
+	logsBody := recLogs.Body.String()
+	for _, action := range []string{`"run.interrupted"`, `"approval.resume"`, `"approval.judge"`, `"approval.auto"`} {
+		if !strings.Contains(logsBody, action) {
+			t.Fatalf("audit logs missing %s:\n%s", action, logsBody)
+		}
+	}
+}
+
+func TestP0P1IntegrationHelpersContextMountWidgetAndProgrammaticRun(t *testing.T) {
+	// 1. Default constants alignment.
+	if DefaultMaxSteps != 16 || DefaultMaxToolOutputBytes != 64*1024 || DefaultToolTimeout != 30*time.Second || DefaultMaxContextTokens != 128000 {
+		t.Fatalf("unexpected default bounds: steps=%d out=%d timeout=%s ctx=%d",
+			DefaultMaxSteps, DefaultMaxToolOutputBytes, DefaultToolTimeout, DefaultMaxContextTokens)
+	}
+
+	// 2. LLMConfigFromEnv & Builtins presets.
+	t.Setenv("MYAPP_LLM_BASE_URL", "https://llm.internal/v1")
+	t.Setenv("MYAPP_LLM_API_KEY", "sk-test-env")
+	t.Setenv("MYAPP_LLM_MODEL", "qwen-max")
+	t.Setenv("MYAPP_LLM_CONTEXT_WINDOW", "64000")
+	t.Setenv("MYAPP_LLM_VISION", "true")
+	t.Setenv("MYAPP_LLM_REASONING", "1")
+	t.Setenv("MYAPP_LLM_REASONING_EFFORT", "high")
+	llmCfg := LLMConfigFromEnv("MYAPP_LLM")
+	if llmCfg.BaseURL != "https://llm.internal/v1" || llmCfg.Model != "qwen-max" || llmCfg.ContextWindow != 64000 || !llmCfg.SupportsVision || !llmCfg.SupportsReasoning || llmCfg.ReasoningEffort != "high" {
+		t.Fatalf("unexpected LLMConfigFromEnv: %+v", llmCfg)
+	}
+	roBuiltins := BuiltinsReadOnly(".")
+	if !roBuiltins.Runtime || !roBuiltins.HumanForm || roBuiltins.FS == nil || roBuiltins.FS.AllowWrite || roBuiltins.Exec == nil || roBuiltins.Exec.EnableShell {
+		t.Fatalf("unexpected BuiltinsReadOnly: %+v", roBuiltins)
+	}
+	stdBuiltins := BuiltinsStandard(".")
+	if !stdBuiltins.FS.AllowWrite || !stdBuiltins.Exec.EnableShell || !stdBuiltins.HumanForm {
+		t.Fatalf("unexpected BuiltinsStandard: %+v", stdBuiltins)
+	}
+
+	// 3. ActorResolvers & ChainActorResolvers.
+	resolver := ChainActorResolvers(
+		BearerTokenResolver(map[string]Actor{
+			"tok-admin": {ID: "admin-1", Name: "Admin", Roles: []string{"sre"}},
+		}),
+		HeaderActorResolver("X-Forwarded-User", "X-Forwarded-Name", "X-Forwarded-Roles"),
+	)
+	rTok := httptest.NewRequest(http.MethodGet, "/", nil)
+	rTok.Header.Set("Authorization", "Bearer tok-admin")
+	if a, err := resolver(context.Background(), rTok); err != nil || a.ID != "admin-1" {
+		t.Fatalf("BearerTokenResolver failed: err=%v actor=%+v", err, a)
+	}
+	rHdr := httptest.NewRequest(http.MethodGet, "/", nil)
+	rHdr.Header.Set("X-Forwarded-User", "bob")
+	rHdr.Header.Set("X-Forwarded-Roles", "ops, viewer")
+	if a, err := resolver(context.Background(), rHdr); err != nil || a.ID != "bob" || len(a.Roles) != 2 || a.Roles[1] != "viewer" {
+		t.Fatalf("HeaderActorResolver failed: err=%v actor=%+v", err, a)
+	}
+	if _, err := StaticActorResolver(Actor{})(context.Background(), rHdr); err == nil {
+		t.Fatal("StaticActorResolver with empty ID must fail closed")
+	}
+
+	// 4. Typed/Mutation tool capturing ActorFromContext, SessionIDFromContext, PageContextFromContext + Checkpoint Delete.
+	type echoCtxArgs struct {
+		Action string `json:"action"`
+	}
+	var seenActor, seenSess, seenPage string
+	ctxTool := NewMutationTool("ctx_probe", "Inspect context values inside tool", func(ctx context.Context, in echoCtxArgs) (any, error) {
+		if actor, ok := ActorFromContext(ctx); ok {
+			seenActor = actor.ID
+		}
+		seenSess = SessionIDFromContext(ctx)
+		if pc := PageContextFromContext(ctx); pc != nil {
+			seenPage, _ = pc["page"].(string)
+		}
+		return map[string]string{"action": in.Action, "actor": seenActor, "session": seenSess, "page": seenPage}, nil
+	})
+	if ctxTool.ReadOnly() || !ctxTool.RequireConfirm() {
+		t.Fatal("NewMutationTool must set ReadOnly=false and RequireConfirm=true")
+	}
+	_ = ctxTool.WithoutConfirm()
+	if ctxTool.RequireConfirm() {
+		t.Fatal("WithoutConfirm failed")
+	}
+	_ = ctxTool.WithConfirm().ReadOnlyTool().Writable()
+	if ctxTool.ReadOnly() || !ctxTool.RequireConfirm() {
+		t.Fatal("fluent Writable/WithConfirm failed")
+	}
+
+	idx0 := 0
+	mockModel := &scriptedHTTPMockModel{
+		turns: []*schema.Message{
+			{
+				Role: schema.Assistant,
+				ToolCalls: []schema.ToolCall{{
+					Index:    &idx0,
+					ID:       "call_ctx",
+					Type:     "function",
+					Function: schema.FunctionCall{Name: "ctx_probe", Arguments: `{"action":"restart"}`},
+				}},
+			},
+			schema.AssistantMessage("HTTP resumed ok.", nil),
+			{
+				Role: schema.Assistant,
+				ToolCalls: []schema.ToolCall{{
+					Index:    &idx0,
+					ID:       "call_prog",
+					Type:     "function",
+					Function: schema.FunctionCall{Name: "ctx_probe", Arguments: `{"action":"check"}`},
+				}},
+			},
+			schema.AssistantMessage("Programmatic run done.", nil),
+		},
+	}
+
+	mem := NewMemoryStore()
+	a, err := newWithEngine(Config{
+		ApprovalMode:  ApprovalModeStrict,
+		SessionStore:  mem,
+		CheckpointStore: mem,
+		AuditStore:    mem,
+		ActorResolver: StaticActorResolver(Actor{ID: "gatex-op", Name: "GateX", Roles: []string{"sre"}}),
+	}, engine.NewWithModel(mockModel))
+	if err != nil {
+		t.Fatalf("newWithEngine failed: %v", err)
+	}
+	a.RegisterTools(ctxTool)
+
+	// 5. Mount helper + /embed.js endpoint.
+	mux := http.NewServeMux()
+	a.Mount(mux, "/_copilot")
+
+	recHealth := httptest.NewRecorder()
+	mux.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/_copilot/api/health", nil))
+	if recHealth.Code != http.StatusOK || !strings.Contains(recHealth.Body.String(), `"ok"`) {
+		t.Fatalf("mounted health check failed: %d %s", recHealth.Code, recHealth.Body.String())
+	}
+
+	recEmbed := httptest.NewRecorder()
+	mux.ServeHTTP(recEmbed, httptest.NewRequest(http.MethodGet, "/_copilot/embed.js", nil))
+	if recEmbed.Code != http.StatusOK || !strings.Contains(recEmbed.Header().Get("Content-Type"), "javascript") || !strings.Contains(recEmbed.Body.String(), "mountDrawer") || !strings.Contains(recEmbed.Body.String(), "mountInline") {
+		t.Fatalf("GET /_copilot/embed.js failed: %d ct=%s", recEmbed.Code, recEmbed.Header().Get("Content-Type"))
+	}
+
+	// 6. Verify HTTP HITL -> resume preserves Actor/SessionID/PageContext & deletes checkpoints after completion.
+	chatReq := `{"id":"sess-ctx-1","pageContext":{"page":"routes"},"messages":[{"id":"u1","role":"user","parts":[{"type":"text","text":"probe"}]}]}`
+	recPause := httptest.NewRecorder()
+	mux.ServeHTTP(recPause, httptest.NewRequest(http.MethodPost, "/_copilot/api/chat", strings.NewReader(chatReq)))
+	intRes := parseDataInterruptFromSSE(t, recPause.Body.String())
+
+	resumeReq, _ := json.Marshal(map[string]any{
+		"sessionId":    "sess-ctx-1",
+		"checkpointId": intRes.CheckpointID,
+		"decisions":    map[string]any{intRes.Requests[0].InterruptID: map[string]any{"approved": true}},
+	})
+	recRes := httptest.NewRecorder()
+	mux.ServeHTTP(recRes, httptest.NewRequest(http.MethodPost, "/_copilot/api/chat/resume", strings.NewReader(string(resumeReq))))
+	if recRes.Code != http.StatusOK || !strings.Contains(recRes.Body.String(), `"finishReason":"stop"`) {
+		t.Fatalf("resume failed: %d %s", recRes.Code, recRes.Body.String())
+	}
+	if seenActor != "gatex-op" || seenSess != "sess-ctx-1" || seenPage != "routes" {
+		t.Fatalf("expected run context inside resumed tool, got actor=%q sess=%q page=%q", seenActor, seenSess, seenPage)
+	}
+	if _, ok, _ := mem.Get(context.Background(), intRes.CheckpointID); ok {
+		t.Fatal("expected raw Eino checkpoint to be deleted after completion")
+	}
+
+	// 7. Programmatic agent.Run & agent.Ask (YOLO override + delta streaming + cross-actor isolation).
+	var deltas strings.Builder
+	out, err := a.Run(context.Background(), RunInput{
+		SessionID:    "prog-sess-1",
+		Actor:        Actor{ID: "prog-user", Name: "Worker"},
+		Prompt:       "run diagnostic",
+		PageContext:  PageContext{"page": "nodes"},
+		ApprovalMode: ApprovalModeYolo,
+		OnTextDelta:  func(d string) { deltas.WriteString(d) },
+	})
+	if err != nil {
+		t.Fatalf("agent.Run failed: %v", err)
+	}
+	if out.Text != "Programmatic run done." || deltas.String() != "Programmatic run done." {
+		t.Fatalf("unexpected programmatic output: text=%q deltas=%q", out.Text, deltas.String())
+	}
+	if seenActor != "prog-user" || seenSess != "prog-sess-1" || seenPage != "nodes" {
+		t.Fatalf("expected run context inside agent.Run tool, got actor=%q sess=%q page=%q", seenActor, seenSess, seenPage)
+	}
+	if len(out.AutoApprovals) != 1 || out.AutoApprovals[0].Mode != "yolo" {
+		t.Fatalf("expected YOLO auto approval record, got %+v", out.AutoApprovals)
+	}
+	if _, err := a.Ask(context.Background(), Actor{ID: "other"}, "hi"); err != nil {
+		t.Fatalf("agent.Ask failed: %v", err)
+	}
+	if _, err := a.Run(context.Background(), RunInput{
+		SessionID: "prog-sess-1",
+		Actor:     Actor{ID: "intruder"},
+		Prompt:    "hijack",
+	}); err == nil {
+		t.Fatal("expected ErrForbidden when another actor accesses existing session via agent.Run")
+	}
+}
+
+type inspectingMockModel struct {
+	mu           sync.Mutex
+	seenSystems  []string
+	seenInputs   [][]*schema.Message
+	autoReadLog  bool
+	didToolCall  bool
+	lastToolBody string
+}
+
+func (m *inspectingMockModel) Generate(_ context.Context, input []*schema.Message, _ ...model.Option) (*schema.Message, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	copied := make([]*schema.Message, len(input))
+	for i, msg := range input {
+		cp := *msg
+		copied[i] = &cp
+		if msg.Role == schema.System {
+			m.seenSystems = append(m.seenSystems, msg.Content)
+		}
+		if msg.Role == schema.Tool {
+			m.lastToolBody = msg.Content
+		}
+	}
+	m.seenInputs = append(m.seenInputs, copied)
+
+	if m.autoReadLog && !m.didToolCall {
+		for i := len(input) - 1; i >= 0; i-- {
+			if input[i].Role == schema.User {
+				txt := input[i].Content
+				for _, part := range input[i].UserInputMultiContent {
+					if part.Type == schema.ChatMessagePartTypeText {
+						txt += "\n" + part.Text
+					}
+				}
+				if idx := strings.Index(txt, ".agentkit/uploads/"); idx >= 0 {
+					end := strings.Index(txt[idx:], "`")
+					if end > 0 {
+						relPath := txt[idx : idx+end]
+						if strings.HasSuffix(relPath, ".log") {
+							m.didToolCall = true
+							idx0 := 0
+							return &schema.Message{
+								Role: schema.Assistant,
+								ToolCalls: []schema.ToolCall{{
+									Index: &idx0,
+									ID:    "call_read_upload",
+									Type:  "function",
+									Function: schema.FunctionCall{
+										Name:      "read_file",
+										Arguments: `{"path":"` + relPath + `"}`,
+									},
+								}},
+							}, nil
+						}
+					}
+				}
+			}
+		}
+	}
+	return schema.AssistantMessage("inspected-ok", nil), nil
+}
+
+func (m *inspectingMockModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	msg, err := m.Generate(ctx, input, opts...)
+	if err != nil {
+		return nil, err
+	}
+	sr, sw := schema.Pipe[*schema.Message](2)
+	go func() {
+		defer sw.Close()
+		sw.Send(msg, nil)
+	}()
+	return sr, nil
+}
+
+func (m *inspectingMockModel) WithTools(_ []*schema.ToolInfo) (model.ToolCallingChatModel, error) {
+	return m, nil
+}
+
+func extractUserMessageText(msg *schema.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if msg.Content != "" {
+		return msg.Content
+	}
+	var sb strings.Builder
+	for _, p := range msg.UserInputMultiContent {
+		if p.Type == schema.ChatMessagePartTypeText && p.Text != "" {
+			if sb.Len() > 0 {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(p.Text)
+		}
+	}
+	return sb.String()
+}
+
+func TestWorkspaceUploadsContextAndVisionEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	mem := NewMemoryStore()
+	mock := &inspectingMockModel{autoReadLog: true}
+
+	a, err := newWithEngine(Config{
+		Name:            "upload-e2e",
+		Workspace:       WorkspaceConfig{Dir: dir},
+		Builtins:        BuiltinsReadOnly(dir),
+		SessionStore:    mem,
+		CheckpointStore: mem,
+		AuditStore:      mem,
+		LLM: LLMConfig{
+			Model:          "vision-pro",
+			SupportsVision: true,
+		},
+		ActorResolver: func(_ context.Context, r *http.Request) (Actor, error) {
+			u := strings.TrimSpace(r.Header.Get("X-User"))
+			if u == "" {
+				u = "alice"
+			}
+			return Actor{ID: u, Name: u}, nil
+		},
+	}, engine.NewWithVisionModel(mock, true))
+	if err != nil {
+		t.Fatalf("newWithEngine failed: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+
+	// 1. /api/config exposes uploads capability metadata.
+	recCfg := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recCfg, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	if recCfg.Code != http.StatusOK || !strings.Contains(recCfg.Body.String(), `"uploads":{"enabled":true`) {
+		t.Fatalf("expected uploads config in /api/config, got %d %s", recCfg.Code, recCfg.Body.String())
+	}
+
+	// 2. POST /api/uploads stores log file and PNG into workspace.
+	pngBytes, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	_ = mw.WriteField("sessionId", "sess-up-e2e")
+	wLog, _ := mw.CreateFormFile("files", "service-err.log")
+	_, _ = wLog.Write([]byte("ERROR payment timeout on node-7\n"))
+	wImg, _ := mw.CreateFormFile("files", "arch.png")
+	_, _ = wImg.Write(pngBytes)
+	_ = mw.Close()
+
+	recUp := httptest.NewRecorder()
+	reqUp := httptest.NewRequest(http.MethodPost, "/api/uploads", &mp)
+	reqUp.Header.Set("Content-Type", mw.FormDataContentType())
+	a.Handler().ServeHTTP(recUp, reqUp)
+	if recUp.Code != http.StatusOK {
+		t.Fatalf("POST /api/uploads failed: %d %s", recUp.Code, recUp.Body.String())
+	}
+	var upResp struct {
+		Attachments []Attachment `json:"attachments"`
+	}
+	if err := json.Unmarshal(recUp.Body.Bytes(), &upResp); err != nil || len(upResp.Attachments) != 2 {
+		t.Fatalf("unexpected upload payload: err=%v body=%s", err, recUp.Body.String())
+	}
+	logAtt, imgAtt := upResp.Attachments[0], upResp.Attachments[1]
+
+	// 3. GET /api/uploads security checks.
+	recImg := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recImg, httptest.NewRequest(http.MethodGet, "/api/uploads/"+imgAtt.Path, nil))
+	if recImg.Code != http.StatusOK || recImg.Header().Get("X-Content-Type-Options") != "nosniff" || recImg.Header().Get("Content-Security-Policy") != "sandbox" {
+		t.Fatalf("unexpected GET image response: %d %v", recImg.Code, recImg.Header())
+	}
+	recLog := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recLog, httptest.NewRequest(http.MethodGet, "/api/uploads/"+logAtt.Path, nil))
+	if recLog.Code != http.StatusOK || !strings.HasPrefix(recLog.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("expected attachment disposition for log file, got %d %v", recLog.Code, recLog.Header())
+	}
+	recBob := httptest.NewRecorder()
+	reqBob := httptest.NewRequest(http.MethodGet, "/api/uploads/"+logAtt.Path, nil)
+	reqBob.Header.Set("X-User", "bob")
+	a.Handler().ServeHTTP(recBob, reqBob)
+	if recBob.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-actor GET, got %d", recBob.Code)
+	}
+	recTrav := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recTrav, httptest.NewRequest(http.MethodGet, "/api/uploads/../secret.txt", nil))
+	if recTrav.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for traversal GET, got %d", recTrav.Code)
+	}
+
+	// 4. POST /api/chat with attachments injects workspace guidance, turn context, vision image, and read_file reads disk file.
+	chatPayload, _ := json.Marshal(map[string]any{
+		"id":          "sess-up-e2e",
+		"attachments": []Attachment{logAtt, imgAtt},
+		"messages": []map[string]any{
+			{
+				"id":   "u1",
+				"role": "user",
+				"parts": []map[string]any{
+					{"type": "text", "text": "inspect attached files"},
+					{"type": "file", "mediaType": logAtt.MediaType, "filename": logAtt.Name, "url": logAtt.URL},
+					{"type": "file", "mediaType": imgAtt.MediaType, "filename": imgAtt.Name, "url": imgAtt.URL},
+				},
+			},
+		},
+	})
+	recChat := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recChat, httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader(chatPayload)))
+	if recChat.Code != http.StatusOK || !strings.Contains(recChat.Body.String(), `"finishReason":"stop"`) {
+		t.Fatalf("chat with attachments failed: %d\n%s", recChat.Code, recChat.Body.String())
+	}
+
+	mock.mu.Lock()
+	sys0 := mock.seenSystems[0]
+	firstUserMsg := mock.seenInputs[0][len(mock.seenInputs[0])-1]
+	toolBody := mock.lastToolBody
+	mock.mu.Unlock()
+
+	if !strings.Contains(sys0, "[Workspace Attachments]") || !strings.Contains(sys0, ".agentkit/uploads/") || !strings.Contains(sys0, "`read_file`") {
+		t.Fatalf("expected [Workspace Attachments] guidance in system prompt, got:\n%s", sys0)
+	}
+	firstUserTxt := extractUserMessageText(firstUserMsg)
+	if !strings.Contains(firstUserTxt, "[Uploaded Attachments (This Turn)]") || !strings.Contains(firstUserTxt, logAtt.Path) || !strings.Contains(firstUserTxt, imgAtt.Path) {
+		t.Fatalf("expected uploaded attachments block in user turn, got:\n%s", firstUserTxt)
+	}
+	hasVisionImg := false
+	for _, p := range firstUserMsg.UserInputMultiContent {
+		if p.Type == schema.ChatMessagePartTypeImageURL && p.Image != nil && p.Image.Base64Data != nil && *p.Image.Base64Data != "" {
+			hasVisionImg = true
+		}
+	}
+	if !hasVisionImg {
+		t.Fatalf("expected base64 vision image part to be materialized for SupportsVision=true, got %+v", firstUserMsg.UserInputMultiContent)
+	}
+	if !strings.Contains(toolBody, "ERROR payment timeout on node-7") {
+		t.Fatalf("expected read_file to actually read uploaded workspace file, got tool output: %q", toolBody)
+	}
+
+	// Verify session detail returns attachments and clean stored user message.
+	recSess := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recSess, httptest.NewRequest(http.MethodGet, "/api/sessions/sess-up-e2e", nil))
+	if recSess.Code != http.StatusOK || !strings.Contains(recSess.Body.String(), logAtt.Path) {
+		t.Fatalf("expected attachments in GET /api/sessions/sess-up-e2e, got %d %s", recSess.Code, recSess.Body.String())
+	}
+
+	// Cross-actor and traversal attachments in POST /api/chat must be rejected before streaming.
+	crossBody, _ := json.Marshal(map[string]any{
+		"id":          "sess-bob",
+		"attachments": []Attachment{logAtt},
+		"messages":    []map[string]any{{"id": "u1", "role": "user", "parts": []map[string]string{{"type": "text", "text": "steal"}}}},
+	})
+	reqCrossChat := httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader(crossBody))
+	reqCrossChat.Header.Set("X-User", "bob")
+	recCrossChat := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recCrossChat, reqCrossChat)
+	if recCrossChat.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-actor chat attachment, got %d %s", recCrossChat.Code, recCrossChat.Body.String())
+	}
+
+	travBody := `{"id":"sess-trav","attachments":[{"path":"../etc/passwd"}],"messages":[{"id":"u1","role":"user","parts":[{"type":"text","text":"trav"}]}]}`
+	recTravChat := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recTravChat, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(travBody)))
+	if recTravChat.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for traversal chat attachment, got %d %s", recTravChat.Code, recTravChat.Body.String())
+	}
+
+	// 5. Turn 2 without re-attaching receives [Workspace Attachments (Earlier in Session)].
+	turn2Body, _ := json.Marshal(map[string]any{
+		"id": "sess-up-e2e",
+		"messages": []map[string]any{
+			{"id": "u1", "role": "user", "parts": []map[string]string{{"type": "text", "text": "inspect attached files"}}},
+			{"id": "a1", "role": "assistant", "parts": []map[string]string{{"type": "text", "text": "inspected-ok"}}},
+			{"id": "u2", "role": "user", "parts": []map[string]string{{"type": "text", "text": "summarize findings"}}},
+		},
+	})
+	recTurn2 := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recTurn2, httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader(turn2Body)))
+	if recTurn2.Code != http.StatusOK {
+		t.Fatalf("turn 2 failed: %d", recTurn2.Code)
+	}
+	mock.mu.Lock()
+	turn2User := extractUserMessageText(mock.seenInputs[len(mock.seenInputs)-1][len(mock.seenInputs[len(mock.seenInputs)-1])-1])
+	mock.mu.Unlock()
+	if !strings.Contains(turn2User, "[Workspace Attachments (Earlier in Session)]") || !strings.Contains(turn2User, logAtt.Path) {
+		t.Fatalf("expected earlier session attachments in turn 2, got:\n%s", turn2User)
+	}
+
+	// 6. Inline data: attachment posted to /api/chat gets materialized into workspace.
+	inlineDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
+	turn3Body, _ := json.Marshal(map[string]any{
+		"id": "sess-up-e2e",
+		"messages": []map[string]any{
+			{
+				"id":   "u3",
+				"role": "user",
+				"parts": []map[string]any{
+					{"type": "text", "text": "check pasted image"},
+					{"type": "file", "mediaType": "image/png", "filename": "pasted.png", "url": inlineDataURL},
+				},
+			},
+		},
+	})
+	recTurn3 := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recTurn3, httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader(turn3Body)))
+	if recTurn3.Code != http.StatusOK {
+		t.Fatalf("turn 3 inline data failed: %d", recTurn3.Code)
+	}
+	mock.mu.Lock()
+	turn3User := extractUserMessageText(mock.seenInputs[len(mock.seenInputs)-1][len(mock.seenInputs[len(mock.seenInputs)-1])-1])
+	mock.mu.Unlock()
+	if !strings.Contains(turn3User, "[Uploaded Attachments (This Turn)]") || !strings.Contains(turn3User, "pasted.png") {
+		t.Fatalf("expected materialized inline data: attachment in turn 3, got:\n%s", turn3User)
+	}
+
+	// 7. DELETE /api/sessions/{id} cleans up uploaded files from disk.
+	recDelSess := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recDelSess, httptest.NewRequest(http.MethodDelete, "/api/sessions/sess-up-e2e", nil))
+	if recDelSess.Code != http.StatusNoContent {
+		t.Fatalf("DELETE session failed: %d", recDelSess.Code)
+	}
+	if _, err := os.Stat(filepath.Join(dir, logAtt.Path)); !os.IsNotExist(err) {
+		t.Fatalf("expected uploaded log file to be deleted with session, stat err=%v", err)
+	}
+
+	// 8. Programmatic SaveAttachment + ListSessionAttachments + Run with RunInput.Attachments.
+	savedProg, err := a.SaveAttachment(context.Background(), Actor{ID: "prog-op"}, "sess-prog-up", "prog.txt", strings.NewReader("prog-content"))
+	if err != nil {
+		t.Fatalf("SaveAttachment failed: %v", err)
+	}
+	listedProg, err := a.ListSessionAttachments(context.Background(), Actor{ID: "prog-op"}, "sess-prog-up")
+	if err != nil || len(listedProg) != 1 || listedProg[0].Path != savedProg.Path {
+		t.Fatalf("ListSessionAttachments failed: err=%v list=%+v", err, listedProg)
+	}
+	if _, err := a.Run(context.Background(), RunInput{
+		SessionID:   "sess-prog-up",
+		Actor:       Actor{ID: "prog-op"},
+		Prompt:      "check programmatic attachment",
+		Attachments: []Attachment{savedProg},
+	}); err != nil {
+		t.Fatalf("programmatic Run with Attachments failed: %v", err)
+	}
+	mock.mu.Lock()
+	progUser := extractUserMessageText(mock.seenInputs[len(mock.seenInputs)-1][len(mock.seenInputs[len(mock.seenInputs)-1])-1])
+	mock.mu.Unlock()
+	if !strings.Contains(progUser, "[Uploaded Attachments (This Turn)]") || !strings.Contains(progUser, savedProg.Path) {
+		t.Fatalf("expected attachment context in programmatic Run, got:\n%s", progUser)
+	}
+}
+
+func TestPerTurnSystemTimeContextAndPromptStability(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	curTime := time.Date(2026, 12, 8, 15, 0, 0, 0, loc)
+	var timeMu sync.Mutex
+	nowFn := func() time.Time {
+		timeMu.Lock()
+		defer timeMu.Unlock()
+		return curTime
+	}
+
+	mem := NewMemoryStore()
+	mock := &inspectingMockModel{}
+	a, err := newWithEngine(Config{
+		Name:         "clock-agent",
+		SystemPrompt: "Base prompt.",
+		SessionStore: mem,
+		Now:          nowFn,
+		ActorResolver: StaticActorResolver(Actor{ID: "alice", Name: "Alice"}),
+	}, engine.NewWithModel(mock))
+	if err != nil {
+		t.Fatalf("newWithEngine failed: %v", err)
+	}
+
+	// Turn 1 via HTTP at T1
+	chat1 := `{"id":"sess-time","messages":[{"id":"u1","role":"user","parts":[{"type":"text","text":"check latency"}]}]}`
+	rec1 := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(chat1)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1 failed: %d", rec1.Code)
+	}
+
+	// Advance clock by 10m -> Turn 2 via HTTP at T2
+	timeMu.Lock()
+	curTime = curTime.Add(10 * time.Minute)
+	timeMu.Unlock()
+	chat2 := `{"id":"sess-time","messages":[{"id":"u1","role":"user","parts":[{"type":"text","text":"check latency"}]},{"id":"a1","role":"assistant","parts":[{"type":"text","text":"inspected-ok"}]},{"id":"u2","role":"user","parts":[{"type":"text","text":"check again"}]}]}`
+	rec2 := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(chat2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn 2 failed: %d", rec2.Code)
+	}
+
+	mock.mu.Lock()
+	sys1, sys2 := mock.seenSystems[0], mock.seenSystems[1]
+	u1 := extractUserMessageText(mock.seenInputs[0][len(mock.seenInputs[0])-1])
+	u2 := extractUserMessageText(mock.seenInputs[1][len(mock.seenInputs[1])-1])
+	mock.mu.Unlock()
+
+	if sys1 != sys2 {
+		t.Fatalf("expected cache-stable identical system prompt across turns:\nsys1=%q\nsys2=%q", sys1, sys2)
+	}
+	if strings.Contains(sys1, "[System Time Context]") {
+		t.Fatalf("system prompt must not contain volatile per-turn time context: %q", sys1)
+	}
+	if !strings.Contains(u1, "2026-12-08T15:00:00+08:00") || !strings.Contains(u2, "2026-12-08T15:10:00+08:00") {
+		t.Fatalf("expected fresh timestamps per turn:\nu1=%q\nu2=%q", u1, u2)
+	}
+
+	sess, ok, err := mem.GetSession(context.Background(), "sess-time")
+	if err != nil || !ok || len(sess.Messages) == 0 {
+		t.Fatalf("GetSession failed: ok=%v err=%v", ok, err)
+	}
+	if strings.Contains(sess.Title, "System Time Context") || strings.Contains(sess.Messages[0].Content, "[System Time Context]") {
+		t.Fatalf("persisted session/title must remain clean of [System Time Context]: title=%q msg=%q", sess.Title, sess.Messages[0].Content)
+	}
+
+	// Programmatic Run & Ask at T3 and T4
+	timeMu.Lock()
+	curTime = curTime.Add(5 * time.Minute)
+	timeMu.Unlock()
+	if _, err := a.Run(context.Background(), RunInput{Actor: Actor{ID: "alice"}, Prompt: "run-t3"}); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	timeMu.Lock()
+	curTime = curTime.Add(5 * time.Minute)
+	timeMu.Unlock()
+	if _, err := a.Ask(context.Background(), Actor{ID: "alice"}, "ask-t4"); err != nil {
+		t.Fatalf("Ask failed: %v", err)
+	}
+
+	mock.mu.Lock()
+	u3 := extractUserMessageText(mock.seenInputs[2][len(mock.seenInputs[2])-1])
+	u4 := extractUserMessageText(mock.seenInputs[3][len(mock.seenInputs[3])-1])
+	mock.mu.Unlock()
+	if !strings.Contains(u3, "2026-12-08T15:15:00+08:00") || !strings.Contains(u4, "2026-12-08T15:20:00+08:00") {
+		t.Fatalf("expected fresh timestamps in programmatic Run/Ask:\nu3=%q\nu4=%q", u3, u4)
+	}
+}
+
+func TestCustomSystemPromptExtensionAndComposition(t *testing.T) {
+	wsFS := fstest.MapFS{
+		"AGENTS.md": &fstest.MapFile{Data: []byte("WorkspaceRule-XYZ")},
+		".agents/skills/diag/SKILL.md": &fstest.MapFile{
+			Data: []byte("---\nname: diag\ndescription: Diagnostic skill\n---\nSkillBody-XYZ"),
+		},
+	}
+
+	mock := &inspectingMockModel{}
+	a, err := newWithEngine(Config{
+		Workspace:         WorkspaceConfig{FS: wsFS},
+		ExtraSystemPrompt: "Global-Rule-One",
+		PromptExtenders: []PromptProvider{
+			PromptSection("Tenant Policy", "Read-only prod"),
+			PromptFunc(func(_ context.Context, actor Actor, pageCtx PageContext) (string, error) {
+				env, _ := pageCtx["env"].(string)
+				return "DynRole=" + actor.ID + " Env=" + env, nil
+			}),
+		},
+		ActorResolver: StaticActorResolver(Actor{ID: "sre-1", Name: "SRE", Roles: []string{"ops"}}),
+	}, engine.NewWithModel(mock))
+	if err != nil {
+		t.Fatalf("newWithEngine failed: %v", err)
+	}
+
+	// 1. Default prompt + workspace + ExtraSystemPrompt + PromptExtenders
+	if _, err := a.Run(context.Background(), RunInput{
+		Actor:       Actor{ID: "sre-1", Name: "SRE", Roles: []string{"ops"}},
+		Prompt:      "hello",
+		PageContext: PageContext{"env": "prod"},
+	}); err != nil {
+		t.Fatalf("Run 1 failed: %v", err)
+	}
+
+	mock.mu.Lock()
+	sys1 := mock.seenSystems[0]
+	mock.mu.Unlock()
+	for _, want := range []string{
+		"[Authenticated Actor]",
+		"[Current Host Page Context]",
+		"WorkspaceRule-XYZ",
+		"SkillBody-XYZ",
+		"Global-Rule-One",
+		"[Tenant Policy]\nRead-only prod",
+		"DynRole=sre-1 Env=prod",
+	} {
+		if !strings.Contains(sys1, want) {
+			t.Fatalf("sys1 missing %q:\n%s", want, sys1)
+		}
+	}
+
+	// 2. Runtime AppendSystemPrompt + ExtendSystemPrompt + per-run ExtraSystemPrompt
+	a.AppendSystemPrompt("Runtime-Static-Rule")
+	a.ExtendSystemPrompt(PromptSection("Runtime Dynamic", "Feature-X enabled"))
+	if _, err := a.Run(context.Background(), RunInput{
+		Actor:             Actor{ID: "sre-1"},
+		Prompt:            "hello-2",
+		PageContext:       PageContext{"env": "staging"},
+		ExtraSystemPrompt: "Per-Run-Directive",
+	}); err != nil {
+		t.Fatalf("Run 2 failed: %v", err)
+	}
+	mock.mu.Lock()
+	sys2 := mock.seenSystems[1]
+	mock.mu.Unlock()
+
+	ordered := []string{
+		"WorkspaceRule-XYZ",
+		"Global-Rule-One",
+		"Runtime-Static-Rule",
+		"[Tenant Policy]",
+		"DynRole=sre-1 Env=staging",
+		"[Runtime Dynamic]\nFeature-X enabled",
+		"Per-Run-Directive",
+	}
+	lastIdx := -1
+	for _, tok := range ordered {
+		idx := strings.Index(sys2, tok)
+		if idx <= lastIdx {
+			t.Fatalf("expected %q after index %d in sys2, got %d:\n%s", tok, lastIdx, idx, sys2)
+		}
+		lastIdx = idx
+	}
+
+	// Per-run ExtraSystemPrompt must not leak to subsequent runs; SetPromptProvider + ComposePromptProviders replaces base cleanly.
+	a.SetPromptProvider(ComposePromptProviders(
+		PromptSection("Base Override", "Custom base"),
+		PromptSection("", "   "),
+		PromptSection("Second", "Part two"),
+	))
+	if _, err := a.Run(context.Background(), RunInput{
+		Actor:  Actor{ID: "sre-1"},
+		Prompt: "hello-3",
+	}); err != nil {
+		t.Fatalf("Run 3 failed: %v", err)
+	}
+	mock.mu.Lock()
+	sys3 := mock.seenSystems[2]
+	mock.mu.Unlock()
+	if !strings.Contains(sys3, "[Base Override]\nCustom base") || !strings.Contains(sys3, "[Second]\nPart two") {
+		t.Fatalf("expected composed base prompt in sys3:\n%s", sys3)
+	}
+	if !strings.Contains(sys3, "WorkspaceRule-XYZ") || !strings.Contains(sys3, "Runtime-Static-Rule") {
+		t.Fatalf("expected workspace and extenders preserved after SetPromptProvider:\n%s", sys3)
+	}
+	if strings.Contains(sys3, "Per-Run-Directive") {
+		t.Fatalf("RunInput.ExtraSystemPrompt leaked to subsequent run:\n%s", sys3)
 	}
 }

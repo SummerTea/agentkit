@@ -2,10 +2,14 @@ package agentkit
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
+
+	"github.com/SummerTea/agentkit/internal/builtin"
 )
 
 var (
@@ -17,15 +21,148 @@ var (
 
 // Actor identifies the authenticated caller invoking the Agent.
 type Actor struct {
-	ID    string
-	Name  string
-	Roles []string
-	Meta  map[string]string
+	ID    string            `json:"id"`
+	Name  string            `json:"name,omitempty"`
+	Roles []string          `json:"roles,omitempty"`
+	Meta  map[string]string `json:"meta,omitempty"`
 }
 
 // ActorResolver authenticates an incoming HTTP request.
 // Fail-closed: returning an error or an Actor with an empty ID rejects the request with 401.
 type ActorResolver func(ctx context.Context, r *http.Request) (Actor, error)
+
+// StaticActorResolver always authenticates requests as the supplied Actor (useful for
+// single-tenant embedded consoles behind an already authenticated network/reverse proxy).
+func StaticActorResolver(actor Actor) ActorResolver {
+	return func(_ context.Context, _ *http.Request) (Actor, error) {
+		if strings.TrimSpace(actor.ID) == "" {
+			return Actor{}, ErrUnauthenticated
+		}
+		return actor, nil
+	}
+}
+
+// BearerTokenResolver authenticates requests carrying `Authorization: Bearer <token>` against
+// a static token-to-Actor map using constant-time comparison.
+func BearerTokenResolver(tokens map[string]Actor) ActorResolver {
+	type entry struct {
+		tok   []byte
+		actor Actor
+	}
+	entries := make([]entry, 0, len(tokens))
+	for tok, actor := range tokens {
+		if tok == "" || strings.TrimSpace(actor.ID) == "" {
+			continue
+		}
+		entries = append(entries, entry{tok: []byte(tok), actor: actor})
+	}
+	return func(_ context.Context, r *http.Request) (Actor, error) {
+		if r == nil || len(entries) == 0 {
+			return Actor{}, ErrUnauthenticated
+		}
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		if len(auth) < 7 || !strings.EqualFold(auth[:7], "Bearer ") {
+			return Actor{}, ErrUnauthenticated
+		}
+		presented := []byte(strings.TrimSpace(auth[7:]))
+		matchedIdx := -1
+		for i, e := range entries {
+			if len(presented) == len(e.tok) && subtle.ConstantTimeCompare(presented, e.tok) == 1 {
+				matchedIdx = i
+			}
+		}
+		if matchedIdx >= 0 {
+			return entries[matchedIdx].actor, nil
+		}
+		return Actor{}, ErrUnauthenticated
+	}
+}
+
+// HeaderActorResolver constructs an Actor from trusted upstream gateway headers (e.g., X-User-Id).
+// idHeader is required; nameHeader and rolesHeader (comma-separated) are optional.
+func HeaderActorResolver(idHeader, nameHeader, rolesHeader string) ActorResolver {
+	idKey := strings.TrimSpace(idHeader)
+	nameKey := strings.TrimSpace(nameHeader)
+	rolesKey := strings.TrimSpace(rolesHeader)
+	return func(_ context.Context, r *http.Request) (Actor, error) {
+		if r == nil || idKey == "" {
+			return Actor{}, ErrUnauthenticated
+		}
+		id := strings.TrimSpace(r.Header.Get(idKey))
+		if id == "" {
+			return Actor{}, ErrUnauthenticated
+		}
+		var name string
+		if nameKey != "" {
+			name = strings.TrimSpace(r.Header.Get(nameKey))
+		}
+		var roles []string
+		if rolesKey != "" {
+			for _, part := range strings.Split(r.Header.Get(rolesKey), ",") {
+				if role := strings.TrimSpace(part); role != "" {
+					roles = append(roles, role)
+				}
+			}
+		}
+		return Actor{ID: id, Name: name, Roles: roles}, nil
+	}
+}
+
+// ChainActorResolvers tries resolvers in order and returns the first non-empty authenticated Actor.
+func ChainActorResolvers(resolvers ...ActorResolver) ActorResolver {
+	return func(ctx context.Context, r *http.Request) (Actor, error) {
+		for _, res := range resolvers {
+			if res == nil {
+				continue
+			}
+			actor, err := res(ctx, r)
+			if err == nil && strings.TrimSpace(actor.ID) != "" {
+				return actor, nil
+			}
+		}
+		return Actor{}, ErrUnauthenticated
+	}
+}
+
+// WithRunContext attaches the caller Actor, session ID, and PageContext onto ctx so tools
+// invoked during an agent turn can inspect identity and UI context via ActorFromContext,
+// SessionIDFromContext, and PageContextFromContext.
+func WithRunContext(ctx context.Context, actor Actor, sessionID string, pageCtx PageContext) context.Context {
+	return builtin.WithRunContext(ctx, builtin.RunActor{
+		ID:    actor.ID,
+		Name:  actor.Name,
+		Roles: actor.Roles,
+		Meta:  actor.Meta,
+	}, sessionID, map[string]any(pageCtx))
+}
+
+// ActorFromContext returns the authenticated Actor running the current agent turn, if present.
+func ActorFromContext(ctx context.Context) (Actor, bool) {
+	ra, ok := builtin.RunActorFromContext(ctx)
+	if !ok {
+		return Actor{}, false
+	}
+	return Actor{
+		ID:    ra.ID,
+		Name:  ra.Name,
+		Roles: ra.Roles,
+		Meta:  ra.Meta,
+	}, true
+}
+
+// SessionIDFromContext returns the active session ID for the current tool invocation, if present.
+func SessionIDFromContext(ctx context.Context) string {
+	return builtin.SessionIDFromContext(ctx)
+}
+
+// PageContextFromContext returns the host PageContext attached to the current turn, if any.
+func PageContextFromContext(ctx context.Context) PageContext {
+	m := builtin.PageContextFromContext(ctx)
+	if m == nil {
+		return nil
+	}
+	return PageContext(m)
+}
 
 // Redactor sanitizes sensitive content before tool output enters the LLM or SessionStore.
 type Redactor interface {
@@ -98,17 +235,24 @@ func (r *RegexRedactor) Redact(input string) string {
 	return out
 }
 
-// AuditEvent represents a single auditable agent or tool event.
+// AuditEvent represents a single auditable agent, tool, or command event.
 type AuditEvent struct {
-	Timestamp time.Time
-	SessionID string
-	RunID     string
-	Actor     Actor
-	Action    string // e.g. "run.start", "run.finish", "run.error", "tool.call"
-	ToolName  string
-	Status    string // e.g. "ok", "error", "denied", "truncated"
-	Duration  time.Duration
-	Err       string
+	ID               string        `json:"id,omitempty"`
+	Timestamp        time.Time     `json:"timestamp"`
+	SessionID        string        `json:"sessionId,omitempty"`
+	RunID            string        `json:"runId,omitempty"`
+	Actor            Actor         `json:"actor"`
+	Action           string        `json:"action"` // e.g. "run.start", "run.finish", "run.error", "tool.call", "command.exec"
+	ToolName         string        `json:"toolName,omitempty"`
+	ToolArgs         string        `json:"toolArgs,omitempty"`
+	Model            string        `json:"model,omitempty"`
+	PromptTokens     int           `json:"promptTokens,omitempty"`
+	CompletionTokens int           `json:"completionTokens,omitempty"`
+	TotalTokens      int           `json:"totalTokens,omitempty"`
+	Status           string        `json:"status"` // e.g. "ok", "error", "denied", "truncated"
+	Duration         time.Duration `json:"-"`
+	DurationMs       int64         `json:"durationMs"`
+	Err              string        `json:"error,omitempty"`
 }
 
 // AuditHook receives audit events emitted during agent execution.

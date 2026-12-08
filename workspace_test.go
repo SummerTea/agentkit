@@ -9,8 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 
-	"agentkit/internal/engine"
+	"github.com/SummerTea/agentkit/internal/engine"
 )
 
 func TestWorkspaceContextAgentsMDAndSkills(t *testing.T) {
@@ -30,9 +31,9 @@ func TestWorkspaceContextAgentsMDAndSkills(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wc, err := LoadWorkspaceContext(dir)
+	wc, err := LoadWorkspace(WorkspaceConfig{Dir: dir})
 	if err != nil {
-		t.Fatalf("LoadWorkspaceContext: %v", err)
+		t.Fatalf("LoadWorkspace: %v", err)
 	}
 	if wc.AgentsMDPath != "AGENTS.md" || !strings.Contains(wc.AgentsMDContent, "Always run go test") {
 		t.Fatalf("unexpected AGENTS.md: %+v", wc)
@@ -55,9 +56,9 @@ func TestWorkspaceContextAgentsMDAndSkills(t *testing.T) {
 		t.Fatal("expected reference path traversal to be rejected")
 	}
 
-	// Verify /api/config exposes skills, AGENTS.md, and 256k default MaxContextTokens.
+	// Verify /api/config exposes skills, AGENTS.md, and 128k default ContextWindow.
 	a, err := newWithEngine(Config{
-		WorkspaceDir: dir,
+		Workspace: WorkspaceConfig{Dir: dir},
 		ActorResolver: func(_ context.Context, _ *http.Request) (Actor, error) {
 			return Actor{ID: "u1"}, nil
 		},
@@ -72,7 +73,7 @@ func TestWorkspaceContextAgentsMDAndSkills(t *testing.T) {
 		t.Fatalf("/api/config status=%d", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{`"maxContextTokens":256000`, `"autoCompactThreshold":0.85`, `"deploy-check"`, `"AGENTS.md"`, `"load_skill"`} {
+	for _, want := range []string{`"maxContextTokens":128000`, `"autoCompactThreshold":0.85`, `"deploy-check"`, `"AGENTS.md"`, `"load_skill"`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/api/config missing %s in %s", want, body)
 		}
@@ -91,9 +92,11 @@ func TestManualAndAutoContextCompaction(t *testing.T) {
 
 	mock := &staticMockModel{reply: "- 保留关键排查结论"}
 	a, err := newWithEngine(Config{
-		SessionStore:         store,
-		MaxContextTokens:     200, // small window to trigger >85% auto-compaction
-		AutoCompactThreshold: 0.85,
+		SessionStore: store,
+		LLM: LLMConfig{
+			ContextWindow:        200, // small window to trigger >85% auto-compaction
+			AutoCompactThreshold: 0.85,
+		},
 		ActorResolver: func(_ context.Context, _ *http.Request) (Actor, error) {
 			return Actor{ID: "u1"}, nil
 		},
@@ -144,5 +147,145 @@ func TestManualAndAutoContextCompaction(t *testing.T) {
 	}
 	if !strings.Contains(sseBody, `"type":"data-usage"`) {
 		t.Fatalf("expected data-usage chunk in SSE, got %s", sseBody)
+	}
+}
+
+func TestWorkspaceContextFromFS(t *testing.T) {
+	fsys := fstest.MapFS{
+		"AGENTS.md": &fstest.MapFile{
+			Data: []byte("# Embedded Rules\nStay read-only.\n"),
+		},
+		".agents/skills/health-check/SKILL.md": &fstest.MapFile{
+			Data: []byte("---\nname: health-check\ndescription: Check service health\n---\n# Steps\nRun runtime_health\n"),
+		},
+		".agents/skills/health-check/references/thresholds.md": &fstest.MapFile{
+			Data: []byte("p99 < 100ms\n"),
+		},
+	}
+
+	a, err := newWithEngine(Config{
+		Workspace: WorkspaceConfig{
+			FS:       fsys,
+			AgentsMD: "Extra inline rule.",
+		},
+		ActorResolver: func(_ context.Context, _ *http.Request) (Actor, error) {
+			return Actor{ID: "u1"}, nil
+		},
+	}, engine.NewWithModel(&staticMockModel{reply: "ok"}))
+	if err != nil {
+		t.Fatalf("newWithEngine(Workspace.FS): %v", err)
+	}
+
+	if a.workspace == nil || !strings.Contains(a.workspace.AgentsMDContent, "Stay read-only") || !strings.Contains(a.workspace.AgentsMDContent, "Extra inline rule") {
+		t.Fatalf("unexpected merged workspace AGENTS.md: %+v", a.workspace)
+	}
+
+	// Verify load_skill reads from embedded fs.FS and rejects traversal.
+	var loadSkill Tool
+	for _, tl := range a.tools {
+		if tl.Name() == "load_skill" {
+			loadSkill = tl
+			break
+		}
+	}
+	if loadSkill == nil {
+		t.Fatal("expected load_skill tool from Workspace.FS")
+	}
+	out, err := loadSkill.Execute(context.Background(), json.RawMessage(`{"name":"health-check","reference":"thresholds.md"}`))
+	var parsed map[string]any
+	if err != nil || json.Unmarshal([]byte(out), &parsed) != nil || !strings.Contains(parsed["content"].(string), "p99 < 100ms") {
+		t.Fatalf("load_skill fs.FS reference failed: err=%v out=%s", err, out)
+	}
+	if _, err := loadSkill.Execute(context.Background(), json.RawMessage(`{"name":"health-check","reference":"../../../AGENTS.md"}`)); err == nil {
+		t.Fatal("expected traversal on Workspace.FS reference to fail")
+	}
+}
+
+func TestLoadWorkspaceLayeredAndAutoSkillPrompt(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("Disk rule: verify db health.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Disk overrides embedded skill "alpha" and adds "beta" in top-level skills/ and "gamma" in custom_skills/.
+	if err := os.MkdirAll(filepath.Join(dir, "skills", "beta"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "skills", "beta", "SKILL.md"), []byte("---\nname: beta\ndescription: Beta disk skill\n---\nBeta body step 1.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "custom_skills", "gamma"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "custom_skills", "gamma", "SKILL.md"), []byte("---\nname: gamma\ndescription: Gamma custom dir skill\n---\nGamma custom steps.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	embeddedFS := fstest.MapFS{
+		"AGENTS.md": &fstest.MapFile{Data: []byte("Embedded rule: mask tokens.\n")},
+		".agents/skills/alpha/SKILL.md": &fstest.MapFile{
+			Data: []byte("---\nname: alpha\ndescription: Alpha embedded skill\n---\nAlpha embedded body.\n"),
+		},
+		".agents/skills/alpha/references/guide.md": &fstest.MapFile{
+			Data: []byte("alpha-ref-content"),
+		},
+	}
+
+	wc, err := LoadWorkspace(WorkspaceConfig{
+		FS:         embeddedFS,
+		Dir:        dir,
+		AgentsMD:   "Inline rule: concise output.",
+		SkillsDirs: []string{"custom_skills"},
+	})
+	if err != nil {
+		t.Fatalf("LoadWorkspace: %v", err)
+	}
+
+	prompt := wc.PromptSupplement()
+	for _, want := range []string{
+		"Embedded rule: mask tokens.",
+		"Disk rule: verify db health.",
+		"Inline rule: concise output.",
+		"[Workspace Skills (Preloaded)]",
+		"Alpha embedded body.",
+		"Beta body step 1.",
+		"Gamma custom steps.",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("PromptSupplement missing %q:\n%s", want, prompt)
+		}
+	}
+
+	// load_skill reference should still resolve against embedded alpha's fs.FS even though wc.RootDir is dir.
+	tool := wc.LoadSkillTool()
+	out, err := tool.Execute(context.Background(), json.RawMessage(`{"name":"alpha","reference":"guide.md"}`))
+	if err != nil || !strings.Contains(out, "alpha-ref-content") {
+		t.Fatalf("load_skill embedded reference failed in layered workspace: err=%v out=%s", err, out)
+	}
+
+	// Verify summary mode omits skill bodies.
+	wcSummary, err := LoadWorkspace(WorkspaceConfig{
+		FS:              embeddedFS,
+		SkillPromptMode: "summary",
+	})
+	if err != nil {
+		t.Fatalf("LoadWorkspace(summary): %v", err)
+	}
+	summaryPrompt := wcSummary.PromptSupplement()
+	if strings.Contains(summaryPrompt, "Alpha embedded body.") || !strings.Contains(summaryPrompt, "Alpha embedded skill") {
+		t.Fatalf("expected summary mode to omit body and keep description, got:\n%s", summaryPrompt)
+	}
+
+	// Verify MaxPromptSkillBytes overflows extra skills into summary section.
+	wcBudget, err := LoadWorkspace(WorkspaceConfig{
+		FS:                  embeddedFS,
+		Dir:                 dir,
+		MaxPromptSkillBytes: 25, // only first skill fits
+	})
+	if err != nil {
+		t.Fatalf("LoadWorkspace(budget): %v", err)
+	}
+	budgetPrompt := wcBudget.PromptSupplement()
+	if !strings.Contains(budgetPrompt, "Alpha embedded body.") || !strings.Contains(budgetPrompt, "[Additional Agent Skills (load on demand)]") {
+		t.Fatalf("expected partial preload + overflow summary, got:\n%s", budgetPrompt)
 	}
 }

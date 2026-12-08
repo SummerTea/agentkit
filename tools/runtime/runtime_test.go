@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"testing"
 
-	runtimetools "agentkit/tools/runtime"
+	runtimetools "github.com/SummerTea/agentkit/tools/runtime"
 )
 
 func TestRuntimeTools(t *testing.T) {
 	tools := runtimetools.All()
-	if len(tools) != 3 {
-		t.Fatalf("expected 3 runtime tools, got %d", len(tools))
+	if len(tools) != 5 {
+		t.Fatalf("expected 5 runtime tools, got %d", len(tools))
 	}
 
 	for _, tool := range tools {

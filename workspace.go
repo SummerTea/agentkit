@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -50,78 +52,173 @@ func EstimateTokens(text string) int {
 	return tokens
 }
 
-// SkillMetadata describes a skill discovered under .agents/skills/<name>/SKILL.md.
+// SkillMetadata describes a skill discovered under .agents/skills/<name>/SKILL.md or skills/<name>/SKILL.md.
 type SkillMetadata struct {
 	Name        string   `json:"name"`
 	Description string   `json:"description"`
 	Path        string   `json:"path"`
 	References  []string `json:"references,omitempty"`
 	body        string
-	dir         string
+	skillRelDir string
+	fsys        fs.FS
 }
 
 // WorkspaceContext holds project instructions (AGENTS.md) and discovered Agent Skills.
 type WorkspaceContext struct {
-	RootDir         string          `json:"rootDir,omitempty"`
-	AgentsMDPath    string          `json:"agentsMDPath,omitempty"`
-	AgentsMDContent string          `json:"-"`
-	Skills          []SkillMetadata `json:"skills,omitempty"`
-	byName          map[string]SkillMetadata
+	RootDir             string          `json:"rootDir,omitempty"`
+	AgentsMDPath        string          `json:"agentsMDPath,omitempty"`
+	AgentsMDContent     string          `json:"-"`
+	Skills              []SkillMetadata `json:"skills,omitempty"`
+	byName              map[string]SkillMetadata
+	fsys                fs.FS
+	skillPromptMode     string
+	maxPromptSkillBytes int
 }
 
-// LoadWorkspaceContext scans rootDir for AGENTS.md (or agents.md) and .agents/skills/*/SKILL.md.
-func LoadWorkspaceContext(rootDir string) (*WorkspaceContext, error) {
-	if strings.TrimSpace(rootDir) == "" {
+// LoadWorkspace loads AGENTS.md and workspace skills according to WorkspaceConfig,
+// layering embedded FS and on-disk Dir when both are supplied.
+func LoadWorkspace(cfg WorkspaceConfig) (*WorkspaceContext, error) {
+	hasDir := strings.TrimSpace(cfg.Dir) != ""
+	hasAgents := strings.TrimSpace(cfg.AgentsMD) != ""
+	if cfg.FS == nil && !hasDir && !hasAgents {
 		return nil, nil
 	}
-	absRoot, err := filepath.Abs(rootDir)
-	if err != nil {
-		return nil, err
-	}
+
 	wc := &WorkspaceContext{
-		RootDir: absRoot,
-		byName:  make(map[string]SkillMetadata),
+		byName:              make(map[string]SkillMetadata),
+		skillPromptMode:     strings.ToLower(strings.TrimSpace(cfg.SkillPromptMode)),
+		maxPromptSkillBytes: cfg.MaxPromptSkillBytes,
+	}
+	if wc.skillPromptMode == "" {
+		wc.skillPromptMode = "auto"
+	}
+	if wc.maxPromptSkillBytes <= 0 {
+		wc.maxPromptSkillBytes = DefaultMaxPromptSkillBytes
 	}
 
-	// 1. Load AGENTS.md (check common casing).
+	skillDirs := normalizeSkillDirs(cfg.SkillsDirs)
+
+	if cfg.FS != nil {
+		wc.fsys = cfg.FS
+		wc.RootDir = "embedded"
+		wc.loadLayerFromFS(cfg.FS, skillDirs)
+	}
+	if hasDir {
+		absRoot, err := filepath.Abs(cfg.Dir)
+		if err != nil {
+			return nil, err
+		}
+		dirFS := os.DirFS(absRoot)
+		wc.RootDir = absRoot
+		if wc.fsys == nil {
+			wc.fsys = dirFS
+		}
+		wc.loadLayerFromFS(dirFS, skillDirs)
+	}
+
+	wc.mergeInlineAgentsMD(cfg.AgentsMD)
+	wc.finalizeSkills()
+	return wc, nil
+}
+
+func normalizeSkillDirs(extra []string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(dir string) {
+		d := strings.Trim(path.Clean(filepath.ToSlash(strings.TrimSpace(dir))), "/")
+		if d == "" || d == "." || strings.HasPrefix(d, "..") {
+			return
+		}
+		if _, ok := seen[d]; ok {
+			return
+		}
+		seen[d] = struct{}{}
+		out = append(out, d)
+	}
+	add(".agents/skills")
+	add("skills")
+	for _, d := range extra {
+		add(d)
+	}
+	return out
+}
+
+func (wc *WorkspaceContext) loadLayerFromFS(fsys fs.FS, skillDirs []string) {
+	if fsys == nil || wc == nil {
+		return
+	}
+	if wc.byName == nil {
+		wc.byName = make(map[string]SkillMetadata)
+	}
 	for _, name := range []string{"AGENTS.md", "agents.md"} {
-		candidate := filepath.Join(absRoot, name)
-		data, err := os.ReadFile(candidate)
-		if err == nil {
-			wc.AgentsMDPath = name
-			wc.AgentsMDContent = strings.TrimSpace(string(data))
+		if data, err := fs.ReadFile(fsys, name); err == nil {
+			content := strings.TrimSpace(string(data))
+			if content == "" {
+				continue
+			}
+			if wc.AgentsMDContent == "" {
+				wc.AgentsMDPath = name
+				wc.AgentsMDContent = content
+			} else if wc.AgentsMDContent != content {
+				wc.AgentsMDPath = wc.AgentsMDPath + " + " + name
+				wc.AgentsMDContent = wc.AgentsMDContent + "\n\n" + content
+			}
 			break
 		}
 	}
 
-	// 2. Discover skills under .agents/skills/*/SKILL.md (open Agent Skills standard).
-	skillsDir := filepath.Join(absRoot, ".agents", "skills")
-	entries, err := os.ReadDir(skillsDir)
-	if err == nil {
+	for _, skillsRoot := range skillDirs {
+		entries, err := fs.ReadDir(fsys, skillsRoot)
+		if err != nil {
+			continue
+		}
 		for _, entry := range entries {
 			if !entry.IsDir() {
 				continue
 			}
-			skillDir := filepath.Join(skillsDir, entry.Name())
-			skillFile := filepath.Join(skillDir, "SKILL.md")
-			raw, rerr := os.ReadFile(skillFile)
+			skillRelDir := path.Join(skillsRoot, entry.Name())
+			skillFile := path.Join(skillRelDir, "SKILL.md")
+			raw, rerr := fs.ReadFile(fsys, skillFile)
 			if rerr != nil {
 				continue
 			}
-			meta := parseSkillMarkdown(entry.Name(), string(raw), skillDir, absRoot)
-			wc.Skills = append(wc.Skills, meta)
+			meta := parseSkillMarkdownFS(fsys, entry.Name(), string(raw), skillRelDir)
+			meta.fsys = fsys
 			wc.byName[strings.ToLower(meta.Name)] = meta
 		}
-		sort.Slice(wc.Skills, func(i, j int) bool {
-			return wc.Skills[i].Name < wc.Skills[j].Name
-		})
 	}
-
-	return wc, nil
 }
 
-// PromptSupplement formats AGENTS.md and Stage-1 Skill metadata (name + description)
-// for injection into the system prompt following progressive disclosure.
+func (wc *WorkspaceContext) finalizeSkills() {
+	if wc == nil {
+		return
+	}
+	skills := make([]SkillMetadata, 0, len(wc.byName))
+	for _, sk := range wc.byName {
+		skills = append(skills, sk)
+	}
+	sort.Slice(skills, func(i, j int) bool {
+		return skills[i].Name < skills[j].Name
+	})
+	wc.Skills = skills
+}
+
+func (wc *WorkspaceContext) mergeInlineAgentsMD(inline string) {
+	inline = strings.TrimSpace(inline)
+	if inline == "" || wc == nil {
+		return
+	}
+	if wc.AgentsMDPath == "" {
+		wc.AgentsMDPath = "AGENTS.md (inline)"
+		wc.AgentsMDContent = inline
+		return
+	}
+	wc.AgentsMDContent = wc.AgentsMDContent + "\n\n" + inline
+}
+
+// PromptSupplement formats AGENTS.md and discovered skills for injection into the system prompt.
+// Depending on WorkspaceConfig.SkillPromptMode ("auto", "full", or "summary"), SKILL.md bodies
+// are proactively inlined up to MaxPromptSkillBytes, with load_skill available for remaining skills and references/.
 func (wc *WorkspaceContext) PromptSupplement() string {
 	if wc == nil {
 		return ""
@@ -133,10 +230,64 @@ func (wc *WorkspaceContext) PromptSupplement() string {
 		sb.WriteString(")]\n")
 		sb.WriteString(wc.AgentsMDContent)
 	}
-	if len(wc.Skills) > 0 {
-		sb.WriteString("\n\n[Available Agent Skills (.agents/skills)]\n")
+	if len(wc.Skills) == 0 {
+		return sb.String()
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(wc.skillPromptMode))
+	if mode == "" {
+		mode = "auto"
+	}
+	maxBytes := wc.maxPromptSkillBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxPromptSkillBytes
+	}
+
+	if mode == "summary" {
+		sb.WriteString("\n\n[Available Agent Skills]\n")
 		sb.WriteString("Use the `load_skill` tool to read a skill's full instructions before following it:\n")
 		for _, sk := range wc.Skills {
+			sb.WriteString(fmt.Sprintf("- %s: %s\n", sk.Name, sk.Description))
+		}
+		return sb.String()
+	}
+
+	var inlineSkills []SkillMetadata
+	var summarySkills []SkillMetadata
+	usedBytes := 0
+	for _, sk := range wc.Skills {
+		bodyLen := len(sk.body)
+		if bodyLen > 0 && usedBytes+bodyLen <= maxBytes {
+			inlineSkills = append(inlineSkills, sk)
+			usedBytes += bodyLen
+		} else {
+			summarySkills = append(summarySkills, sk)
+		}
+	}
+
+	if len(inlineSkills) > 0 {
+		sb.WriteString("\n\n[Workspace Skills (Preloaded)]\n")
+		for _, sk := range inlineSkills {
+			sb.WriteString(fmt.Sprintf("\n### Skill: %s (%s)\n", sk.Name, sk.Path))
+			if sk.Description != "" {
+				sb.WriteString("Description: ")
+				sb.WriteString(sk.Description)
+				sb.WriteByte('\n')
+			}
+			if len(sk.References) > 0 {
+				sb.WriteString("References (read on demand with `load_skill` + `reference`): ")
+				sb.WriteString(strings.Join(sk.References, ", "))
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(sk.body)
+			sb.WriteByte('\n')
+		}
+	}
+
+	if len(summarySkills) > 0 {
+		sb.WriteString("\n\n[Additional Agent Skills (load on demand)]\n")
+		sb.WriteString("Use the `load_skill` tool to read full instructions for these skills:\n")
+		for _, sk := range summarySkills {
 			sb.WriteString(fmt.Sprintf("- %s: %s\n", sk.Name, sk.Description))
 		}
 	}
@@ -169,19 +320,26 @@ func (wc *WorkspaceContext) LoadSkillTool() Tool {
 				return "", fmt.Errorf("skill %q not found", in.Name)
 			}
 			if ref := strings.TrimSpace(in.Reference); ref != "" {
-				refsRoot := filepath.Join(sk.dir, "references")
-				candidate := filepath.Join(refsRoot, filepath.Clean(ref))
-				rel, err := filepath.Rel(refsRoot, candidate)
-				if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				slashRef := filepath.ToSlash(ref)
+				if path.IsAbs(slashRef) || strings.HasPrefix(slashRef, "/") {
 					return "", errors.New("reference path escapes skill references directory")
 				}
-				data, err := os.ReadFile(candidate)
+				cleaned := path.Clean(slashRef)
+				if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+					return "", errors.New("reference path escapes skill references directory")
+				}
+				candidate := path.Join(sk.skillRelDir, "references", cleaned)
+				targetFS := sk.fsys
+				if targetFS == nil {
+					targetFS = wc.fsys
+				}
+				data, err := fs.ReadFile(targetFS, candidate)
 				if err != nil {
 					return "", err
 				}
 				b, _ := json.Marshal(map[string]any{
 					"name":      sk.Name,
-					"reference": filepath.ToSlash(rel),
+					"reference": cleaned,
 					"content":   string(data),
 				})
 				return string(b), nil
@@ -198,13 +356,11 @@ func (wc *WorkspaceContext) LoadSkillTool() Tool {
 	)
 }
 
-func parseSkillMarkdown(folderName, raw, skillDir, absRoot string) SkillMetadata {
+func parseSkillMarkdownFS(fsys fs.FS, folderName, raw, skillRelDir string) SkillMetadata {
 	meta := SkillMetadata{
-		Name: folderName,
-		dir:  skillDir,
-	}
-	if rel, err := filepath.Rel(absRoot, filepath.Join(skillDir, "SKILL.md")); err == nil {
-		meta.Path = filepath.ToSlash(rel)
+		Name:        folderName,
+		Path:        path.Join(skillRelDir, "SKILL.md"),
+		skillRelDir: skillRelDir,
 	}
 
 	body := strings.TrimSpace(raw)
@@ -235,9 +391,8 @@ func parseSkillMarkdown(folderName, raw, skillDir, absRoot string) SkillMetadata
 	}
 	meta.body = body
 
-	// List optional references/ files.
-	refsDir := filepath.Join(skillDir, "references")
-	if entries, err := os.ReadDir(refsDir); err == nil {
+	refsDir := path.Join(skillRelDir, "references")
+	if entries, err := fs.ReadDir(fsys, refsDir); err == nil {
 		for _, e := range entries {
 			if !e.IsDir() {
 				meta.References = append(meta.References, e.Name())

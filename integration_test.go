@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"agentkit"
-	runtimetools "agentkit/tools/runtime"
+	"github.com/SummerTea/agentkit"
+	runtimetools "github.com/SummerTea/agentkit/tools/runtime"
 )
 
 // TestLiveLLMIntegration runs an end-to-end AI SDK Data Stream v1 + Eino ADK + runtime tool-calling
