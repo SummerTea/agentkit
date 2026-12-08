@@ -4,9 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
-	"agentkit/internal/agui"
+	"agentkit/internal/datastream"
 
 	"github.com/cloudwego/eino/schema"
 )
@@ -50,20 +51,19 @@ func TestEngineBlocksConfirmRequiredAndWriteTools(t *testing.T) {
 		}
 	}
 
-	// Case 1: RequireConfirm() == true is blocked by default in V1.
 	confirmTool := &policyStubTool{name: "restart_pod", readOnly: false, requireConfirm: true}
-	var gotCode string
+	var gotErrText string
 	_, err := NewWithModel(makeMock("restart_pod")).RunStream(context.Background(), RunRequest{
 		AgentName: "policy-agent",
-		Messages:  []agui.InputMessage{{ID: "u1", Role: "user", Content: json.RawMessage(`"restart"`)}},
+		Messages:  []datastream.UIMessage{{ID: "u1", Role: "user", Content: json.RawMessage(`"restart"`)}},
 		Tools:     []ToolSpec{confirmTool},
 		Guardrails: GuardrailOptions{
 			MaxSteps:                  3,
 			AllowConfirmRequiredTools: false,
 		},
-	}, func(ev agui.Event) error {
-		if re, ok := ev.(agui.RunErrorEvent); ok {
-			gotCode = re.Code
+	}, func(ch datastream.Chunk) error {
+		if ec, ok := ch.(datastream.ErrorChunk); ok {
+			gotErrText = ec.ErrorText
 		}
 		return nil
 	})
@@ -73,24 +73,23 @@ func TestEngineBlocksConfirmRequiredAndWriteTools(t *testing.T) {
 	if confirmTool.called {
 		t.Fatal("confirm-required tool must not execute when AllowConfirmRequiredTools=false")
 	}
-	if gotCode != "CONFIRMATION_REQUIRED" {
-		t.Fatalf("expected RUN_ERROR code CONFIRMATION_REQUIRED, got %q", gotCode)
+	if !strings.Contains(gotErrText, "CONFIRMATION_REQUIRED") {
+		t.Fatalf("expected CONFIRMATION_REQUIRED error chunk, got %q", gotErrText)
 	}
 
-	// Case 2: ReadOnlyMode blocks non-read-only tools even if RequireConfirm()==false.
 	writeTool := &policyStubTool{name: "mutate_cfg", readOnly: false, requireConfirm: false}
-	gotCode = ""
+	gotErrText = ""
 	_, err = NewWithModel(makeMock("mutate_cfg")).RunStream(context.Background(), RunRequest{
 		AgentName: "ro-agent",
-		Messages:  []agui.InputMessage{{ID: "u1", Role: "user", Content: json.RawMessage(`"mutate"`)}},
+		Messages:  []datastream.UIMessage{{ID: "u1", Role: "user", Content: json.RawMessage(`"mutate"`)}},
 		Tools:     []ToolSpec{writeTool},
 		Guardrails: GuardrailOptions{
 			MaxSteps:     3,
 			ReadOnlyMode: true,
 		},
-	}, func(ev agui.Event) error {
-		if re, ok := ev.(agui.RunErrorEvent); ok {
-			gotCode = re.Code
+	}, func(ch datastream.Chunk) error {
+		if ec, ok := ch.(datastream.ErrorChunk); ok {
+			gotErrText = ec.ErrorText
 		}
 		return nil
 	})
@@ -100,7 +99,7 @@ func TestEngineBlocksConfirmRequiredAndWriteTools(t *testing.T) {
 	if writeTool.called {
 		t.Fatal("write tool must not execute in ReadOnlyMode")
 	}
-	if gotCode != "READ_ONLY_VIOLATION" {
-		t.Fatalf("expected RUN_ERROR code READ_ONLY_VIOLATION, got %q", gotCode)
+	if !strings.Contains(gotErrText, "READ_ONLY_VIOLATION") {
+		t.Fatalf("expected READ_ONLY_VIOLATION error chunk, got %q", gotErrText)
 	}
 }

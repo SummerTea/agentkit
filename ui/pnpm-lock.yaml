@@ -8,15 +8,18 @@ importers:
 
   .:
     dependencies:
-      '@ag-ui/client':
-        specifier: ^1.0.5
-        version: 1.0.5(zod@4.6.7)
+      '@ai-sdk/react':
+        specifier: ^4.0.196
+        version: 4.0.196(react@19.3.1)(zod@4.6.7)
       '@assistant-ui/react':
         specifier: ^0.15.38
-        version: 0.15.38(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@assistant-ui/react-ag-ui':
-        specifier: ^0.1.13
-        version: 0.1.13(@assistant-ui/react@0.15.38(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@assistant-ui/store@0.3.25(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1))(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1)(zod@4.6.7)
+        version: 0.15.38(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(ai@7.1.1(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(use-sync-external-store@1.7.0(react@19.3.1))
+      '@assistant-ui/react-ai-sdk':
+        specifier: ^1.4.25
+        version: 1.4.25(@types/react@19.3.3)(ai@7.1.1(zod@4.6.7))(react@19.3.1)(zod@4.6.7)
+      ai:
+        specifier: ^7.1.1
+        version: 7.1.1(zod@4.6.7)
       react:
         specifier: ^19.0.0
         version: 19.3.1
@@ -48,28 +51,45 @@ importers:
 
 packages:
 
-  '@ag-ui/client@1.0.5':
-    resolution: {integrity: sha512-p+j69TEs9vN8JHlBEQYVNgHuTnWYCWRGWpSxk6cuamQ3POdhp3Nf0pf6cTit1P827rOf22ypdbR+M5pbvqlD9A==}
+  '@ai-sdk/gateway@4.0.163':
+    resolution: {integrity: sha512-ueAF0MX1UqYHilDIXWjnNkwJBrMu8xHU7rCFGgm7zt1r1soxYETQ8HQybl+9oVQSXNSvWKZ3RgHKJFeLOPE6Qg==}
+    engines: {node: '>=22'}
     peerDependencies:
-      zod: ^3.25.18 || ^4.0.0
+      zod: ^3.25.76 || ^4.1.8
 
-  '@ag-ui/core@1.0.5':
-    resolution: {integrity: sha512-W7xg7E/bVco3svYxZCp3CMqJ6/fB15U7yAaMS3mhLCwwlJXFzZJ/bGwMqnNrx6Afmj1WmnjFKzliYds+KFXMMQ==}
+  '@ai-sdk/mcp@2.0.110':
+    resolution: {integrity: sha512-SpisiD5LfXdwSV0PkC3bol+vQR4BsR+p/yZQwyfB+588ekS6KJh3bjGaCKjz+exJWDcPLUpPV25XC6+eM4L9QA==}
+    engines: {node: '>=22'}
     peerDependencies:
-      zod: ^3.25.18 || ^4.0.0
+      zod: ^3.25.76 || ^4.1.8
+
+  '@ai-sdk/provider-utils@5.0.88':
+    resolution: {integrity: sha512-uo+8dBXdAMFSszHEKz29N3iY8WtK5fQQytcw4DDXPAfxq8vCfmVfq7bOJiAJpRCfBTihQKWVQd2Pc/2UTuctEg==}
+    engines: {node: '>=22'}
+    peerDependencies:
+      zod: ^3.25.76 || ^4.1.8
+
+  '@ai-sdk/provider@4.0.40':
+    resolution: {integrity: sha512-NtOF+ZFG6L1LIADoPAWy3yKMJgUOMlnB26eF/Qo9G5rMT6QkorqjJ03jX+i0t0Qm8fpC6ZkL7cInn92r6cmngA==}
+    engines: {node: '>=22'}
+
+  '@ai-sdk/react@4.0.196':
+    resolution: {integrity: sha512-XJVtF5+KhwVhi2jPj53fd/TCGc2kojR3sEwN8kh3gzOucNdbwOPZ46kHlx2VCK12w//tmbZqtYbk7AoF3qEqPQ==}
+    engines: {node: '>=22'}
+    peerDependencies:
+      react: ^18 || ~19.0.1 || ~19.1.2 || ^19.2.1
+
+  '@assistant-ui/ai-sdk@0.0.20':
+    resolution: {integrity: sha512-W9U6+9s9y9OMKi8dRgmU114rR5FJjobAMXjoLb7PPXIOSAXMpMeXDNFu+gkBjl2zEO/nWesNh/Eg+NzKvRIIFg==}
+    peerDependencies:
+      '@types/react': '*'
+      ai: ^7.0.101
+      react: ^18 || ^19
     peerDependenciesMeta:
-      zod:
+      '@types/react':
         optional: true
-
-  '@ag-ui/encoder@1.0.5':
-    resolution: {integrity: sha512-SKg5jOF2FCVMcl1nSNlk4hZdX9jV5Jg2nce5+jxY7lLSsMkBNMXvEpxZdQ1oWef3YI8OJCyB3cADUI3eyzplhA==}
-    peerDependencies:
-      zod: ^3.25.18 || ^4.0.0
-
-  '@ag-ui/proto@1.0.5':
-    resolution: {integrity: sha512-HFtYEapXepL3VtCkN2YS1KO5wndjJ8+86d3Qag3EeGp1EKxljZW/hRWN3HiILUTVI5cJ3CqGXBycE1/IAKQsGA==}
-    peerDependencies:
-      zod: ^3.25.18 || ^4.0.0
+      react:
+        optional: true
 
   '@assistant-ui/core@0.3.38':
     resolution: {integrity: sha512-dSeiVJVWna8A6hHSRBJdlF9Zl4f9N1OQDmDQ/CHjpjH8Q2GFsaGU7GlQGzTKBH0FvxyCJqf+G9+j1+BVq9qZhA==}
@@ -84,40 +104,12 @@ packages:
       react:
         optional: true
 
-  '@assistant-ui/generative-ui@0.0.13':
-    resolution: {integrity: sha512-cViqk+nKf1wG07m/YmoGV972RJgFAZrED8sGkK4PcfrW4kOk4Auqde/DNJ+r5I9B3poTrVTy7/8GoyYRg6VFWA==}
+  '@assistant-ui/react-ai-sdk@1.4.25':
+    resolution: {integrity: sha512-WfeGPq0/yEljYnDekO4pjtFTkFFG6bzoUdEZeVeRYUZnvTymcsZBCcvkKb10YrAz/2eH+5w0dnj5GPPld/WKRQ==}
     peerDependencies:
-      '@assistant-ui/react': ^0.15.0
       '@types/react': '*'
-      generative-frame: ^0.0.12
+      ai: ^7.0.101
       react: ^18 || ^19
-      react-native: '*'
-      vue: ^3.5.0
-      zod: ^4.0.0
-    peerDependenciesMeta:
-      '@assistant-ui/react':
-        optional: true
-      '@types/react':
-        optional: true
-      generative-frame:
-        optional: true
-      react:
-        optional: true
-      react-native:
-        optional: true
-      vue:
-        optional: true
-      zod:
-        optional: true
-
-  '@assistant-ui/react-ag-ui@0.1.13':
-    resolution: {integrity: sha512-CG2b0QIIOfaKzwaHTk3inasLoKe2b/JRzqI4OTbIiNMO7T6IK1t629sLiYMsHBqb7ySojYdnbOs2sfaufc5k6Q==}
-    peerDependencies:
-      '@assistant-ui/store': ^0.3.25
-      '@assistant-ui/tap': ^0.9.27
-      '@types/react': '*'
-      react: ^18 || ^19
-      zod: ^4.0.0
     peerDependenciesMeta:
       '@types/react':
         optional: true
@@ -244,9 +236,6 @@ packages:
   '@babel/types@7.29.17':
     resolution: {integrity: sha512-kzo3lZUbI0gARA4QvhmOTH/aws2SrZ880ECQRIjPPSrdfBM0bZCkj1U7UN2fB0GNeXayqCiLVXa2+1jAhn377Q==}
     engines: {node: '>=6.9.0'}
-
-  '@bufbuild/protobuf@2.17.0':
-    resolution: {integrity: sha512-hcPkSz6D7MiTU/5VBBhK+kxaYDoOdQ6yJRFJ3kS8Nydp+VZXfg1vrpABKPNod8bXMufsVCmiUJVIKFzCzta4uw==}
 
   '@esbuild/aix-ppc64@0.25.12':
     resolution: {integrity: sha512-Hhmwd6CInZ3dwpuGTF8fJG6yoWmsToE+vYgD4nytZVxcu1ulHpUQRAB1UJ8+N1Am3Mz4+xOByoQoSZf4D+CpkA==}
@@ -434,10 +423,6 @@ packages:
 
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
-
-  '@protobuf-ts/protoc@2.11.1':
-    resolution: {integrity: sha512-mUZJaV0daGO6HUX90o/atzQ6A7bbN2RSuHtdwo8SSF2Qoe3zHwa4IHyCN1evftTeHfLmdz+45qo47sL+5P8nyg==}
-    hasBin: true
 
   '@radix-ui/react-accessible-icon@1.2.2':
     resolution: {integrity: sha512-dAaeFyer8SS+4irN7BnUxFXCiMq5Oq1OeqUEMQcm7OxIynGVwmXEHMwlRh2Akd2vIxHrRl5U2ChTLCVEQDMfew==}
@@ -1324,17 +1309,27 @@ packages:
   '@types/unist@3.0.3':
     resolution: {integrity: sha512-ko/gIFJRv177XgZsZcBwnqJN5x/Gien8qNOn0D5bQU/zAzVf9Zt3BlcUiLqhV9y4ARk0GbT3tnUiPNgnTXzc/Q==}
 
-  '@types/uuid@10.0.0':
-    resolution: {integrity: sha512-7gqG38EyHgyP1S+7+xomFtL+ZNHcKv6DwNaCZmJmo1vgMugyF3TCnXVg4t1uk89mLNwnLtnY3TpOpCOyp1/xHQ==}
-
   '@ungap/structured-clone@1.4.0':
     resolution: {integrity: sha512-1mEZtMKPM09vDmQt5y7YvmN2+DFTP7Tg0EWXdic8/C6VRnpb33e4ghisCIE3WZjsE2N8mf+QV1Zqh7ZFYLWInQ==}
+
+  '@vercel/oidc@3.2.0':
+    resolution: {integrity: sha512-UycprH3T6n3jH0k44NHMa7pnFHGu/N05MjojYr+Mc6I7obkoLIJujSWwin1pCvdy/eOxrI/l3uDLQsmcrOb4ug==}
+    engines: {node: '>= 20'}
 
   '@vitejs/plugin-react@4.7.0':
     resolution: {integrity: sha512-gUu9hwfWvvEDBBmgtAowQCojwZmJ5mcLn3aufeCsitijs3+f2NsrPtlAWIR6OPiqljl96GVCUbLe0HyqIpVaoA==}
     engines: {node: ^14.18.0 || >=16.0.0}
     peerDependencies:
       vite: ^4.2.0 || ^5.0.0 || ^6.0.0 || ^7.0.0
+
+  '@workflow/serde@4.1.0':
+    resolution: {integrity: sha512-pav4F2BoirECWR7Nf1TKt+2eETcBj7jj4cBefQ8VXQCA6NPkaKeLfj/zMgi+3zYV5ZIBT4GuUiphsj0/b9hPQQ==}
+
+  ai@7.1.1:
+    resolution: {integrity: sha512-P9LEBIcPs7X8ZQLoEP2wVdOP+l3tjEVn89B91W2R3XSdSpKOXhT/+Ofe+mDOIcA/D4m8aABbmDuIOqiBtBepOA==}
+    engines: {node: '>=22'}
+    peerDependencies:
+      zod: ^3.25.76 || ^4.1.8
 
   assistant-cloud@0.2.13:
     resolution: {integrity: sha512-ptR42dXgQ8lx+9mR21/UDRWoaEZr4RjwBoxlDTQUTX+Jvsz/DOOrSDRHZIyOCgns9WTicMXvNWnGYvFyRQd7Uw==}
@@ -1401,11 +1396,12 @@ packages:
   comma-separated-tokens@2.0.3:
     resolution: {integrity: sha512-Fu4hJdvzeylCfQPp9SGWidpzrMs7tTrlu6Vb8XGaRGck8QSNZJJp538Wrb60Lax4fPwR64ViY468OIUTbRlGZg==}
 
-  compare-versions@6.1.1:
-    resolution: {integrity: sha512-4hm4VPpIecmlg59CHXnRDnqGplJFrbLG4aFEl5vl6cK1u76ws3LLvX7ikFnTDl5vo39sjWD6AaDPYodJp/NNHg==}
-
   convert-source-map@2.0.0:
     resolution: {integrity: sha512-Kvp459HrV2FEJ1CAsi1Ku+MY3kasH19TFykTz2xWmMeq6bk2NU3XXvfJ+Q61m0xktWwt+1HSYf3JZsTms3aRJg==}
+
+  cross-spawn@7.1.2:
+    resolution: {integrity: sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==}
+    engines: {node: '>= 8'}
 
   csstype@3.2.4:
     resolution: {integrity: sha512-PoKaoPzQapnEoqUSnHx1u6W6ku8CVEgKsnpmmzU3m1nwkidpPBQ8V/Zq2+bWNrsOKoKLwTGdbx6xF7BXP1zLVQ==}
@@ -1451,11 +1447,12 @@ packages:
   estree-util-is-identifier-name@3.0.0:
     resolution: {integrity: sha512-hFtqIDZTIUZ9BXLb8y4pYGyk6+wekIivNVTcmvk8NoOh+VeRn5y6cEHzbURrWbfp1fIqdVipilzj+lfaadNZmg==}
 
+  eventsource-parser@3.1.1:
+    resolution: {integrity: sha512-EKN1vKAMcZ8MlYMpaNuxN6R9yakzH6uajHcHVTqWJzvu5pWw9DyhbP35HH8MVBQ+dZjAfDxk+A8NiR9KWaXiyQ==}
+    engines: {node: '>=18.0.0'}
+
   extend@3.0.2:
     resolution: {integrity: sha512-fjquC59cD7CyW6urNXK0FBufkZcoiGG80wTuPujX590cB5Ttln20E2UB4S/WARVqhXffZl2LNgS+gQdPIIim/g==}
-
-  fast-json-patch@3.1.2:
-    resolution: {integrity: sha512-Dhr5mVii8hIvjkp0Xdrun9B3GlXe3j+L4Ymv8J0h3Di996xoBi8qSDQ/sqSNKZd1NEqx55ZfcseG1MphW7MkHg==}
 
   fdir@6.5.0:
     resolution: {integrity: sha512-tIbYtZbucOs0BRGqPJkshJUYdL+SDH7dVM8gjy+ERp3WAUjLEFJE+02kanyHtwjWOnwrKYBiwAmM0p4kLJAnXg==}
@@ -1507,6 +1504,9 @@ packages:
     resolution: {integrity: sha512-+Pgi+vMuUNkJyExiMBt5IlFoMyKnr5zhJ4Uspz58WOhBF5QoIZkFyNHIbBAtHwzVAgk5RtndVNsDRN61/mmDqg==}
     engines: {node: '>=12'}
 
+  isexe@2.0.0:
+    resolution: {integrity: sha512-RHxMLp9lnKHGHRng9QFhRCMbYAcVpn69smSGcq3f36xjgVVWThj4qqLbTLlq7Ssj8B+fIQ1EuCEGI2lKsyQeIw==}
+
   js-tokens@4.0.0:
     resolution: {integrity: sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==}
 
@@ -1514,6 +1514,9 @@ packages:
     resolution: {integrity: sha512-/sM3dO2FOzXjKQhJuo0Q173wf2KOo8t4I8vHy6lF9poUp7bKT0/NHE8fPX23PwfhnykfqnC2xRxOnVw5XuGIaA==}
     engines: {node: '>=6'}
     hasBin: true
+
+  json-schema@0.4.0:
+    resolution: {integrity: sha512-es94M3nTIfsEPisRafak+HDLfHXnKBhV3vU5eqPcS3flIWqcxJWgXHXiey3YrpaNsanY5ei1VoYEbOzijuq9BA==}
 
   json5@2.2.3:
     resolution: {integrity: sha512-XmOWe7eyHYH14cLdVPoyg+GOH3rYX++KpzrylJwSW98t3Nk+U8XOl8FWKOgwtzdb8lXGf6zYwDUzeHMWfxasyg==}
@@ -1681,12 +1684,20 @@ packages:
   parse-entities@4.0.2:
     resolution: {integrity: sha512-GG2AQYWoLgL877gQIKeRPGO1xF9+eG1ujIb5soS5gPvLQ1y2o8FL90w2QWNdf9I361Mpp7726c+lj3U0qK1uGw==}
 
+  path-key@3.1.1:
+    resolution: {integrity: sha512-ojmeN0qd+y0jszEtoY48r0Peq5dwMEkIlCOu6Q5f41lfkswXuKtYrhgoTpLnyIcHm24Uhqx+5Tqm2InSwLhE6Q==}
+    engines: {node: '>=8'}
+
   picocolors@1.1.1:
     resolution: {integrity: sha512-xceH2snhtb5M9liqDsmEw56le376mTZkEX/jEb/RxNFyegNul7eNslCXP9FDj/Lcu0X8KEyMceP2ntpaHrDEVA==}
 
   picomatch@4.0.7:
     resolution: {integrity: sha512-qcJu88Q2IWqJsDD529JKMdwGm/dvInW4HvQnRwiH9JtihJvzGOscDtHE3x1pBKeUOTysQ8kVmLnJ2kJu7yhcGA==}
     engines: {node: '>=12'}
+
+  pkce-challenge@5.0.2:
+    resolution: {integrity: sha512-vCc54+qyIfKC5e2UN28AZKElwqjLINgiIV3RKI8pDu93TjaAJoB3QrgMzEBouy8yOKsXVXdAinO1QArJf9x5WA==}
+    engines: {node: '>=16.20.0'}
 
   postcss@8.5.34:
     resolution: {integrity: sha512-P1Qzj0XXZjMda74C7qiVnBG90UKNbyNUAOeQRBW8X63RsIMV57gevRqjnkELdwtZ/S2/uQFksJhmwuN8xShLPw==}
@@ -1780,9 +1791,6 @@ packages:
     engines: {node: '>=18.0.0', npm: '>=8.0.0'}
     hasBin: true
 
-  rxjs@7.8.1:
-    resolution: {integrity: sha512-AA3TVj+0A2iuIoQkWEK/tqFjBq2j+6PO6Y0zJcvzLAFhEFIO3HL0vls9hWLncZbAAbK0mar7oZ4V079I/qPMxg==}
-
   safe-content-frame@0.0.34:
     resolution: {integrity: sha512-js/Tt/SWUGdBi+pt8NuMlg5OkDLD+5Q8sTItzAFr4Xr+geHkTOc0Vl2LA+BUsPFZ3fdT4hbRjWaPb9DoPEvHDw==}
 
@@ -1796,6 +1804,14 @@ packages:
     resolution: {integrity: sha512-GYrCADwpu6yV5OAvchkQ27Z5wwMxWAEMg5NNWjyHh/5DboFFqbdbvYNIvZouQpxXyeMPoTOh0vdPYKlf0ZswdQ==}
     hasBin: true
 
+  shebang-command@2.0.0:
+    resolution: {integrity: sha512-kHxr2zZpYtdmrN1qDjrrX/Z1rR1kG8Dx+gkpK1G4eXmvXswmcE1hTWBWYUzlraYw1/yZp6YuDY77YtvbN0dmDA==}
+    engines: {node: '>=8'}
+
+  shebang-regex@3.0.0:
+    resolution: {integrity: sha512-7++dFhtcx3353uBaq8DDR4NuxBetBzC7ZQOhmTQInHEd6bSrXdiEyzCvG07Z44UYdLShWUyXt5M/yhz8ekcb1A==}
+    engines: {node: '>=8'}
+
   source-map-js@1.3.0:
     resolution: {integrity: sha512-pdUVfIWcK0kCgK831ibqkZDcL7I9zljjOu0TQFnA+fiQ6y1CYqYB7RkTOHHO45FGMg5P/Mvk/+4ToQ7gAYAL5Q==}
     engines: {node: '>=6.0.0'}
@@ -1808,6 +1824,15 @@ packages:
 
   style-to-object@2.0.2:
     resolution: {integrity: sha512-QmbXPUylqU80HAgTOJeEOdbA40W9KtxmjMhQy+tq+b8F2aoh3aQLuy82hh2jm2qsC9hR9eI0+eQidTMydKcqRA==}
+
+  swr@2.5.1:
+    resolution: {integrity: sha512-BRw55e8r0B7SpDN20CAzoQAHl7y1yP7/Zt7oqUjMv0vSt2u2Xnkm88Ws+VypbV9BXHQVuSuyVq7zMjO16wSExw==}
+    peerDependencies:
+      react: ^16.11.0 || ^17.0.0 || ^18.0.0 || ^19.0.0
+
+  throttleit@2.1.0:
+    resolution: {integrity: sha512-nt6AMGKW1p/70DF/hGBdJB57B8Tspmbp5gfJ8ilhLnt7kkr2ye7hzD6NVG8GGErk2HWF34igrL2CXmNIkzKqKw==}
+    engines: {node: '>=18'}
 
   tinyglobby@0.2.17:
     resolution: {integrity: sha512-wXR/dYpcqKmfWpEdZjiKJOwCNFndD0DMnrW/cYjVGttEkBfVgcLFHoNrlj47mjOVic9yyNu65alsgF4NQyTa2g==}
@@ -1844,9 +1869,6 @@ packages:
 
   unist-util-visit@5.2.0:
     resolution: {integrity: sha512-fpsYs/VVoZxfGY9/j3FQpZmN8wdLJaV1Pt38AaJNZu9uKIHcFU3halCdBveEq1HGKO1OEfJY65w1zvoFV1b3qQ==}
-
-  untruncate-json@0.0.1:
-    resolution: {integrity: sha512-4W9enDK4X1y1s2S/Rz7ysw6kDuMS3VmRjMFg7GZrNO+98OSe+x5Lh7PKYoVjy3lW/1wmhs6HW0lusnQRHgMarA==}
 
   update-browserslist-db@1.4.0:
     resolution: {integrity: sha512-WPJuOnjI9FWDct4fB+ej4Mz8opLaw5CDcZ2t44tFZ0vIQVYWzBhWR3mkixuUj/A7+vY4V9+ApOZ2YYLwdgq46w==}
@@ -1901,9 +1923,10 @@ packages:
       '@types/react':
         optional: true
 
-  uuid@11.1.1:
-    resolution: {integrity: sha512-vIYxrBCC/N/K+Js3qSN88go7kIfNPssr/hHCesKCQNAjmgvYS2oqr69kIufEG+O4+PfezOH4EbIeHCfFov8ZgQ==}
-    hasBin: true
+  use-sync-external-store@1.7.0:
+    resolution: {integrity: sha512-6L+EeigHMQhdaIPNIFUKwfWJSwWFQ8gJbJ2DLOs5sDIegTwR9fRxvnM3uciHKjIZhFz+KAv2emhWMRvDmMcY8A==}
+    peerDependencies:
+      react: ^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0
 
   vfile-message@4.0.4:
     resolution: {integrity: sha512-66ycRswIkNmHH9PHku7ADtv5RVwgIrOcuv3J8Svz6h4qgGRrKVa+9/neuKyJZUXyOpYwLTvS+whZ4R2urHHgQg==}
@@ -1951,6 +1974,11 @@ packages:
       yaml:
         optional: true
 
+  which@2.0.2:
+    resolution: {integrity: sha512-BLI3Tl1TW3Pvl70l3yq3Y64i+awpwXqsGBYWkkqMtnbXgrMD+yj7rhW0kuEDxzJaYXGjEW5ogapKNMEKNMjibA==}
+    engines: {node: '>= 8'}
+    hasBin: true
+
   yallist@3.1.1:
     resolution: {integrity: sha512-a4UGQaWPH59mOXUYnAG2ewncQS4i4F43Tv3JoAM+s2VDAmS9NsK8GpDMLrCHPksFT7h3K6TOoUNn2pb7RoXx4g==}
 
@@ -1980,42 +2008,72 @@ packages:
 
 snapshots:
 
-  '@ag-ui/client@1.0.5(zod@4.6.7)':
+  '@ai-sdk/gateway@4.0.163(zod@4.6.7)':
     dependencies:
-      '@ag-ui/core': 1.0.5(zod@4.6.7)
-      '@ag-ui/encoder': 1.0.5(zod@4.6.7)
-      '@ag-ui/proto': 1.0.5(zod@4.6.7)
-      '@types/uuid': 10.0.0
-      compare-versions: 6.1.1
-      fast-json-patch: 3.1.2
-      rxjs: 7.8.1
-      untruncate-json: 0.0.1
-      uuid: 11.1.1
+      '@ai-sdk/provider': 4.0.40
+      '@ai-sdk/provider-utils': 5.0.88(zod@4.6.7)
+      '@vercel/oidc': 3.2.0
       zod: 4.6.7
 
-  '@ag-ui/core@1.0.5(zod@4.6.7)':
+  '@ai-sdk/mcp@2.0.110(zod@4.6.7)':
+    dependencies:
+      '@ai-sdk/provider': 4.0.40
+      '@ai-sdk/provider-utils': 5.0.88(zod@4.6.7)
+      cross-spawn: 7.1.2
+      pkce-challenge: 5.0.2
+      zod: 4.6.7
+
+  '@ai-sdk/provider-utils@5.0.88(zod@4.6.7)':
+    dependencies:
+      '@ai-sdk/provider': 4.0.40
+      '@standard-schema/spec': 1.1.0
+      '@workflow/serde': 4.1.0
+      eventsource-parser: 3.1.1
+      zod: 4.6.7
+
+  '@ai-sdk/provider@4.0.40':
+    dependencies:
+      json-schema: 0.4.0
+
+  '@ai-sdk/react@4.0.196(react@19.3.1)(zod@4.6.7)':
+    dependencies:
+      '@ai-sdk/mcp': 2.0.110(zod@4.6.7)
+      '@ai-sdk/provider': 4.0.40
+      '@ai-sdk/provider-utils': 5.0.88(zod@4.6.7)
+      ai: 7.1.1(zod@4.6.7)
+      react: 19.3.1
+      swr: 2.5.1(react@19.3.1)
+      throttleit: 2.1.0
+    transitivePeerDependencies:
+      - zod
+
+  '@assistant-ui/ai-sdk@0.0.20(@types/react@19.3.3)(ai@7.1.1(zod@4.6.7))(react@19.3.1)(zod@4.6.7)':
+    dependencies:
+      '@ai-sdk/mcp': 2.0.110(zod@4.6.7)
+      '@ai-sdk/react': 4.0.196(react@19.3.1)(zod@4.6.7)
+      '@assistant-ui/core': 0.3.38(@assistant-ui/store@0.3.25(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1))(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(ai@7.1.1(zod@4.6.7))(react@19.3.1)
+      '@assistant-ui/store': 0.3.25(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1)
+      '@assistant-ui/tap': 0.9.27(@types/react@19.3.3)(react@19.3.1)
+      ai: 7.1.1(zod@4.6.7)
+      assistant-cloud: 0.2.13(ai@7.1.1(zod@4.6.7))
+      assistant-stream: 0.3.59(ai@7.1.1(zod@4.6.7))
     optionalDependencies:
-      zod: 4.6.7
+      '@types/react': 19.3.3
+      react: 19.3.1
+    transitivePeerDependencies:
+      - '@opentelemetry/api'
+      - '@opentelemetry/exporter-trace-otlp-http'
+      - '@opentelemetry/sdk-trace-base'
+      - ioredis
+      - redis
+      - zod
 
-  '@ag-ui/encoder@1.0.5(zod@4.6.7)':
-    dependencies:
-      '@ag-ui/core': 1.0.5(zod@4.6.7)
-      '@ag-ui/proto': 1.0.5(zod@4.6.7)
-      zod: 4.6.7
-
-  '@ag-ui/proto@1.0.5(zod@4.6.7)':
-    dependencies:
-      '@ag-ui/core': 1.0.5(zod@4.6.7)
-      '@bufbuild/protobuf': 2.17.0
-      '@protobuf-ts/protoc': 2.11.1
-      zod: 4.6.7
-
-  '@assistant-ui/core@0.3.38(@assistant-ui/store@0.3.25(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1))(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1)':
+  '@assistant-ui/core@0.3.38(@assistant-ui/store@0.3.25(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1))(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(ai@7.1.1(zod@4.6.7))(react@19.3.1)':
     dependencies:
       '@assistant-ui/store': 0.3.25(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1)
       '@assistant-ui/tap': 0.9.27(@types/react@19.3.3)(react@19.3.1)
-      assistant-cloud: 0.2.13
-      assistant-stream: 0.3.59
+      assistant-cloud: 0.2.13(ai@7.1.1(zod@4.6.7))
+      assistant-stream: 0.3.59(ai@7.1.1(zod@4.6.7))
       nanoid: 6.0.2
     optionalDependencies:
       '@types/react': 19.3.3
@@ -2028,59 +2086,35 @@ snapshots:
       - ioredis
       - redis
 
-  '@assistant-ui/generative-ui@0.0.13(@assistant-ui/react@0.15.38(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@types/react@19.3.3)(react@19.3.1)(zod@4.6.7)':
+  '@assistant-ui/react-ai-sdk@1.4.25(@types/react@19.3.3)(ai@7.1.1(zod@4.6.7))(react@19.3.1)(zod@4.6.7)':
     dependencies:
-      '@types/json-schema': 7.0.15
-      assistant-stream: 0.3.59
-    optionalDependencies:
-      '@assistant-ui/react': 0.15.38(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@types/react': 19.3.3
+      '@assistant-ui/ai-sdk': 0.0.20(@types/react@19.3.3)(ai@7.1.1(zod@4.6.7))(react@19.3.1)(zod@4.6.7)
+      ai: 7.1.1(zod@4.6.7)
       react: 19.3.1
-      zod: 4.6.7
-    transitivePeerDependencies:
-      - ai
-      - ioredis
-      - redis
-
-  '@assistant-ui/react-ag-ui@0.1.13(@assistant-ui/react@0.15.38(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@assistant-ui/store@0.3.25(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1))(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1)(zod@4.6.7)':
-    dependencies:
-      '@ag-ui/client': 1.0.5(zod@4.6.7)
-      '@assistant-ui/core': 0.3.38(@assistant-ui/store@0.3.25(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1))(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1)
-      '@assistant-ui/generative-ui': 0.0.13(@assistant-ui/react@0.15.38(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@types/react@19.3.3)(react@19.3.1)(zod@4.6.7)
-      '@assistant-ui/store': 0.3.25(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1)
-      '@assistant-ui/tap': 0.9.27(@types/react@19.3.3)(react@19.3.1)
-      assistant-stream: 0.3.59
-      fast-json-patch: 3.1.2
-      react: 19.3.1
-      zod: 4.6.7
     optionalDependencies:
       '@types/react': 19.3.3
     transitivePeerDependencies:
-      - '@assistant-ui/react'
       - '@opentelemetry/api'
       - '@opentelemetry/exporter-trace-otlp-http'
       - '@opentelemetry/sdk-trace-base'
-      - ai
-      - generative-frame
       - ioredis
-      - react-native
       - redis
-      - vue
+      - zod
 
-  '@assistant-ui/react@0.15.38(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@assistant-ui/react@0.15.38(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(ai@7.1.1(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(use-sync-external-store@1.7.0(react@19.3.1))':
     dependencies:
-      '@assistant-ui/core': 0.3.38(@assistant-ui/store@0.3.25(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1))(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1)
+      '@assistant-ui/core': 0.3.38(@assistant-ui/store@0.3.25(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1))(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(ai@7.1.1(zod@4.6.7))(react@19.3.1)
       '@assistant-ui/store': 0.3.25(@assistant-ui/tap@0.9.27(@types/react@19.3.3)(react@19.3.1))(@types/react@19.3.3)(react@19.3.1)
       '@assistant-ui/tap': 0.9.27(@types/react@19.3.3)(react@19.3.1)
-      assistant-cloud: 0.2.13
-      assistant-stream: 0.3.59
+      assistant-cloud: 0.2.13(ai@7.1.1(zod@4.6.7))
+      assistant-stream: 0.3.59(ai@7.1.1(zod@4.6.7))
       radix-ui: 1.8.3(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
       react-textarea-autosize: 8.5.9(@types/react@19.3.3)(react@19.3.1)
       safe-content-frame: 0.0.34
       zod: 4.6.7
-      zustand: 5.1.0(@types/react@19.3.3)(react@19.3.1)
+      zustand: 5.1.0(@types/react@19.3.3)(react@19.3.1)(use-sync-external-store@1.7.0(react@19.3.1))
     optionalDependencies:
       '@types/react': 19.3.3
       '@types/react-dom': 19.3.0(@types/react@19.3.3)
@@ -2220,8 +2254,6 @@ snapshots:
       '@babel/helper-string-parser': 7.29.17
       '@babel/helper-validator-identifier': 7.29.17
 
-  '@bufbuild/protobuf@2.17.0': {}
-
   '@esbuild/aix-ppc64@0.25.12':
     optional: true
 
@@ -2335,8 +2367,6 @@ snapshots:
     dependencies:
       '@jridgewell/resolve-uri': 3.1.3
       '@jridgewell/sourcemap-codec': 1.6.0
-
-  '@protobuf-ts/protoc@2.11.1': {}
 
   '@radix-ui/react-accessible-icon@1.2.2(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
@@ -3221,9 +3251,9 @@ snapshots:
 
   '@types/unist@3.0.3': {}
 
-  '@types/uuid@10.0.0': {}
-
   '@ungap/structured-clone@1.4.0': {}
+
+  '@vercel/oidc@3.2.0': {}
 
   '@vitejs/plugin-react@4.7.0(vite@6.4.6)':
     dependencies:
@@ -3237,19 +3267,32 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  assistant-cloud@0.2.13:
+  '@workflow/serde@4.1.0': {}
+
+  ai@7.1.1(zod@4.6.7):
     dependencies:
-      assistant-stream: 0.3.59
+      '@ai-sdk/gateway': 4.0.163(zod@4.6.7)
+      '@ai-sdk/provider': 4.0.40
+      '@ai-sdk/provider-utils': 5.0.88(zod@4.6.7)
+      zod: 4.6.7
+
+  assistant-cloud@0.2.13(ai@7.1.1(zod@4.6.7)):
+    dependencies:
+      assistant-stream: 0.3.59(ai@7.1.1(zod@4.6.7))
+    optionalDependencies:
+      ai: 7.1.1(zod@4.6.7)
     transitivePeerDependencies:
       - ioredis
       - redis
 
-  assistant-stream@0.3.59:
+  assistant-stream@0.3.59(ai@7.1.1(zod@4.6.7)):
     dependencies:
       '@standard-schema/spec': 1.1.0
       '@types/json-schema': 7.0.15
       nanoid: 6.0.2
       secure-json-parse: 4.1.1
+    optionalDependencies:
+      ai: 7.1.1(zod@4.6.7)
 
   bail@2.0.2: {}
 
@@ -3277,9 +3320,13 @@ snapshots:
 
   comma-separated-tokens@2.0.3: {}
 
-  compare-versions@6.1.1: {}
-
   convert-source-map@2.0.0: {}
+
+  cross-spawn@7.1.2:
+    dependencies:
+      path-key: 3.1.1
+      shebang-command: 2.0.0
+      which: 2.0.2
 
   csstype@3.2.4: {}
 
@@ -3336,9 +3383,9 @@ snapshots:
 
   estree-util-is-identifier-name@3.0.0: {}
 
-  extend@3.0.2: {}
+  eventsource-parser@3.1.1: {}
 
-  fast-json-patch@3.1.2: {}
+  extend@3.0.2: {}
 
   fdir@6.5.0(picomatch@4.0.7):
     optionalDependencies:
@@ -3392,9 +3439,13 @@ snapshots:
 
   is-plain-obj@4.1.0: {}
 
+  isexe@2.0.0: {}
+
   js-tokens@4.0.0: {}
 
   jsesc@3.1.0: {}
+
+  json-schema@0.4.0: {}
 
   json5@2.2.3: {}
 
@@ -3778,9 +3829,13 @@ snapshots:
       is-decimal: 2.0.1
       is-hexadecimal: 2.0.1
 
+  path-key@3.1.1: {}
+
   picocolors@1.1.1: {}
 
   picomatch@4.0.7: {}
+
+  pkce-challenge@5.0.2: {}
 
   postcss@8.5.34:
     dependencies:
@@ -3982,10 +4037,6 @@ snapshots:
       '@rollup/rollup-win32-x64-msvc': 4.70.0
       fsevents: 2.3.3
 
-  rxjs@7.8.1:
-    dependencies:
-      tslib: 2.9.1
-
   safe-content-frame@0.0.34: {}
 
   scheduler@0.28.0: {}
@@ -3993,6 +4044,12 @@ snapshots:
   secure-json-parse@4.1.1: {}
 
   semver@6.3.2: {}
+
+  shebang-command@2.0.0:
+    dependencies:
+      shebang-regex: 3.0.0
+
+  shebang-regex@3.0.0: {}
 
   source-map-js@1.3.0: {}
 
@@ -4006,6 +4063,14 @@ snapshots:
   style-to-object@2.0.2:
     dependencies:
       inline-style-parser: 0.2.9
+
+  swr@2.5.1(react@19.3.1):
+    dependencies:
+      dequal: 2.0.3
+      react: 19.3.1
+      use-sync-external-store: 1.7.0(react@19.3.1)
+
+  throttleit@2.1.0: {}
 
   tinyglobby@0.2.17:
     dependencies:
@@ -4053,8 +4118,6 @@ snapshots:
       unist-util-is: 6.0.1
       unist-util-visit-parents: 6.1.0
 
-  untruncate-json@0.0.1: {}
-
   update-browserslist-db@1.4.0(browserslist@4.29.6):
     dependencies:
       browserslist: 4.29.6
@@ -4095,7 +4158,9 @@ snapshots:
     optionalDependencies:
       '@types/react': 19.3.3
 
-  uuid@11.1.1: {}
+  use-sync-external-store@1.7.0(react@19.3.1):
+    dependencies:
+      react: 19.3.1
 
   vfile-message@4.0.4:
     dependencies:
@@ -4118,13 +4183,18 @@ snapshots:
     optionalDependencies:
       fsevents: 2.3.3
 
+  which@2.0.2:
+    dependencies:
+      isexe: 2.0.0
+
   yallist@3.1.1: {}
 
   zod@4.6.7: {}
 
-  zustand@5.1.0(@types/react@19.3.3)(react@19.3.1):
+  zustand@5.1.0(@types/react@19.3.3)(react@19.3.1)(use-sync-external-store@1.7.0(react@19.3.1)):
     optionalDependencies:
       '@types/react': 19.3.3
       react: 19.3.1
+      use-sync-external-store: 1.7.0(react@19.3.1)
 
   zwitch@2.0.4: {}

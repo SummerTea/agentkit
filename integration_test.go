@@ -16,7 +16,7 @@ import (
 	runtimetools "agentkit/tools/runtime"
 )
 
-// TestLiveLLMIntegration runs an end-to-end AG-UI SSE + Eino ADK + runtime tool-calling
+// TestLiveLLMIntegration runs an end-to-end AI SDK Data Stream v1 + Eino ADK + runtime tool-calling
 // integration test against a real OpenAI-compatible model endpoint when environment variables
 // AGENTKIT_TEST_BASE_URL, AGENTKIT_TEST_API_KEY, and AGENTKIT_TEST_MODEL are provided.
 func TestLiveLLMIntegration(t *testing.T) {
@@ -70,25 +70,24 @@ func TestLiveLLMIntegration(t *testing.T) {
 	defer ts.Close()
 
 	payload := map[string]any{
-		"threadId": "live-thread-1",
-		"runId":    "live-run-1",
+		"id": "live-thread-1",
 		"messages": []map[string]any{
 			{
-				"id":      "msg-u-1",
-				"role":    "user",
-				"content": "请调用 runtime_stats 工具，告诉我当前的 Go 版本和 goroutine 数量。",
+				"id":   "msg-u-1",
+				"role": "user",
+				"parts": []map[string]string{
+					{"type": "text", "text": "请调用 runtime_stats 工具，告诉我当前的 Go 版本和 goroutine 数量。"},
+				},
 			},
 		},
-		"context": []map[string]string{
-			{"description": "hostContext", "value": `{"env":"integration","service":"gatex"}`},
-		},
+		"pageContext": map[string]any{"env": "integration", "service": "gatex"},
 	}
 	raw, _ := json.Marshal(payload)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/_agent/api/agui", bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/_agent/api/chat", bytes.NewReader(raw))
 	if err != nil {
 		t.Fatalf("build request: %v", err)
 	}
@@ -98,7 +97,7 @@ func TestLiveLLMIntegration(t *testing.T) {
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("POST /_agent/api/agui failed: %v", err)
+		t.Fatalf("POST /_agent/api/chat failed: %v", err)
 	}
 	defer resp.Body.Close()
 
@@ -108,10 +107,13 @@ func TestLiveLLMIntegration(t *testing.T) {
 	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
 		t.Fatalf("expected text/event-stream, got %q", ct)
 	}
+	if proto := resp.Header.Get("x-vercel-ai-ui-message-stream"); proto != "v1" {
+		t.Fatalf("expected x-vercel-ai-ui-message-stream=v1, got %q", proto)
+	}
 
-	var eventTypes []string
+	var chunkTypes []string
 	var assistantText strings.Builder
-	var sawToolResult bool
+	var sawToolOutput, sawUsage, sawDone bool
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -120,42 +122,52 @@ func TestLiveLLMIntegration(t *testing.T) {
 		if !strings.HasPrefix(line, "data: ") {
 			continue
 		}
-		var ev map[string]any
-		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
-			t.Fatalf("invalid SSE JSON frame %q: %v", line, err)
+		rawFrame := strings.TrimPrefix(line, "data: ")
+		if rawFrame == "[DONE]" {
+			sawDone = true
+			continue
 		}
-		evType, _ := ev["type"].(string)
-		eventTypes = append(eventTypes, evType)
-		switch evType {
-		case "TEXT_MESSAGE_CONTENT":
-			if delta, ok := ev["delta"].(string); ok {
+		var ch map[string]any
+		if err := json.Unmarshal([]byte(rawFrame), &ch); err != nil {
+			t.Fatalf("invalid Data Stream JSON frame %q: %v", line, err)
+		}
+		chType, _ := ch["type"].(string)
+		chunkTypes = append(chunkTypes, chType)
+		switch chType {
+		case "text-delta":
+			if delta, ok := ch["delta"].(string); ok {
 				assistantText.WriteString(delta)
 			}
-		case "TOOL_CALL_RESULT":
-			sawToolResult = true
-		case "RUN_ERROR":
-			t.Fatalf("received RUN_ERROR from live run: %v", ev)
+		case "tool-output-available":
+			sawToolOutput = true
+		case "data-usage":
+			sawUsage = true
+		case "error":
+			t.Fatalf("received error chunk from live run: %v", ch)
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		t.Fatalf("SSE read error: %v", err)
 	}
 
-	t.Logf("Live SSE events count=%d types=%v", len(eventTypes), compactTypes(eventTypes))
+	t.Logf("Live Data Stream chunks count=%d types=%v", len(chunkTypes), compactTypes(chunkTypes))
 	t.Logf("Live assistant reply: %s", assistantText.String())
 	t.Logf("Audit trail: %v", auditActions)
 
-	if len(eventTypes) == 0 || eventTypes[0] != "RUN_STARTED" {
-		t.Fatalf("expected first event RUN_STARTED, got %v", eventTypes)
+	if len(chunkTypes) == 0 || chunkTypes[0] != "start" {
+		t.Fatalf("expected first chunk start, got %v", chunkTypes)
 	}
-	if eventTypes[len(eventTypes)-1] != "RUN_FINISHED" {
-		t.Fatalf("expected last event RUN_FINISHED, got %v", eventTypes)
+	if chunkTypes[len(chunkTypes)-1] != "finish" || !sawDone {
+		t.Fatalf("expected finish + [DONE], sawDone=%v types=%v", sawDone, chunkTypes)
 	}
-	if !sawToolResult {
-		t.Fatalf("expected live LLM to execute runtime_stats tool (TOOL_CALL_RESULT missing)")
+	if !sawToolOutput {
+		t.Fatal("expected live LLM to execute runtime_stats tool (tool-output-available missing)")
+	}
+	if !sawUsage {
+		t.Fatal("expected data-usage chunk")
 	}
 	if strings.TrimSpace(assistantText.String()) == "" {
-		t.Fatalf("expected non-empty assistant reply")
+		t.Fatal("expected non-empty assistant reply")
 	}
 
 	sess, ok, err := store.GetSession(context.Background(), "live-thread-1")

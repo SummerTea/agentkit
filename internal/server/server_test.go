@@ -97,9 +97,9 @@ func TestServerRateLimitAndSessionOwnership(t *testing.T) {
 
 	// 4. Rate limit: RateLimitPerMinute=1 -> 1st POST consumes quota (returns 503 because Engine is nil),
 	// 2nd POST within 1 minute returns 429 Too Many Requests.
-	body := `{"threadId":"t1","runId":"r1","messages":[{"id":"m1","role":"user","content":"hi"}]}`
+	body := `{"id":"t1","messages":[{"id":"m1","role":"user","parts":[{"type":"text","text":"hi"}]}]}`
 	rec1 := httptest.NewRecorder()
-	req1 := httptest.NewRequest(http.MethodPost, "/api/agui", strings.NewReader(body))
+	req1 := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(body))
 	req1.Header.Set("X-Actor", "alice")
 	h.ServeHTTP(rec1, req1)
 	if rec1.Code != http.StatusServiceUnavailable {
@@ -107,7 +107,7 @@ func TestServerRateLimitAndSessionOwnership(t *testing.T) {
 	}
 
 	rec2 := httptest.NewRecorder()
-	req2 := httptest.NewRequest(http.MethodPost, "/api/agui", strings.NewReader(body))
+	req2 := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(body))
 	req2.Header.Set("X-Actor", "alice")
 	h.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusTooManyRequests {

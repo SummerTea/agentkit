@@ -1,3 +1,5 @@
+import type { UIMessage } from "ai";
+
 export interface ToolSummary {
   name: string;
   description: string;
@@ -58,41 +60,6 @@ export interface CompactResponse {
   beforeTokens: number;
   afterTokens: number;
   session: SessionSummary;
-}
-
-export interface ToolCallItem {
-  id: string;
-  name: string;
-  argsText: string;
-  result?: string;
-  status: "running" | "complete" | "error";
-}
-
-export interface ChatMessage {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  toolCalls?: ToolCallItem[];
-  interrupted?: boolean;
-  createdAt?: string;
-}
-
-export interface AgUiEvent {
-  type: string;
-  threadId?: string;
-  runId?: string;
-  messageId?: string;
-  role?: string;
-  delta?: string;
-  toolCallId?: string;
-  toolCallName?: string;
-  parentMessageId?: string;
-  content?: string;
-  message?: string;
-  code?: string;
-  usage?: ContextUsage;
-  name?: string;
-  value?: Record<string, unknown>;
 }
 
 function authHeaders(token: string | null): Record<string, string> {
@@ -176,158 +143,67 @@ export async function deleteSessionById(id: string, token: string | null): Promi
   }
 }
 
-export function hydrateStoredMessages(stored: StoredMessage[] = []): ChatMessage[] {
-  const out: ChatMessage[] = [];
-  let pendingTools: ToolCallItem[] = [];
+function tryParseJSON(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Converts persisted backend messages into AI SDK UIMessage[] so useChat + assistant-ui
+ * render restored conversation history and tool outputs seamlessly.
+ */
+export function hydrateToUIMessages(stored: StoredMessage[] = []): UIMessage[] {
+  const out: UIMessage[] = [];
+  let pendingParts: UIMessage["parts"] = [];
 
   for (const m of stored) {
     if (m.role === "user") {
-      if (pendingTools.length > 0) {
+      if (pendingParts.length > 0) {
         out.push({
           id: `hist-asst-${m.id}`,
           role: "assistant",
-          content: "",
-          toolCalls: pendingTools,
+          parts: pendingParts,
         });
-        pendingTools = [];
+        pendingParts = [];
       }
       out.push({
         id: m.id || `u-${out.length}`,
         role: "user",
-        content: m.content,
-        createdAt: m.createdAt,
+        parts: [{ type: "text", text: m.content }],
       });
     } else if (m.role === "tool") {
-      pendingTools.push({
-        id: m.toolCallId || m.id || `tc-${pendingTools.length}`,
-        name: m.toolName || "tool",
-        argsText: "",
-        result: m.content,
-        status: "complete",
-      });
+      const toolPart = {
+        type: "dynamic-tool",
+        toolName: m.toolName || "tool",
+        toolCallId: m.toolCallId || m.id || `tc-${pendingParts.length}`,
+        state: "output-available",
+        input: {},
+        output: tryParseJSON(m.content),
+      } as unknown as UIMessage["parts"][number];
+      pendingParts.push(toolPart);
     } else if (m.role === "assistant") {
+      const parts: UIMessage["parts"] = [...pendingParts];
+      if (m.content) {
+        parts.push({ type: "text", text: m.content });
+      }
       out.push({
         id: m.id || `a-${out.length}`,
         role: "assistant",
-        content: m.content,
-        toolCalls: pendingTools.length > 0 ? pendingTools : undefined,
-        createdAt: m.createdAt,
+        parts,
       });
-      pendingTools = [];
+      pendingParts = [];
     }
   }
 
-  if (pendingTools.length > 0) {
+  if (pendingParts.length > 0) {
     out.push({
-      id: `hist-tools-tail`,
+      id: "hist-tools-tail",
       role: "assistant",
-      content: "",
-      toolCalls: pendingTools,
+      parts: pendingParts,
     });
   }
   return out;
-}
-
-export interface StreamRunParams {
-  threadId: string;
-  runId: string;
-  messages: ChatMessage[];
-  token: string | null;
-  hostContext: Record<string, unknown>;
-  signal: AbortSignal;
-  onEvent: (ev: AgUiEvent) => void;
-}
-
-export async function streamAgUiRun({
-  threadId,
-  runId,
-  messages,
-  token,
-  hostContext,
-  signal,
-  onEvent,
-}: StreamRunParams): Promise<void> {
-  const wireMessages = messages.map((m) => ({
-    id: m.id,
-    role: m.role,
-    content: m.content,
-  }));
-
-  const hasCtx = Object.keys(hostContext).length > 0;
-  const payload = {
-    threadId,
-    runId,
-    messages: wireMessages,
-    context: hasCtx
-      ? [{ description: "hostContext", value: JSON.stringify(hostContext) }]
-      : [],
-    forwardedProps: hasCtx ? { pageContext: hostContext } : {},
-  };
-
-  const res = await fetch("./api/agui", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: {
-      ...authHeaders(token),
-      "Content-Type": "application/json",
-      Accept: "text/event-stream",
-    },
-    body: JSON.stringify(payload),
-    signal,
-  });
-
-  if (!res.ok) {
-    let errText = `HTTP ${res.status}`;
-    try {
-      const data = await res.json();
-      if (data?.error) {
-        errText = `${data.error} (${res.status})`;
-      }
-    } catch {
-      // ignore non-JSON error
-    }
-    throw new Error(errText);
-  }
-
-  if (!res.body) {
-    throw new Error("Empty SSE response stream");
-  }
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) {
-        break;
-      }
-      buffer += decoder.decode(value, { stream: true });
-
-      const frames = buffer.split(/\r?\n\r?\n/);
-      buffer = frames.pop() ?? "";
-
-      for (const frame of frames) {
-        const lines = frame.split(/\r?\n/);
-        for (const line of lines) {
-          if (!line.startsWith("data:")) {
-            continue;
-          }
-          const raw = line.slice(5).trim();
-          if (!raw) {
-            continue;
-          }
-          try {
-            const ev = JSON.parse(raw) as AgUiEvent;
-            onEvent(ev);
-          } catch {
-            // Skip malformed frame
-          }
-        }
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
 }

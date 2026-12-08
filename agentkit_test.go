@@ -55,9 +55,9 @@ func TestFailClosedAuthentication(t *testing.T) {
 		t.Fatalf("newWithEngine failed: %v", err)
 	}
 
-	reqBody := `{"threadId":"t1","runId":"r1","messages":[{"id":"m1","role":"user","content":"hi"}]}`
+	reqBody := `{"id":"t1","messages":[{"id":"m1","role":"user","parts":[{"type":"text","text":"hi"}]}]}`
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/agui", strings.NewReader(reqBody))
+	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(reqBody))
 	aNil.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("nil ActorResolver: expected 401, got %d (%s)", rec.Code, rec.Body.String())
@@ -83,13 +83,13 @@ func TestFailClosedAuthentication(t *testing.T) {
 	}
 
 	recBad := httptest.NewRecorder()
-	aAuth.Handler().ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/api/agui", strings.NewReader(reqBody)))
+	aAuth.Handler().ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(reqBody)))
 	if recBad.Code != http.StatusUnauthorized {
 		t.Fatalf("invalid token: expected 401, got %d", recBad.Code)
 	}
 
 	recGood := httptest.NewRecorder()
-	reqGood := httptest.NewRequest(http.MethodPost, "/api/agui", strings.NewReader(reqBody))
+	reqGood := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(reqBody))
 	reqGood.Header.Set("Authorization", "Bearer good-token")
 	aAuth.Handler().ServeHTTP(recGood, reqGood)
 	if recGood.Code != http.StatusOK {
@@ -104,8 +104,11 @@ func TestFailClosedAuthentication(t *testing.T) {
 	if xb := recGood.Header().Get("X-Accel-Buffering"); xb != "no" {
 		t.Fatalf("expected X-Accel-Buffering no, got %q", xb)
 	}
-	if !strings.Contains(recGood.Body.String(), `"type":"RUN_FINISHED"`) {
-		t.Fatalf("expected RUN_FINISHED in SSE body, got %q", recGood.Body.String())
+	if proto := recGood.Header().Get("x-vercel-ai-ui-message-stream"); proto != "v1" {
+		t.Fatalf("expected x-vercel-ai-ui-message-stream v1, got %q", proto)
+	}
+	if !strings.Contains(recGood.Body.String(), `"type":"finish"`) || !strings.Contains(recGood.Body.String(), "data: [DONE]") {
+		t.Fatalf("expected finish + [DONE] in Data Stream body, got %q", recGood.Body.String())
 	}
 }
 
@@ -223,15 +226,14 @@ func TestMultiInstanceIsolationAndPageContext(t *testing.T) {
 
 	// 2. Auth isolation (ops-key must not access /_data)
 	body := map[string]any{
-		"threadId": "t-shared",
-		"runId":    "r-1",
-		"messages": []map[string]any{{"id": "m1", "role": "user", "content": "status?"}},
-		"context":  []map[string]string{{"description": "hostContext", "value": `{"tenant":"acme-prod"}`}},
+		"id":          "t-shared",
+		"messages":    []map[string]any{{"id": "m1", "role": "user", "parts": []map[string]string{{"type": "text", "text": "status?"}}}},
+		"pageContext": map[string]any{"tenant": "acme-prod"},
 	}
 	raw, _ := json.Marshal(body)
 
 	recCross := httptest.NewRecorder()
-	reqCross := httptest.NewRequest(http.MethodPost, "/_data/api/agui", bytes.NewReader(raw))
+	reqCross := httptest.NewRequest(http.MethodPost, "/_data/api/chat", bytes.NewReader(raw))
 	reqCross.Header.Set("Authorization", "Bearer ops-key")
 	mux.ServeHTTP(recCross, reqCross)
 	if recCross.Code != http.StatusUnauthorized {
@@ -240,7 +242,7 @@ func TestMultiInstanceIsolationAndPageContext(t *testing.T) {
 
 	// 3. PageContext flows into PromptProvider on opsAgent
 	recOps := httptest.NewRecorder()
-	reqOps := httptest.NewRequest(http.MethodPost, "/_ops/api/agui", bytes.NewReader(raw))
+	reqOps := httptest.NewRequest(http.MethodPost, "/_ops/api/chat", bytes.NewReader(raw))
 	reqOps.Header.Set("Authorization", "Bearer ops-key")
 	mux.ServeHTTP(recOps, reqOps)
 	if recOps.Code != http.StatusOK {

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"agentkit/internal/agui"
+	"agentkit/internal/datastream"
 
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/adk"
@@ -43,8 +44,7 @@ type RunRequest struct {
 	Description     string
 	SystemPrompt    string
 	ThreadID        string
-	RunID           string
-	Messages        []agui.InputMessage
+	Messages        []datastream.UIMessage
 	Tools           []ToolSpec
 	Guardrails      GuardrailOptions
 	CheckpointStore CheckpointStore
@@ -59,7 +59,7 @@ type RecordedMessage struct {
 	ToolName   string
 }
 
-// RunResult summarizes the messages produced during a run for persistence.
+// RunResult summarizes the messages and token usage produced during a run.
 type RunResult struct {
 	Produced         []RecordedMessage
 	PromptTokens     int
@@ -67,7 +67,7 @@ type RunResult struct {
 	TotalTokens      int
 }
 
-// Engine encapsulates Eino ADK execution and AG-UI event translation.
+// Engine encapsulates Eino ADK execution and AI SDK UI Message Stream v1 translation.
 type Engine struct {
 	chatModel model.ToolCallingChatModel
 }
@@ -102,7 +102,7 @@ func NewWithModel(cm model.ToolCallingChatModel) *Engine {
 	return &Engine{chatModel: cm}
 }
 
-// NewChatAgent constructs an Eino ADK ChatModelAgent and Runner (helper kept for internal tests).
+// NewChatAgent constructs an Eino ADK ChatModelAgent and Runner.
 func NewChatAgent(ctx context.Context, name, description, instruction string, cm model.ToolCallingChatModel, tools []tool.BaseTool, maxIterations int, cpStore CheckpointStore) (*adk.Runner, error) {
 	if maxIterations <= 0 {
 		maxIterations = 8
@@ -158,18 +158,10 @@ func (e *Engine) Summarize(ctx context.Context, transcript string) (string, erro
 	return strings.TrimSpace(resp.Content), nil
 }
 
-// RunStream executes the Eino ADK Runner and emits AG-UI events in real time via emit.
-func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(agui.Event) error) (*RunResult, error) {
+// RunStream executes the Eino ADK Runner and emits AI SDK UI Message Stream v1 chunks via emit.
+func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(datastream.Chunk) error) (*RunResult, error) {
 	if e.chatModel == nil {
 		return nil, errors.New("engine: chat model is not configured")
-	}
-	threadID := req.ThreadID
-	if threadID == "" {
-		threadID = "thread_" + uuid.NewString()
-	}
-	runID := req.RunID
-	if runID == "" {
-		runID = "run_" + uuid.NewString()
 	}
 
 	var stepBudget atomic.Int64
@@ -178,8 +170,6 @@ func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(agui.E
 		einoTools = append(einoTools, newGuardedTool(ts, req.Guardrails, &stepBudget))
 	}
 
-	// Eino MaxIterations counts model+tool iterations; allow MaxSteps+2 so tool-step budget
-	// or final answer after MaxSteps tool calls has room, while still hard-capping runaway loops.
 	maxIter := req.Guardrails.MaxSteps + 2
 	if req.Guardrails.MaxSteps <= 0 {
 		maxIter = 10
@@ -204,16 +194,17 @@ func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(agui.E
 		return nil, errors.New("engine: at least one input message is required")
 	}
 
-	if err := emit(agui.RunStartedEvent{
-		Type:     agui.EventRunStarted,
-		ThreadID: threadID,
-		RunID:    runID,
+	assistantMsgID := "msg_" + uuid.NewString()
+	if err := emit(datastream.StartChunk{
+		Type:      "start",
+		MessageID: assistantMsgID,
 	}); err != nil {
 		return nil, err
 	}
 
 	result := &RunResult{}
 	iter := runner.Run(ctx, inputMsgs)
+	stepOpen := false
 
 	for {
 		ev, ok := iter.Next()
@@ -224,10 +215,12 @@ func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(agui.E
 			continue
 		}
 		if ev.Err != nil {
-			_ = emit(agui.RunErrorEvent{
-				Type:    agui.EventRunError,
-				Message: ev.Err.Error(),
-				Code:    errorCodeFor(ev.Err),
+			if stepOpen {
+				_ = emit(datastream.FinishStepChunk{Type: "finish-step"})
+			}
+			_ = emit(datastream.ErrorChunk{
+				Type:      "error",
+				ErrorText: formatErrorText(ev.Err),
 			})
 			return result, ev.Err
 		}
@@ -235,33 +228,52 @@ func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(agui.E
 			continue
 		}
 
-		if err := handleMessageVariant(ev.Output.MessageOutput, req.Guardrails.Redact, emit, result); err != nil {
-			_ = emit(agui.RunErrorEvent{
-				Type:    agui.EventRunError,
-				Message: err.Error(),
-				Code:    errorCodeFor(err),
+		mv := ev.Output.MessageOutput
+		if mv.Role != schema.Tool {
+			if stepOpen {
+				if err := emit(datastream.FinishStepChunk{Type: "finish-step"}); err != nil {
+					return result, err
+				}
+			}
+			if err := emit(datastream.StartStepChunk{Type: "start-step"}); err != nil {
+				return result, err
+			}
+			stepOpen = true
+		}
+
+		if err := handleMessageVariant(mv, req.Guardrails.Redact, emit, result); err != nil {
+			if stepOpen {
+				_ = emit(datastream.FinishStepChunk{Type: "finish-step"})
+			}
+			_ = emit(datastream.ErrorChunk{
+				Type:      "error",
+				ErrorText: formatErrorText(err),
 			})
 			return result, err
 		}
 	}
 
-	if err := emit(agui.RunFinishedEvent{
-		Type:     agui.EventRunFinished,
-		ThreadID: threadID,
-		RunID:    runID,
+	if stepOpen {
+		if err := emit(datastream.FinishStepChunk{Type: "finish-step"}); err != nil {
+			return result, err
+		}
+	}
+
+	if err := emit(datastream.FinishChunk{
+		Type:         "finish",
+		FinishReason: "stop",
 	}); err != nil {
 		return result, err
 	}
 	return result, nil
 }
 
-func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, emit func(agui.Event) error, result *RunResult) error {
+func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, emit func(datastream.Chunk) error, result *RunResult) error {
 	if mv == nil {
 		return nil
 	}
 
-	// Tool result message (always materialized, already redacted & truncated by guardedTool,
-	// with a second redaction pass as defense-in-depth).
+	// Tool result message -> tool-output-available
 	if mv.Role == schema.Tool {
 		msg, err := mv.GetMessage()
 		if err != nil {
@@ -274,22 +286,26 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 		if redact != nil {
 			content = redact(content)
 		}
-		msgID := "msg_" + uuid.NewString()
 		toolCallID := msg.ToolCallID
 		if toolCallID == "" {
 			toolCallID = "call_" + uuid.NewString()
 		}
-		if err := emit(agui.ToolCallResultEvent{
-			Type:       agui.EventToolCallResult,
-			MessageID:  msgID,
+
+		var parsedOutput any = content
+		var jsonVal any
+		if err := json.Unmarshal([]byte(content), &jsonVal); err == nil {
+			parsedOutput = jsonVal
+		}
+
+		if err := emit(datastream.ToolOutputAvailableChunk{
+			Type:       "tool-output-available",
 			ToolCallID: toolCallID,
-			Content:    content,
-			Role:       "tool",
+			Output:     parsedOutput,
 		}); err != nil {
 			return err
 		}
 		result.Produced = append(result.Produced, RecordedMessage{
-			ID:         msgID,
+			ID:         "msg_" + uuid.NewString(),
 			Role:       "tool",
 			Content:    content,
 			ToolCallID: toolCallID,
@@ -299,7 +315,7 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 	}
 
 	// Assistant message (streaming or non-streaming).
-	msgID := "msg_" + uuid.NewString()
+	textPartID := "txt_" + uuid.NewString()
 	var textBuf strings.Builder
 	textStarted := false
 
@@ -307,6 +323,7 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 		id      string
 		name    string
 		started bool
+		argsBuf strings.Builder
 	}
 	toolCallsByKey := make(map[string]*activeToolCall)
 	var toolCallOrder []string
@@ -314,9 +331,9 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 	closeText := func() error {
 		if textStarted {
 			textStarted = false
-			return emit(agui.TextMessageEndEvent{
-				Type:      agui.EventTextMessageEnd,
-				MessageID: msgID,
+			return emit(datastream.TextEndChunk{
+				Type: "text-end",
+				ID:   textPartID,
 			})
 		}
 		return nil
@@ -338,22 +355,22 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 				result.TotalTokens = u.TotalTokens
 			}
 		}
+
 		if chunk.Content != "" {
 			if !textStarted {
 				textStarted = true
-				if err := emit(agui.TextMessageStartEvent{
-					Type:      agui.EventTextMessageStart,
-					MessageID: msgID,
-					Role:      "assistant",
+				if err := emit(datastream.TextStartChunk{
+					Type: "text-start",
+					ID:   textPartID,
 				}); err != nil {
 					return err
 				}
 			}
 			textBuf.WriteString(chunk.Content)
-			if err := emit(agui.TextMessageContentEvent{
-				Type:      agui.EventTextMessageContent,
-				MessageID: msgID,
-				Delta:     chunk.Content,
+			if err := emit(datastream.TextDeltaChunk{
+				Type:  "text-delta",
+				ID:    textPartID,
+				Delta: chunk.Content,
 			}); err != nil {
 				return err
 			}
@@ -383,20 +400,20 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 					return err
 				}
 				active.started = true
-				if err := emit(agui.ToolCallStartEvent{
-					Type:            agui.EventToolCallStart,
-					ToolCallID:      active.id,
-					ToolCallName:    active.name,
-					ParentMessageID: msgID,
+				if err := emit(datastream.ToolInputStartChunk{
+					Type:       "tool-input-start",
+					ToolCallID: active.id,
+					ToolName:   active.name,
 				}); err != nil {
 					return err
 				}
 			}
 			if tc.Function.Arguments != "" && active.started {
-				if err := emit(agui.ToolCallArgsEvent{
-					Type:       agui.EventToolCallArgs,
-					ToolCallID: active.id,
-					Delta:      tc.Function.Arguments,
+				active.argsBuf.WriteString(tc.Function.Arguments)
+				if err := emit(datastream.ToolInputDeltaChunk{
+					Type:           "tool-input-delta",
+					ToolCallID:     active.id,
+					InputTextDelta: tc.Function.Arguments,
 				}); err != nil {
 					return err
 				}
@@ -415,7 +432,7 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 			if err != nil {
 				if textBuf.Len() > 0 {
 					result.Produced = append(result.Produced, RecordedMessage{
-						ID:      msgID,
+						ID:      "msg_" + uuid.NewString(),
 						Role:    "assistant",
 						Content: textBuf.String(),
 					})
@@ -438,9 +455,21 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 	for _, key := range toolCallOrder {
 		active := toolCallsByKey[key]
 		if active.started {
-			if err := emit(agui.ToolCallEndEvent{
-				Type:       agui.EventToolCallEnd,
+			rawArgs := strings.TrimSpace(active.argsBuf.String())
+			var parsedInput any = map[string]any{}
+			if rawArgs != "" {
+				var v any
+				if err := json.Unmarshal([]byte(rawArgs), &v); err == nil {
+					parsedInput = v
+				} else {
+					parsedInput = map[string]any{"raw": rawArgs}
+				}
+			}
+			if err := emit(datastream.ToolInputAvailableChunk{
+				Type:       "tool-input-available",
 				ToolCallID: active.id,
+				ToolName:   active.name,
+				Input:      parsedInput,
 			}); err != nil {
 				return err
 			}
@@ -449,7 +478,7 @@ func handleMessageVariant(mv *adk.MessageVariant, redact func(string) string, em
 
 	if textBuf.Len() > 0 {
 		result.Produced = append(result.Produced, RecordedMessage{
-			ID:      msgID,
+			ID:      "msg_" + uuid.NewString(),
 			Role:    "assistant",
 			Content: textBuf.String(),
 		})
@@ -467,49 +496,39 @@ func toolCallKey(tc schema.ToolCall, fallbackIdx int) string {
 	return fmt.Sprintf("pos:%d", fallbackIdx)
 }
 
-func toSchemaMessages(in []agui.InputMessage) []*schema.Message {
+func toSchemaMessages(in []datastream.UIMessage) []*schema.Message {
 	out := make([]*schema.Message, 0, len(in))
 	for _, m := range in {
 		content := m.TextContent()
 		switch strings.ToLower(m.Role) {
 		case "system", "developer":
-			// System prompts are controlled server-side by PromptProvider.
 			continue
 		case "user":
 			out = append(out, schema.UserMessage(content))
 		case "assistant":
-			msg := schema.AssistantMessage(content, nil)
-			for _, tc := range m.ToolCalls {
-				msg.ToolCalls = append(msg.ToolCalls, schema.ToolCall{
-					ID:   tc.ID,
-					Type: tc.Type,
-					Function: schema.FunctionCall{
-						Name:      tc.Function.Name,
-						Arguments: tc.Function.Arguments,
-					},
-				})
+			if content != "" {
+				out = append(out, schema.AssistantMessage(content, nil))
 			}
-			out = append(out, msg)
 		case "tool":
-			out = append(out, schema.ToolMessage(content, m.ToolCallID))
+			out = append(out, schema.ToolMessage(content, m.ID))
 		}
 	}
 	return out
 }
 
-func errorCodeFor(err error) string {
+func formatErrorText(err error) string {
 	switch {
 	case errors.Is(err, ErrMaxStepsExceeded):
-		return "MAX_STEPS_EXCEEDED"
+		return "[MAX_STEPS_EXCEEDED] " + err.Error()
 	case errors.Is(err, ErrToolConfirmationRequired):
-		return "CONFIRMATION_REQUIRED"
+		return "[CONFIRMATION_REQUIRED] " + err.Error()
 	case errors.Is(err, ErrToolReadOnlyViolation):
-		return "READ_ONLY_VIOLATION"
+		return "[READ_ONLY_VIOLATION] " + err.Error()
 	case errors.Is(err, context.DeadlineExceeded):
-		return "TIMEOUT"
+		return "[TIMEOUT] " + err.Error()
 	case errors.Is(err, context.Canceled):
-		return "CANCELED"
+		return "[CANCELED] " + err.Error()
 	default:
-		return "RUN_ERROR"
+		return err.Error()
 	}
 }

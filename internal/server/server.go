@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"agentkit/internal/agui"
+	"agentkit/internal/datastream"
 	"agentkit/internal/engine"
 )
 
@@ -40,13 +40,13 @@ type SessionMessage struct {
 
 // SessionSummary mirrors agentkit.Session.
 type SessionSummary struct {
-	ID           string             `json:"id"`
-	ActorID      string             `json:"actorId"`
-	Title        string             `json:"title,omitempty"`
-	CreatedAt    time.Time          `json:"createdAt"`
-	UpdatedAt    time.Time          `json:"updatedAt"`
-	Messages     []SessionMessage   `json:"messages,omitempty"`
-	ContextUsage *agui.ContextUsage `json:"contextUsage,omitempty"`
+	ID           string                   `json:"id"`
+	ActorID      string                   `json:"actorId"`
+	Title        string                   `json:"title,omitempty"`
+	CreatedAt    time.Time                `json:"createdAt"`
+	UpdatedAt    time.Time                `json:"updatedAt"`
+	Messages     []SessionMessage         `json:"messages,omitempty"`
+	ContextUsage *datastream.ContextUsage `json:"contextUsage,omitempty"`
 }
 
 // ToolSummary describes a registered tool for UI inspection.
@@ -92,19 +92,19 @@ type Dependencies struct {
 	MaxContextTokens          int
 	AutoCompactThreshold      float64
 
-	CountTokens     func(text string) int
-	ResolveActor    func(ctx context.Context, r *http.Request) (ActorInfo, error)
-	BuildPrompt     func(ctx context.Context, actor ActorInfo, pageCtx map[string]any) (string, error)
-	GetTools        func() []engine.ToolSpec
-	GetSkills       func() []SkillSummary
-	Guardrails      func(actor ActorInfo, sessionID, runID string) engine.GuardrailOptions
-	Checkpoint      engine.CheckpointStore
-	GetSession      func(ctx context.Context, sessionID string) (*SessionSummary, bool, error)
-	AppendSession   func(ctx context.Context, sessionID, actorID string, msgs ...SessionMessage) error
-	ReplaceSession  func(ctx context.Context, sessionID, actorID string, msgs ...SessionMessage) error
-	ListSessions    func(ctx context.Context, actorID string) ([]SessionSummary, error)
-	DeleteSession   func(ctx context.Context, sessionID, actorID string) error
-	Audit           func(ctx context.Context, sessionID, runID string, actor ActorInfo, action, toolName, status string, dur time.Duration, errMsg string)
+	CountTokens    func(text string) int
+	ResolveActor   func(ctx context.Context, r *http.Request) (ActorInfo, error)
+	BuildPrompt    func(ctx context.Context, actor ActorInfo, pageCtx map[string]any) (string, error)
+	GetTools       func() []engine.ToolSpec
+	GetSkills      func() []SkillSummary
+	Guardrails     func(actor ActorInfo, sessionID, runID string) engine.GuardrailOptions
+	Checkpoint     engine.CheckpointStore
+	GetSession     func(ctx context.Context, sessionID string) (*SessionSummary, bool, error)
+	AppendSession  func(ctx context.Context, sessionID, actorID string, msgs ...SessionMessage) error
+	ReplaceSession func(ctx context.Context, sessionID, actorID string, msgs ...SessionMessage) error
+	ListSessions   func(ctx context.Context, actorID string) ([]SessionSummary, error)
+	DeleteSession  func(ctx context.Context, sessionID, actorID string) error
+	Audit          func(ctx context.Context, sessionID, runID string, actor ActorInfo, action, toolName, status string, dur time.Duration, errMsg string)
 }
 
 type actorQuotaState struct {
@@ -156,8 +156,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case cleanPath == "/api/config" && r.Method == http.MethodGet:
 		h.handleConfig(w)
 		return
-	case cleanPath == "/api/agui" && r.Method == http.MethodPost:
-		h.handleAGUI(w, r)
+	case cleanPath == "/api/chat" && r.Method == http.MethodPost:
+		h.handleChat(w, r)
 		return
 	case cleanPath == "/api/sessions" && r.Method == http.MethodGet:
 		h.handleListSessions(w, r)
@@ -452,7 +452,7 @@ func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request, se
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	actor, ok := h.authenticate(w, r)
 	if !ok {
 		return
@@ -467,10 +467,10 @@ func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
-	r.Body = http.MaxBytesReader(w, r.Body, 4<<20) // 4 MiB max request body
-	var input agui.RunAgentInput
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+	var input datastream.ChatRequest
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid AG-UI request body"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid chat request body"})
 		return
 	}
 	if len(input.Messages) == 0 {
@@ -478,8 +478,7 @@ func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pageCtx := extractPageContext(input)
-	sysPrompt, err := h.deps.BuildPrompt(r.Context(), actor, pageCtx)
+	sysPrompt, err := h.deps.BuildPrompt(r.Context(), actor, input.PageContext)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to build system prompt"})
 		return
@@ -490,11 +489,14 @@ func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
 	start := time.Now()
-	h.audit(r.Context(), input.ThreadID, input.RunID, actor, "run.start", "", "ok", 0, "")
+	h.audit(r.Context(), input.ID, runID, actor, "run.start", "", "ok", 0, "")
 
-	sse := agui.NewSSEWriter(w)
-	guard := h.deps.Guardrails(actor, input.ThreadID, input.RunID)
+	sw := datastream.NewWriter(w)
+	defer func() { _ = sw.WriteDone() }()
+
+	guard := h.deps.Guardrails(actor, input.ID, runID)
 
 	// Automatic context compaction when estimated usage exceeds AutoCompactThreshold (default 85%).
 	runMessages := input.Messages
@@ -503,18 +505,16 @@ func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
 		if float64(est.TotalTokens)/float64(est.MaxContextTokens) >= h.deps.AutoCompactThreshold {
 			if compactedInput, beforeTok, afterTok, did := h.compactInputMessages(r.Context(), runMessages, guard.Redact); did {
 				runMessages = compactedInput
-				h.audit(r.Context(), input.ThreadID, input.RunID, actor, "session.auto_compact", "", "ok", 0, fmt.Sprintf("%d->%d", beforeTok, afterTok))
-				_ = sse.WriteEvent(agui.CustomEvent{
-					Type: agui.EventCustom,
-					Name: "CONTEXT_COMPACTED",
-					Value: map[string]any{
+				h.audit(r.Context(), input.ID, runID, actor, "session.auto_compact", "", "ok", 0, fmt.Sprintf("%d->%d", beforeTok, afterTok))
+				_ = sw.WriteChunk(datastream.DataChunk{
+					Type: "data-compacted",
+					Data: map[string]any{
 						"beforeTokens": beforeTok,
 						"afterTokens":  afterTok,
 						"auto":         true,
 					},
 				})
-				// Also persist compacted baseline to SessionStore if available.
-				if h.deps.ReplaceSession != nil && input.ThreadID != "" {
+				if h.deps.ReplaceSession != nil && input.ID != "" {
 					var toReplace []SessionMessage
 					for _, m := range runMessages[:len(runMessages)-1] {
 						toReplace = append(toReplace, SessionMessage{
@@ -525,7 +525,7 @@ func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
 						})
 					}
 					if len(toReplace) > 0 {
-						_ = h.deps.ReplaceSession(r.Context(), input.ThreadID, actor.ID, toReplace...)
+						_ = h.deps.ReplaceSession(r.Context(), input.ID, actor.ID, toReplace...)
 					}
 				}
 			}
@@ -538,20 +538,24 @@ func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
 		AgentName:       h.deps.AgentName,
 		Description:     h.deps.Description,
 		SystemPrompt:    sysPrompt,
-		ThreadID:        input.ThreadID,
-		RunID:           input.RunID,
+		ThreadID:        input.ID,
 		Messages:        runMessages,
 		Tools:           h.deps.GetTools(),
 		Guardrails:      guard,
 		CheckpointStore: h.deps.Checkpoint,
-	}, func(ev agui.Event) error {
-		// Enrich RUN_FINISHED with real or estimated ContextUsage before streaming to client.
-		if fin, ok := ev.(agui.RunFinishedEvent); ok {
+	}, func(ch datastream.Chunk) error {
+		// Emit real or estimated token usage right before the terminal `finish` chunk.
+		if fin, ok := ch.(datastream.FinishChunk); ok {
 			usage := h.computeRunUsage(sysPrompt, runMessages, res)
-			fin.Usage = &usage
-			return sse.WriteEvent(fin)
+			if err := sw.WriteChunk(datastream.DataChunk{
+				Type: "data-usage",
+				Data: usage,
+			}); err != nil {
+				return err
+			}
+			return sw.WriteChunk(fin)
 		}
-		return sse.WriteEvent(ev)
+		return sw.WriteChunk(ch)
 	})
 
 	if runErr != nil {
@@ -563,7 +567,7 @@ func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
 			errors.Is(runErr, engine.ErrToolReadOnlyViolation) {
 			status = "denied"
 		}
-		h.audit(r.Context(), input.ThreadID, input.RunID, actor, "run.error", "", status, time.Since(start), runErr.Error())
+		h.audit(r.Context(), input.ID, runID, actor, "run.error", "", status, time.Since(start), runErr.Error())
 		if errors.Is(runErr, context.Canceled) {
 			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
 			defer cancel()
@@ -572,12 +576,12 @@ func (h *Handler) handleAGUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.audit(r.Context(), input.ThreadID, input.RunID, actor, "run.finish", "", "ok", time.Since(start), "")
+	h.audit(r.Context(), input.ID, runID, actor, "run.finish", "", "ok", time.Since(start), "")
 	h.persistRunMessages(r.Context(), input, actor.ID, guard.Redact, res)
 }
 
-func (h *Handler) persistRunMessages(ctx context.Context, input agui.RunAgentInput, actorID string, redact func(string) string, res *engine.RunResult) {
-	if h.deps.AppendSession == nil || input.ThreadID == "" {
+func (h *Handler) persistRunMessages(ctx context.Context, input datastream.ChatRequest, actorID string, redact func(string) string, res *engine.RunResult) {
+	if h.deps.AppendSession == nil || input.ID == "" {
 		return
 	}
 	var toStore []SessionMessage
@@ -607,7 +611,7 @@ func (h *Handler) persistRunMessages(ctx context.Context, input agui.RunAgentInp
 		}
 	}
 	if len(toStore) > 0 {
-		_ = h.deps.AppendSession(ctx, input.ThreadID, actorID, toStore...)
+		_ = h.deps.AppendSession(ctx, input.ID, actorID, toStore...)
 	}
 }
 
@@ -625,13 +629,13 @@ func (h *Handler) countTokens(s string) int {
 	return (len(s) + 3) / 4
 }
 
-func (h *Handler) estimateStoredUsage(sysPrompt string, msgs []SessionMessage) agui.ContextUsage {
+func (h *Handler) estimateStoredUsage(sysPrompt string, msgs []SessionMessage) datastream.ContextUsage {
 	total := h.countTokens(sysPrompt)
 	for _, m := range msgs {
 		total += h.countTokens(m.Content) + 6
 	}
 	maxTok := h.maxContextTokens()
-	return agui.ContextUsage{
+	return datastream.ContextUsage{
 		TotalTokens:      total,
 		MaxContextTokens: maxTok,
 		Percent:          roundPct(total, maxTok),
@@ -639,13 +643,13 @@ func (h *Handler) estimateStoredUsage(sysPrompt string, msgs []SessionMessage) a
 	}
 }
 
-func (h *Handler) estimateInputUsage(sysPrompt string, msgs []agui.InputMessage) agui.ContextUsage {
+func (h *Handler) estimateInputUsage(sysPrompt string, msgs []datastream.UIMessage) datastream.ContextUsage {
 	total := h.countTokens(sysPrompt)
 	for _, m := range msgs {
 		total += h.countTokens(m.TextContent()) + 6
 	}
 	maxTok := h.maxContextTokens()
-	return agui.ContextUsage{
+	return datastream.ContextUsage{
 		TotalTokens:      total,
 		MaxContextTokens: maxTok,
 		Percent:          roundPct(total, maxTok),
@@ -653,10 +657,10 @@ func (h *Handler) estimateInputUsage(sysPrompt string, msgs []agui.InputMessage)
 	}
 }
 
-func (h *Handler) computeRunUsage(sysPrompt string, inputMsgs []agui.InputMessage, res *engine.RunResult) agui.ContextUsage {
+func (h *Handler) computeRunUsage(sysPrompt string, inputMsgs []datastream.UIMessage, res *engine.RunResult) datastream.ContextUsage {
 	maxTok := h.maxContextTokens()
 	if res != nil && res.TotalTokens > 0 {
-		return agui.ContextUsage{
+		return datastream.ContextUsage{
 			PromptTokens:     res.PromptTokens,
 			CompletionTokens: res.CompletionTokens,
 			TotalTokens:      res.TotalTokens,
@@ -674,7 +678,7 @@ func (h *Handler) computeRunUsage(sysPrompt string, inputMsgs []agui.InputMessag
 			total += h.countTokens(m.Content) + 6
 		}
 	}
-	return agui.ContextUsage{
+	return datastream.ContextUsage{
 		TotalTokens:      total,
 		MaxContextTokens: maxTok,
 		Percent:          roundPct(total, maxTok),
@@ -696,7 +700,6 @@ func (h *Handler) compactStoredMessages(ctx context.Context, msgs []SessionMessa
 		return msgs, false, nil
 	}
 
-	// Boundary-aware split: never split in the middle of a tool output block.
 	splitIdx := len(msgs) - keepTail
 	for splitIdx > 1 && strings.EqualFold(msgs[splitIdx].Role, "tool") {
 		splitIdx--
@@ -729,7 +732,7 @@ func (h *Handler) compactStoredMessages(ctx context.Context, msgs []SessionMessa
 	return out, true, nil
 }
 
-func (h *Handler) compactInputMessages(ctx context.Context, msgs []agui.InputMessage, redact func(string) string) ([]agui.InputMessage, int, int, bool) {
+func (h *Handler) compactInputMessages(ctx context.Context, msgs []datastream.UIMessage, redact func(string) string) ([]datastream.UIMessage, int, int, bool) {
 	const keepTail = 4
 	if len(msgs) <= keepTail {
 		return msgs, 0, 0, false
@@ -752,12 +755,12 @@ func (h *Handler) compactInputMessages(ctx context.Context, msgs []agui.InputMes
 		summary = redact(summary)
 	}
 
-	rawSummary, _ := json.Marshal("### 上下文已自动压缩摘要\n\n" + summary)
-	out := make([]agui.InputMessage, 0, len(recent)+1)
-	out = append(out, agui.InputMessage{
-		ID:      fmt.Sprintf("autocompact-%d", time.Now().UnixNano()),
-		Role:    "assistant",
-		Content: rawSummary,
+	text := "### 上下文已自动压缩摘要\n\n" + summary
+	out := make([]datastream.UIMessage, 0, len(recent)+1)
+	out = append(out, datastream.UIMessage{
+		ID:    fmt.Sprintf("autocompact-%d", time.Now().UnixNano()),
+		Role:  "assistant",
+		Parts: []datastream.UIMessagePart{{Type: "text", Text: text}},
 	})
 	out = append(out, recent...)
 	afterTok := h.estimateInputUsage("", out).TotalTokens
@@ -772,7 +775,6 @@ func (h *Handler) summarizeWithFallback(ctx context.Context, transcript string) 
 			return summary
 		}
 	}
-	// Deterministic fallback if LLM summarization is unavailable.
 	runes := []rune(strings.TrimSpace(transcript))
 	if len(runes) > 600 {
 		return string(runes[:600]) + "\n…（已按长度截断压缩）"
@@ -816,33 +818,6 @@ func (h *Handler) serveUI(w http.ResponseWriter, r *http.Request, cleanPath stri
 	r2 := r.Clone(r.Context())
 	r2.URL.Path = "/" + relPath
 	h.fileServer.ServeHTTP(w, r2)
-}
-
-func extractPageContext(input agui.RunAgentInput) map[string]any {
-	ctxMap := make(map[string]any)
-	for _, item := range input.Context {
-		if item.Description == "" || item.Value == "" {
-			continue
-		}
-		var parsed any
-		if err := json.Unmarshal([]byte(item.Value), &parsed); err == nil {
-			if m, ok := parsed.(map[string]any); ok && (item.Description == "hostContext" || item.Description == "pageContext") {
-				for k, v := range m {
-					ctxMap[k] = v
-				}
-				continue
-			}
-			ctxMap[item.Description] = parsed
-			continue
-		}
-		ctxMap[item.Description] = item.Value
-	}
-	if pc, ok := input.ForwardedProps["pageContext"].(map[string]any); ok {
-		for k, v := range pc {
-			ctxMap[k] = v
-		}
-	}
-	return ctxMap
 }
 
 func (h *Handler) audit(ctx context.Context, sessionID, runID string, actor ActorInfo, action, toolName, status string, dur time.Duration, errMsg string) {

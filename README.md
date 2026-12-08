@@ -1,8 +1,8 @@
 # agentkit
 
-Domain-agnostic, embeddable Go Web Agent SDK built on CloudWeGo Eino (`adk.ChatModelAgent`), AG-UI 1.0 SSE streaming, and an embedded `assistant-ui` React SPA (`//go:embed`).
+Domain-agnostic, embeddable Go Web Agent SDK built on CloudWeGo Eino (`adk.ChatModelAgent`), Vercel AI SDK UI Message Stream v1 (`x-vercel-ai-ui-message-stream: v1`), and an embedded `assistant-ui` (`@assistant-ui/react` + `@assistant-ui/react-ai-sdk`) React SPA (`//go:embed`).
 
-Think of it like `net/http/pprof`, but for operational and domain AI assistants: mount `agent.Handler()` on any Go HTTP server to get both an AG-UI SSE backend and an out-of-the-box Web UI with zero frontend build coupling.
+Think of it like `net/http/pprof`, but for operational and domain AI assistants: mount `agent.Handler()` on any Go HTTP server to get both a standard `POST /api/chat` Data Stream backend and an out-of-the-box Web UI with zero frontend build coupling.
 
 ## Highlights
 
@@ -11,7 +11,7 @@ Think of it like `net/http/pprof`, but for operational and domain AI assistants:
 - **3 Integration Modes**:
   1. **Standalone Web UI**: Open `/_agent/` directly (auto-redirects `/_agent` -> `/_agent/`, relative `./assets/...` and `./api/...` paths work behind any reverse proxy).
   2. **Same-Origin `iframe` + `postMessage` Bridge**: Push and refresh `authToken` (`Authorization: Bearer ...`), `theme` (`light`/`dark`), and `context` (`PageContext`) dynamically from Vue/React/HTML hosts, with strict origin checking.
-  3. **Headless API Mode**: Set `UI.DisableUI: true` to expose only AG-UI SSE and session REST APIs.
+  3. **Headless API Mode**: Set `UI.DisableUI: true` to expose only `POST /api/chat` (AI SDK UI Message Stream v1) and session REST APIs (`/api/sessions`, `/api/sessions/{id}`, `/api/sessions/{id}/compact`).
 - **Production Guardrails**: Fail-closed `ActorResolver`, per-actor concurrency & rate limits (`429`), `MaxSteps` loop cap, `ToolTimeout`, `DefaultRedactor()` before LLM & storage, UTF-8-safe `MaxToolOutputBytes` truncation, V1 fail-closed blocking for `RequireConfirm()` tools, `AuditHook`, and `CheckpointStore` reserved for Phase 2 human confirmation.
 - **Persistence**: `MemoryStore` (default) and pure `*sql.DB` `SQLStore` supporting **PostgreSQL** (`DialectPostgres`), **SQLite** (`DialectSQLite`), and **MySQL** (`DialectMySQL`).
 
@@ -106,7 +106,7 @@ make test
 AGENTKIT_TEST_PG_DSN="postgres://user:pass@127.0.0.1:5432/dbname?sslmode=disable" \
   go test -v -race -run TestSQLStorePostgresLive .
 
-# Run live LLM + AG-UI + tool-calling integration test
+# Run live LLM + Data Stream + tool-calling integration test
 AGENTKIT_TEST_BASE_URL="https://.../v1" \
 AGENTKIT_TEST_API_KEY="sk-..." \
 AGENTKIT_TEST_MODEL="model-name" \

@@ -1,0 +1,56 @@
+package datastream
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+)
+
+// Writer encodes AI SDK UI Message Stream v1 chunks as `data: <json>\n\n` SSE frames
+// and penetrates host middleware buffers via http.NewResponseController(w).Flush().
+type Writer struct {
+	w    http.ResponseWriter
+	rc   *http.ResponseController
+	done bool
+}
+
+// NewWriter sets mandatory SSE + AI SDK v1 protocol headers and returns a Writer.
+func NewWriter(w http.ResponseWriter) *Writer {
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	h.Set(HeaderStreamProtocol, HeaderStreamProtocolVersion)
+	w.WriteHeader(http.StatusOK)
+
+	rc := http.NewResponseController(w)
+	_ = rc.Flush()
+	return &Writer{w: w, rc: rc}
+}
+
+// WriteChunk marshals a Data Stream chunk to `data: {...}\n\n` and flushes immediately.
+func (s *Writer) WriteChunk(ch Chunk) error {
+	payload, err := json.Marshal(ch)
+	if err != nil {
+		return fmt.Errorf("datastream: marshal chunk: %w", err)
+	}
+	if _, err := fmt.Fprintf(s.w, "data: %s\n\n", payload); err != nil {
+		return err
+	}
+	_ = s.rc.Flush()
+	return nil
+}
+
+// WriteDone emits the terminal `data: [DONE]\n\n` sentinel frame once.
+func (s *Writer) WriteDone() error {
+	if s.done {
+		return nil
+	}
+	s.done = true
+	if _, err := fmt.Fprint(s.w, "data: [DONE]\n\n"); err != nil {
+		return err
+	}
+	_ = s.rc.Flush()
+	return nil
+}

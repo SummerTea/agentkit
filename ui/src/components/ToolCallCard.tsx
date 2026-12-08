@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { ToolCallItem } from "../api";
+import type { ToolCallMessagePartComponent } from "@assistant-ui/react";
 
 function formatJSON(raw: unknown): string {
   if (raw === undefined || raw === null) {
@@ -19,16 +19,22 @@ function formatJSON(raw: unknown): string {
   }
 }
 
-export function ToolCallCard({ item }: { item: ToolCallItem }) {
+export const ToolCallCard: ToolCallMessagePartComponent = ({
+  toolName,
+  argsText,
+  result,
+  status,
+  isError,
+}) => {
   const [open, setOpen] = useState(false);
 
-  const isRunning = item.status === "running";
-  const failed = item.status === "error";
+  const isRunning = status.type === "running";
+  const failed = Boolean(isError) || status.type === "incomplete";
   const statusLabel = isRunning ? "调用中…" : failed ? "失败" : "已完成";
   const statusClass = isRunning ? "is-running" : failed ? "is-error" : "is-done";
 
-  const hasArgs = Boolean(item.argsText && item.argsText.trim() !== "" && item.argsText.trim() !== "{}");
-  const hasResult = item.result !== undefined && item.result !== "";
+  const hasArgs = Boolean(argsText && argsText.trim() !== "" && argsText.trim() !== "{}");
+  const hasResult = result !== undefined && result !== "";
 
   return (
     <div className={`ak-tool-card ${statusClass}`}>
@@ -39,7 +45,7 @@ export function ToolCallCard({ item }: { item: ToolCallItem }) {
         aria-expanded={open}
       >
         <span className={`ak-tool-dot ${statusClass}`} />
-        <span className="ak-tool-name">{item.name}</span>
+        <span className="ak-tool-name">{toolName}</span>
         <span className="ak-tool-status">{statusLabel}</span>
         <span className="ak-tool-chevron">{open ? "▾" : "▸"}</span>
       </button>
@@ -49,13 +55,13 @@ export function ToolCallCard({ item }: { item: ToolCallItem }) {
           {hasArgs && (
             <div className="ak-tool-section">
               <div className="ak-tool-label">参数 (Arguments)</div>
-              <pre className="ak-tool-pre">{formatJSON(item.argsText)}</pre>
+              <pre className="ak-tool-pre">{formatJSON(argsText)}</pre>
             </div>
           )}
           {hasResult && (
             <div className="ak-tool-section">
               <div className="ak-tool-label">返回结果 (Result)</div>
-              <pre className="ak-tool-pre">{formatJSON(item.result)}</pre>
+              <pre className="ak-tool-pre">{formatJSON(result)}</pre>
             </div>
           )}
           {!hasArgs && !hasResult && (
@@ -65,4 +71,4 @@ export function ToolCallCard({ item }: { item: ToolCallItem }) {
       )}
     </div>
   );
-}
+};

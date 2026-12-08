@@ -120,30 +120,29 @@ func TestManualAndAutoContextCompaction(t *testing.T) {
 		t.Fatalf("expected tokens to shrink: %+v", compactResp)
 	}
 
-	// 2. Auto-compaction (>85% threshold) during POST /api/agui emits CUSTOM CONTEXT_COMPACTED + usage on RUN_FINISHED.
+	// 2. Auto-compaction (>85% threshold) during POST /api/chat emits data-compacted + data-usage chunks.
 	longText := strings.Repeat("详细堆栈信息与指标记录 ", 25)
 	payload := map[string]any{
-		"threadId": "s-auto",
-		"runId":    "r-auto",
+		"id": "s-auto",
 		"messages": []map[string]any{
-			{"id": "1", "role": "user", "content": longText},
-			{"id": "2", "role": "assistant", "content": longText},
-			{"id": "3", "role": "user", "content": longText},
-			{"id": "4", "role": "assistant", "content": longText},
-			{"id": "5", "role": "user", "content": "继续排查"},
+			{"id": "1", "role": "user", "parts": []map[string]string{{"type": "text", "text": longText}}},
+			{"id": "2", "role": "assistant", "parts": []map[string]string{{"type": "text", "text": longText}}},
+			{"id": "3", "role": "user", "parts": []map[string]string{{"type": "text", "text": longText}}},
+			{"id": "4", "role": "assistant", "parts": []map[string]string{{"type": "text", "text": longText}}},
+			{"id": "5", "role": "user", "parts": []map[string]string{{"type": "text", "text": "继续排查"}}},
 		},
 	}
 	raw, _ := json.Marshal(payload)
 	recAuto := httptest.NewRecorder()
-	a.Handler().ServeHTTP(recAuto, httptest.NewRequest(http.MethodPost, "/api/agui", strings.NewReader(string(raw))))
+	a.Handler().ServeHTTP(recAuto, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(string(raw))))
 	if recAuto.Code != http.StatusOK {
-		t.Fatalf("auto-compact AG-UI status=%d body=%s", recAuto.Code, recAuto.Body.String())
+		t.Fatalf("auto-compact chat status=%d body=%s", recAuto.Code, recAuto.Body.String())
 	}
 	sseBody := recAuto.Body.String()
-	if !strings.Contains(sseBody, `"name":"CONTEXT_COMPACTED"`) {
-		t.Fatalf("expected CONTEXT_COMPACTED event in SSE, got %s", sseBody)
+	if !strings.Contains(sseBody, `"type":"data-compacted"`) {
+		t.Fatalf("expected data-compacted chunk in SSE, got %s", sseBody)
 	}
-	if !strings.Contains(sseBody, `"usage":{`) {
-		t.Fatalf("expected usage in RUN_FINISHED event, got %s", sseBody)
+	if !strings.Contains(sseBody, `"type":"data-usage"`) {
+		t.Fatalf("expected data-usage chunk in SSE, got %s", sseBody)
 	}
 }

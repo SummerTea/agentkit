@@ -8,7 +8,7 @@ import (
 )
 
 // PageContext carries optional host-page context forwarded from the embedded UI
-// (via postMessage bridge) or headless AG-UI callers.
+// (via postMessage bridge) or headless API callers.
 type PageContext map[string]any
 
 // PromptProvider dynamically builds the system prompt for each agent run.

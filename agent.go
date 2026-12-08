@@ -150,7 +150,7 @@ func (a *Agent) RegisterTools(tools ...Tool) {
 	}
 }
 
-// Handler returns a standard net/http.Handler exposing the AG-UI API and embedded UI.
+// Handler returns a standard net/http.Handler exposing the Data Stream API and embedded UI.
 func (a *Agent) Handler() http.Handler {
 	return a.handler
 }

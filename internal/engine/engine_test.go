@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"agentkit/internal/agui"
+	"agentkit/internal/datastream"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -80,7 +80,7 @@ func (s *stubTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	return s.exec(ctx, args)
 }
 
-func TestEngineAGUIEventMappingRedactionAndTruncation(t *testing.T) {
+func TestEngineDataStreamMappingRedactionAndTruncation(t *testing.T) {
 	idx0 := 0
 	mock := &mockChatModel{
 		turns: [][]*schema.Message{
@@ -108,15 +108,14 @@ func TestEngineAGUIEventMappingRedactionAndTruncation(t *testing.T) {
 	}
 
 	eng := NewWithModel(mock)
-	var events []agui.Event
+	var chunks []datastream.Chunk
 
 	res, err := eng.RunStream(context.Background(), RunRequest{
 		AgentName:    "test-agent",
 		SystemPrompt: "You are a test agent.",
 		ThreadID:     "t-1",
-		RunID:        "r-1",
-		Messages: []agui.InputMessage{
-			{ID: "u-1", Role: "user", Content: json.RawMessage(`"inspect db"`)},
+		Messages: []datastream.UIMessage{
+			{ID: "u-1", Role: "user", Parts: []datastream.UIMessagePart{{Type: "text", Text: "inspect db"}}},
 		},
 		Tools: []ToolSpec{
 			&stubTool{
@@ -136,63 +135,64 @@ func TestEngineAGUIEventMappingRedactionAndTruncation(t *testing.T) {
 				return strings.ReplaceAll(s, "sk-secret_1234567890abcdef", "[REDACTED]")
 			},
 		},
-	}, func(ev agui.Event) error {
-		events = append(events, ev)
+	}, func(ch datastream.Chunk) error {
+		chunks = append(chunks, ch)
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("RunStream failed: %v", err)
 	}
 
-	// Verify expected AG-UI event sequence.
 	var types []string
-	var toolResultContent string
-	for _, ev := range events {
-		b, _ := json.Marshal(ev)
+	var toolOutputStr string
+	for _, ch := range chunks {
+		b, _ := json.Marshal(ch)
 		var m map[string]any
 		_ = json.Unmarshal(b, &m)
 		types = append(types, m["type"].(string))
-		if m["type"] == agui.EventToolCallResult {
-			toolResultContent = m["content"].(string)
+		if m["type"] == "tool-output-available" {
+			toolOutputStr, _ = m["output"].(string)
 		}
 	}
 
 	wantOrder := []string{
-		agui.EventRunStarted,
-		agui.EventToolCallStart,
-		agui.EventToolCallArgs,
-		agui.EventToolCallEnd,
-		agui.EventToolCallResult,
-		agui.EventTextMessageStart,
-		agui.EventTextMessageContent,
-		agui.EventTextMessageContent,
-		agui.EventTextMessageEnd,
-		agui.EventRunFinished,
+		"start",
+		"start-step",
+		"tool-input-start",
+		"tool-input-delta",
+		"tool-input-available",
+		"tool-output-available",
+		"finish-step",
+		"start-step",
+		"text-start",
+		"text-delta",
+		"text-delta",
+		"text-end",
+		"finish-step",
+		"finish",
 	}
 	if len(types) != len(wantOrder) {
-		t.Fatalf("unexpected event count: got %v, want %v", types, wantOrder)
+		t.Fatalf("unexpected chunk count: got %v, want %v", types, wantOrder)
 	}
 	for i := range wantOrder {
 		if types[i] != wantOrder[i] {
-			t.Fatalf("event[%d]: got %s, want %s (full=%v)", i, types[i], wantOrder[i], types)
+			t.Fatalf("chunk[%d]: got %s, want %s (full=%v)", i, types[i], wantOrder[i], types)
 		}
 	}
 
-	// Verify redaction + UTF-8 safe truncation on tool result.
-	if strings.Contains(toolResultContent, "sk-secret_1234567890abcdef") {
-		t.Fatalf("secret leaked into TOOL_CALL_RESULT: %q", toolResultContent)
+	if strings.Contains(toolOutputStr, "sk-secret_1234567890abcdef") {
+		t.Fatalf("secret leaked into tool-output-available: %q", toolOutputStr)
 	}
-	if !strings.Contains(toolResultContent, "[REDACTED]") {
-		t.Fatalf("expected [REDACTED] marker in TOOL_CALL_RESULT: %q", toolResultContent)
+	if !strings.Contains(toolOutputStr, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] marker in tool output: %q", toolOutputStr)
 	}
-	if !strings.HasSuffix(toolResultContent, truncationSuffix) {
-		t.Fatalf("expected truncation suffix in TOOL_CALL_RESULT: %q", toolResultContent)
+	if !strings.HasSuffix(toolOutputStr, truncationSuffix) {
+		t.Fatalf("expected truncation suffix: %q", toolOutputStr)
 	}
-	if len(toolResultContent) > 90 || !utf8.ValidString(toolResultContent) {
-		t.Fatalf("invalid truncated output (len=%d, validUTF8=%v): %q", len(toolResultContent), utf8.ValidString(toolResultContent), toolResultContent)
+	if len(toolOutputStr) > 90 || !utf8.ValidString(toolOutputStr) {
+		t.Fatalf("invalid truncated output: %q", toolOutputStr)
 	}
 
-	// Verify what reached the LLM on turn 2 was also redacted.
 	if len(mock.seenMessages) < 2 {
 		t.Fatalf("expected 2 LLM calls, got %d", len(mock.seenMessages))
 	}
@@ -202,47 +202,36 @@ func TestEngineAGUIEventMappingRedactionAndTruncation(t *testing.T) {
 		}
 	}
 
-	// Verify produced messages for persistence contain assistant & redacted tool message.
-	if len(res.Produced) != 2 {
-		t.Fatalf("expected 2 produced messages (tool + assistant), got %d", len(res.Produced))
-	}
-	if res.Produced[1].Content != "Checked safely." {
-		t.Fatalf("unexpected assistant content: %q", res.Produced[1].Content)
+	if len(res.Produced) != 2 || res.Produced[1].Content != "Checked safely." {
+		t.Fatalf("unexpected produced messages: %+v", res.Produced)
 	}
 }
 
 func TestEngineMaxStepsGuardrail(t *testing.T) {
 	idx0 := 0
-	// Always requests another tool call to simulate an infinite loop.
 	loopMsg := &schema.Message{
 		Role: schema.Assistant,
 		ToolCalls: []schema.ToolCall{
 			{
-				Index: &idx0,
-				ID:    "call_loop",
-				Type:  "function",
-				Function: schema.FunctionCall{
-					Name:      "noop",
-					Arguments: `{}`,
-				},
+				Index:    &idx0,
+				ID:       "call_loop",
+				Type:     "function",
+				Function: schema.FunctionCall{Name: "noop", Arguments: `{}`},
 			},
 		},
 	}
-	mock := &mockChatModel{
-		turns: [][]*schema.Message{{loopMsg}},
-	}
+	mock := &mockChatModel{turns: [][]*schema.Message{{loopMsg}}}
 
 	eng := NewWithModel(mock)
 	var toolCalls int
 	var auditDenied int
-	var gotRunError bool
+	var gotErrorChunk bool
 
 	_, err := eng.RunStream(context.Background(), RunRequest{
 		AgentName:    "loop-agent",
 		SystemPrompt: "loop",
 		ThreadID:     "t-loop",
-		RunID:        "r-loop",
-		Messages:     []agui.InputMessage{{ID: "u-1", Role: "user", Content: json.RawMessage(`"loop"`)}},
+		Messages:     []datastream.UIMessage{{ID: "u-1", Role: "user", Content: json.RawMessage(`"loop"`)}},
 		Tools: []ToolSpec{
 			&stubTool{
 				name: "noop",
@@ -261,9 +250,9 @@ func TestEngineMaxStepsGuardrail(t *testing.T) {
 				}
 			},
 		},
-	}, func(ev agui.Event) error {
-		if re, ok := ev.(agui.RunErrorEvent); ok && re.Code == "MAX_STEPS_EXCEEDED" {
-			gotRunError = true
+	}, func(ch datastream.Chunk) error {
+		if ec, ok := ch.(datastream.ErrorChunk); ok && strings.Contains(ec.ErrorText, "MAX_STEPS_EXCEEDED") {
+			gotErrorChunk = true
 		}
 		return nil
 	})
@@ -272,10 +261,10 @@ func TestEngineMaxStepsGuardrail(t *testing.T) {
 		t.Fatalf("expected ErrMaxStepsExceeded, got %v", err)
 	}
 	if toolCalls != 2 {
-		t.Fatalf("expected exactly 2 tool executions before guardrail triggered, got %d", toolCalls)
+		t.Fatalf("expected 2 tool executions, got %d", toolCalls)
 	}
-	if !gotRunError {
-		t.Fatal("expected RUN_ERROR event with code MAX_STEPS_EXCEEDED")
+	if !gotErrorChunk {
+		t.Fatal("expected error chunk with MAX_STEPS_EXCEEDED")
 	}
 	if auditDenied == 0 {
 		t.Fatal("expected audit hook to record denied status")
@@ -291,13 +280,10 @@ func TestEngineToolTimeout(t *testing.T) {
 					Role: schema.Assistant,
 					ToolCalls: []schema.ToolCall{
 						{
-							Index: &idx0,
-							ID:    "call_slow",
-							Type:  "function",
-							Function: schema.FunctionCall{
-								Name:      "slow_tool",
-								Arguments: `{}`,
-							},
+							Index:    &idx0,
+							ID:       "call_slow",
+							Type:     "function",
+							Function: schema.FunctionCall{Name: "slow_tool", Arguments: `{}`},
 						},
 					},
 				},
@@ -310,8 +296,7 @@ func TestEngineToolTimeout(t *testing.T) {
 		AgentName:    "timeout-agent",
 		SystemPrompt: "test",
 		ThreadID:     "t-to",
-		RunID:        "r-to",
-		Messages:     []agui.InputMessage{{ID: "u-1", Role: "user", Content: json.RawMessage(`"slow"`)}},
+		Messages:     []datastream.UIMessage{{ID: "u-1", Role: "user", Content: json.RawMessage(`"slow"`)}},
 		Tools: []ToolSpec{
 			&stubTool{
 				name: "slow_tool",
@@ -330,7 +315,7 @@ func TestEngineToolTimeout(t *testing.T) {
 			MaxSteps:    3,
 			ToolTimeout: 50 * time.Millisecond,
 		},
-	}, func(_ agui.Event) error { return nil })
+	}, func(_ datastream.Chunk) error { return nil })
 
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded, got %v", err)

@@ -13,7 +13,7 @@ const (
 	DefaultLLMTimeout = 120 * time.Second
 	// DefaultMaxConcurrentRunsPerActor caps simultaneous in-flight runs per authenticated actor.
 	DefaultMaxConcurrentRunsPerActor = 4
-	// DefaultRateLimitPerMinute caps AG-UI run requests per minute per authenticated actor.
+	// DefaultRateLimitPerMinute caps chat run requests per minute per authenticated actor.
 	DefaultRateLimitPerMinute = 30
 	// DefaultMaxContextTokens is the default context window size (256k tokens).
 	DefaultMaxContextTokens = 256000
@@ -61,9 +61,9 @@ type Config struct {
 	// MaxToolOutputBytes caps tool output size in bytes (default: DefaultMaxToolOutputBytes).
 	MaxToolOutputBytes int
 
-	// MaxConcurrentRunsPerActor limits simultaneous AG-UI runs per actor (default: 4; <0 disables).
+	// MaxConcurrentRunsPerActor limits simultaneous chat runs per actor (default: 4; <0 disables).
 	MaxConcurrentRunsPerActor int
-	// RateLimitPerMinute limits AG-UI runs per minute per actor (default: 30; <0 disables).
+	// RateLimitPerMinute limits chat runs per minute per actor (default: 30; <0 disables).
 	RateLimitPerMinute int
 
 	// ReadOnlyMode, when true, blocks execution of any tool whose ReadOnly() returns false.
