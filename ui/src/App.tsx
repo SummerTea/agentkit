@@ -24,6 +24,22 @@ import {
   type UIConfig,
 } from "./api";
 import { useHostBridge } from "./bridge";
+import {
+  ArrowDownIcon,
+  ArrowRightIcon,
+  ArrowUpIcon,
+  BookOpenIcon,
+  CopyIcon,
+  MinimizeIcon,
+  MoonIcon,
+  PanelLeftIcon,
+  RotateCcwIcon,
+  SparklesIcon,
+  SquareStopIcon,
+  SunIcon,
+  WrenchIcon,
+  XIcon,
+} from "./components/Icons";
 import { Markdown } from "./components/Markdown";
 import { Sidebar } from "./components/Sidebar";
 import { ToolCallCard } from "./components/ToolCallCard";
@@ -74,7 +90,7 @@ function AssistantMessage() {
   return (
     <MessagePrimitive.Root className="ak-msg ak-msg-assistant">
       <div className="ak-msg-avatar" aria-hidden="true">
-        AI
+        <SparklesIcon size={15} />
       </div>
       <div className="ak-msg-body">
         <MessagePrimitive.Content
@@ -90,11 +106,13 @@ function AssistantMessage() {
           autohide="not-last"
           className="ak-msg-actions"
         >
-          <ActionBarPrimitive.Copy className="ak-action-btn">
-            复制
+          <ActionBarPrimitive.Copy className="ak-action-btn" title="复制回复">
+            <CopyIcon size={13} />
+            <span>复制</span>
           </ActionBarPrimitive.Copy>
-          <ActionBarPrimitive.Reload className="ak-action-btn">
-            重新生成
+          <ActionBarPrimitive.Reload className="ak-action-btn" title="重新生成">
+            <RotateCcwIcon size={13} />
+            <span>重试</span>
           </ActionBarPrimitive.Reload>
         </ActionBarPrimitive.Root>
       </div>
@@ -148,7 +166,6 @@ export function App() {
     }
   }, [tokenRef]);
 
-  // AI SDK v7 DefaultChatTransport -> POST ./api/chat (x-vercel-ai-ui-message-stream: v1)
   const transport = useMemo(
     () =>
       new DefaultChatTransport({
@@ -190,7 +207,6 @@ export function App() {
   const runtime = useAISDKRuntime(chat);
   const isStreaming = chat.status === "submitted" || chat.status === "streaming";
 
-  // Load UI config + registered tools + skills + AGENTS.md metadata.
   useEffect(() => {
     let alive = true;
     fetchConfig(tokenRef.current)
@@ -217,7 +233,6 @@ export function App() {
     };
   }, [tokenRef]);
 
-  // Load persisted sessions on mount (and when iframe Bearer token arrives).
   const initialHydratedRef = useRef(false);
   useEffect(() => {
     let alive = true;
@@ -241,7 +256,6 @@ export function App() {
     };
   }, [hasToken, refreshSessions, tokenRef]);
 
-  // Esc key stops streaming immediately.
   useEffect(() => {
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape" && isStreaming) {
@@ -298,7 +312,6 @@ export function App() {
     }
   }, [activeSessionId, chat, compacting, isStreaming, refreshSessions, showNotice, tokenRef]);
 
-  // Supports slash commands (/compact, /new, /tools, /skills, /<skill-name>) and 插话 (Interrupt-and-Steer).
   const handleSend = useCallback(
     async (overrideText?: string) => {
       const text = (overrideText ?? input).trim();
@@ -350,7 +363,6 @@ export function App() {
         textareaRef.current.style.height = "auto";
       }
 
-      // Steer (插话): abort in-flight generation cleanly, then immediately send the new prompt.
       if (isStreaming) {
         await chat.stop();
       }
@@ -447,11 +459,17 @@ export function App() {
           activeSessionId={activeSessionId}
           loading={sessionsLoading}
           toolCount={tools.length}
+          skillCount={skills.length}
+          hasAgentsMD={Boolean(uiConfig.agentsMDPath)}
           onNewChat={handleNewChat}
           onSelectSession={(id) => void handleSelectSession(id)}
           onDeleteSession={(id) => void handleDeleteSession(id)}
           onOpenTools={() => {
             setDrawerTab("tools");
+            setDrawerOpen(true);
+          }}
+          onOpenWorkspace={() => {
+            setDrawerTab("workspace");
             setDrawerOpen(true);
           }}
           onClose={() => setSidebarOpen(false)}
@@ -462,18 +480,21 @@ export function App() {
             <div className="ak-header-left">
               <button
                 type="button"
-                className="ak-icon-btn"
+                className="ak-ghost-btn"
                 onClick={() => setSidebarOpen((v) => !v)}
-                title={sidebarOpen ? "收起会话列表" : "展开会话列表"}
+                title={sidebarOpen ? "收起侧边栏" : "展开侧边栏"}
               >
-                ☰
+                <PanelLeftIcon size={17} />
               </button>
-              <span className="ak-brand-dot" />
-              <h1 className="ak-title">{uiConfig.title}</h1>
+              <div className="ak-brand">
+                <span className="ak-brand-mark">
+                  <SparklesIcon size={14} />
+                </span>
+                <h1 className="ak-title">{uiConfig.title}</h1>
+              </div>
               {contextKeys.length > 0 && (
                 <span className="ak-pill" title={JSON.stringify(context, null, 2)}>
-                  Context: {contextKeys.slice(0, 2).join(", ")}
-                  {contextKeys.length > 2 ? ` +${contextKeys.length - 2}` : ""}
+                  {contextKeys.slice(0, 2).join(" · ")}
                 </span>
               )}
               {isEmbedded && hasToken && <span className="ak-pill ak-pill-ok">Bearer</span>}
@@ -484,74 +505,53 @@ export function App() {
                 className={`ak-ctx-meter ${meterTone}`}
                 title={`上下文用量：${usedCtx} / ${maxCtx} tokens（>${Math.round((uiConfig.autoCompactThreshold ?? 0.85) * 100)}% 自动压缩）`}
               >
-                <span className="ak-ctx-text">
-                  {formatTokens(usedCtx)} / {formatTokens(maxCtx)} ({pctCtx}%)
-                </span>
                 <span className="ak-ctx-bar">
                   <span className="ak-ctx-fill" style={{ width: `${Math.min(100, pctCtx)}%` }} />
+                </span>
+                <span className="ak-ctx-text">
+                  {formatTokens(usedCtx)} / {formatTokens(maxCtx)}
                 </span>
                 <button
                   type="button"
                   className="ak-ctx-compact-btn"
                   disabled={compacting || isStreaming || chat.messages.length <= 2}
                   onClick={() => void handleCompact()}
-                  title="立即压缩当前会话上下文 (/compact)"
+                  title="压缩上下文 (/compact)"
                 >
-                  {compacting ? "压缩中…" : "压缩"}
+                  <MinimizeIcon size={12} />
+                  <span>{compacting ? "压缩中" : "压缩"}</span>
                 </button>
               </div>
 
               <button
                 type="button"
-                className="ak-icon-btn"
-                onClick={() => {
-                  setDrawerTab("workspace");
-                  setDrawerOpen(true);
-                }}
-                title="查看 Skills 与 AGENTS.md"
-              >
-                Skills ({skills.length})
-              </button>
-              <button
-                type="button"
-                className="ak-icon-btn"
-                onClick={() => {
-                  setDrawerTab("tools");
-                  setDrawerOpen(true);
-                }}
-                title="查看已绑定工具"
-              >
-                工具 ({tools.length})
-              </button>
-              <button
-                type="button"
-                className="ak-icon-btn"
+                className="ak-ghost-btn"
                 onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-                title="切换深浅主题"
+                title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
               >
-                {theme === "dark" ? "浅色" : "深色"}
+                {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
               </button>
             </div>
           </header>
 
           {notice && (
-            <div className="ak-notice-banner" role="status">
+            <div className="ak-toast ak-toast-ok" role="status">
               <span>{notice}</span>
-              <button type="button" className="ak-error-close" onClick={() => setNotice(null)}>
-                关闭
+              <button type="button" className="ak-toast-close" onClick={() => setNotice(null)}>
+                <XIcon size={14} />
               </button>
             </div>
           )}
 
           {errorMessage && (
-            <div className="ak-error-banner" role="alert">
+            <div className="ak-toast ak-toast-err" role="alert">
               <span>{errorMessage}</span>
               <button
                 type="button"
-                className="ak-error-close"
+                className="ak-toast-close"
                 onClick={() => setErrorMessage(null)}
               >
-                关闭
+                <XIcon size={14} />
               </button>
             </div>
           )}
@@ -561,7 +561,10 @@ export function App() {
               <div className="ak-column">
                 <ThreadPrimitive.Empty>
                   <div className="ak-empty">
-                    <div className="ak-empty-logo">AI</div>
+                    <div className="ak-empty-glow" aria-hidden="true" />
+                    <div className="ak-empty-logo">
+                      <SparklesIcon size={24} />
+                    </div>
                     <h2 className="ak-empty-title">{uiConfig.title}</h2>
                     <p className="ak-empty-desc">{uiConfig.welcome}</p>
                     {uiConfig.suggestions && uiConfig.suggestions.length > 0 && (
@@ -573,7 +576,8 @@ export function App() {
                             className="ak-suggestion-btn"
                             onClick={() => void handleSend(prompt)}
                           >
-                            {prompt}
+                            <span className="ak-suggestion-text">{prompt}</span>
+                            <ArrowRightIcon size={14} className="ak-suggestion-arrow" />
                           </button>
                         ))}
                       </div>
@@ -590,8 +594,8 @@ export function App() {
               </div>
             </ThreadPrimitive.Viewport>
 
-            <ThreadPrimitive.ScrollToBottom className="ak-scroll-bottom">
-              ↓ 回到底部
+            <ThreadPrimitive.ScrollToBottom className="ak-scroll-bottom" title="回到底部">
+              <ArrowDownIcon size={15} />
             </ThreadPrimitive.ScrollToBottom>
           </ThreadPrimitive.Root>
 
@@ -638,37 +642,63 @@ export function App() {
                   onKeyDown={handleKeyDown}
                   placeholder={
                     isStreaming
-                      ? "正在生成中… 可直接输入内容回车「插话」，或按 Esc 中断"
-                      : "输入问题，或输入 /compact、/skills、/tools 等指令…"
+                      ? "生成中… 直接输入内容回车可「插话」，按 Esc 中断"
+                      : "发消息给助手，或输入 / 触发技能与指令…"
                   }
                   rows={1}
                 />
-                <div className="ak-composer-actions">
-                  {isStreaming && (
+
+                <div className="ak-composer-bar">
+                  <div className="ak-composer-tools">
                     <button
                       type="button"
-                      className="ak-cancel-btn"
+                      className="ak-chip-btn"
                       onClick={() => {
-                        void chat.stop();
-                        void refreshSessions();
+                        setDrawerTab("tools");
+                        setDrawerOpen(true);
                       }}
-                      title="中断当前生成 (Esc)"
                     >
-                      ■ 停止
+                      <WrenchIcon size={13} />
+                      <span>工具 {tools.length}</span>
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className="ak-send-btn"
-                    disabled={!input.trim()}
-                    onClick={() => void handleSend()}
-                  >
-                    {isStreaming ? "插话发送" : "发送"}
-                  </button>
+                    <button
+                      type="button"
+                      className="ak-chip-btn"
+                      onClick={() => {
+                        setDrawerTab("workspace");
+                        setDrawerOpen(true);
+                      }}
+                    >
+                      <BookOpenIcon size={13} />
+                      <span>Skills {skills.length}</span>
+                    </button>
+                  </div>
+
+                  <div className="ak-composer-actions">
+                    {isStreaming && (
+                      <button
+                        type="button"
+                        className="ak-stop-circle"
+                        onClick={() => {
+                          void chat.stop();
+                          void refreshSessions();
+                        }}
+                        title="中断当前生成 (Esc)"
+                      >
+                        <SquareStopIcon size={15} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="ak-send-circle"
+                      disabled={!input.trim()}
+                      onClick={() => void handleSend()}
+                      title={isStreaming ? "插话发送" : "发送 (Enter)"}
+                    >
+                      <ArrowUpIcon size={16} />
+                    </button>
+                  </div>
                 </div>
-              </div>
-              <div className="ak-composer-hint">
-                AI SDK Data Stream v1 · <code>assistant-ui</code> · 指令：<code>/compact</code> 压缩 · <code>/skills</code> 技能 · <code>/tools</code> 工具
               </div>
             </div>
           </div>

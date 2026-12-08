@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { ToolCallMessagePartComponent } from "@assistant-ui/react";
+import { AlertCircleIcon, CheckCircleIcon, ChevronRightIcon, LoaderIcon } from "./Icons";
 
 function formatJSON(raw: unknown): string {
   if (raw === undefined || raw === null) {
@@ -30,37 +31,45 @@ export const ToolCallCard: ToolCallMessagePartComponent = ({
 
   const isRunning = status.type === "running";
   const failed = Boolean(isError) || status.type === "incomplete";
-  const statusLabel = isRunning ? "调用中…" : failed ? "失败" : "已完成";
+  const statusLabel = isRunning ? "运行中" : failed ? "失败" : "完成";
   const statusClass = isRunning ? "is-running" : failed ? "is-error" : "is-done";
 
   const hasArgs = Boolean(argsText && argsText.trim() !== "" && argsText.trim() !== "{}");
   const hasResult = result !== undefined && result !== "";
 
   return (
-    <div className={`ak-tool-card ${statusClass}`}>
+    <div className={`ak-tool-card ${statusClass} ${open ? "is-open" : ""}`}>
       <button
         type="button"
         className="ak-tool-trigger"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
       >
-        <span className={`ak-tool-dot ${statusClass}`} />
+        <span className={`ak-tool-icon ${statusClass}`}>
+          {isRunning ? (
+            <LoaderIcon size={14} className="ak-spin" />
+          ) : failed ? (
+            <AlertCircleIcon size={14} />
+          ) : (
+            <CheckCircleIcon size={14} />
+          )}
+        </span>
         <span className="ak-tool-name">{toolName}</span>
         <span className="ak-tool-status">{statusLabel}</span>
-        <span className="ak-tool-chevron">{open ? "▾" : "▸"}</span>
+        <ChevronRightIcon size={14} className={`ak-tool-chevron ${open ? "is-open" : ""}`} />
       </button>
 
       {open && (
         <div className="ak-tool-body">
           {hasArgs && (
             <div className="ak-tool-section">
-              <div className="ak-tool-label">参数 (Arguments)</div>
+              <div className="ak-tool-label">Arguments</div>
               <pre className="ak-tool-pre">{formatJSON(argsText)}</pre>
             </div>
           )}
           {hasResult && (
             <div className="ak-tool-section">
-              <div className="ak-tool-label">返回结果 (Result)</div>
+              <div className="ak-tool-label">Result</div>
               <pre className="ak-tool-pre">{formatJSON(result)}</pre>
             </div>
           )}
