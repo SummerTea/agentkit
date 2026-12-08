@@ -1,5 +1,64 @@
 import type { UIMessage } from "ai";
 
+export type ApprovalMode = "auto" | "yolo" | "strict";
+
+export interface FormField {
+  name: string;
+  label: string;
+  type: "text" | "textarea" | "number" | "boolean" | "select" | "multiselect" | string;
+  description?: string;
+  placeholder?: string;
+  required?: boolean;
+  options?: string[];
+  default?: unknown;
+}
+
+export interface FormSpec {
+  title: string;
+  description?: string;
+  submitLabel?: string;
+  cancelLabel?: string;
+  fields: FormField[];
+}
+
+export interface InterruptRequest {
+  interruptId: string;
+  kind: "approval" | "form" | string;
+  toolCallId?: string;
+  toolName: string;
+  toolDesc?: string;
+  arguments?: string;
+  reason?: string;
+  riskLevel?: string;
+  form?: FormSpec;
+}
+
+export interface InterruptedResult {
+  checkpointId: string;
+  requests: InterruptRequest[];
+}
+
+export interface AutoApprovalInfo {
+  toolCallId: string;
+  toolName: string;
+  mode: string;
+  riskLevel?: string;
+  reason?: string;
+}
+
+export interface ResumeDecisionPayload {
+  approved: boolean;
+  comment?: string;
+  formData?: Record<string, unknown>;
+}
+
+export interface ResumeRequest {
+  sessionId: string;
+  checkpointId: string;
+  approvalMode?: ApprovalMode;
+  decisions: Record<string, ResumeDecisionPayload>;
+}
+
 export interface ToolSummary {
   name: string;
   description: string;
@@ -14,6 +73,51 @@ export interface SkillSummary {
   references?: string[];
 }
 
+export interface CommandSummary {
+  name: string;
+  aliases?: string[];
+  category?: string;
+  argsHint?: string;
+  description: string;
+  kind: "prompt" | "action" | "client" | string;
+}
+
+export interface CommandResult {
+  markdown?: string;
+  notice?: string;
+  prompt?: string;
+  clientAction?: string;
+}
+
+export interface ThemeConfig {
+  defaultMode?: "light" | "dark" | "system" | string;
+  accentColor?: string;
+  surfaceBg?: string;
+  sidebarBg?: string;
+  tokens?: Record<string, string>;
+  darkTokens?: Record<string, string>;
+}
+
+export interface WelcomeCard {
+  category?: string;
+  icon?: string;
+  title: string;
+  description?: string;
+  prompt?: string;
+  command?: string;
+}
+
+export interface WelcomeConfig {
+  layout?: "console" | "centered" | "compact" | string;
+  badge?: string;
+  logoUrl?: string;
+  logoSvg?: string;
+  title?: string;
+  subtitle?: string;
+  cards?: WelcomeCard[];
+  footerNote?: string;
+}
+
 export interface ContextUsage {
   promptTokens?: number;
   completionTokens?: number;
@@ -23,25 +127,59 @@ export interface ContextUsage {
   source?: string;
 }
 
+export interface UploadConfig {
+  enabled: boolean;
+  dir?: string;
+  maxFileBytes?: number;
+  maxFilesPerRequest?: number;
+  allowedExtensions?: string[];
+}
+
+export interface WorkspaceAttachment {
+  id: string;
+  name: string;
+  path: string;
+  mediaType: string;
+  sizeBytes: number;
+  isImage: boolean;
+  url?: string;
+  uploadedAt?: string;
+}
+
 export interface UIConfig {
   title: string;
   welcome: string;
   suggestions?: string[];
   disableUI?: boolean;
+  model?: string;
+  supportsVision?: boolean;
+  theme?: ThemeConfig;
+  welcomePage?: WelcomeConfig;
+  hasCustomCSS?: boolean;
+  hasAuditLogs?: boolean;
   maxContextTokens?: number;
   autoCompactThreshold?: number;
+  approvalMode?: ApprovalMode | string;
+  allowApprovalModeOverride?: boolean;
+  workspaceRoot?: string;
+  skillPromptMode?: string;
   agentsMDPath?: string;
   agentsMDPreview?: string;
+  uploads?: UploadConfig;
   tools?: ToolSummary[];
   skills?: SkillSummary[];
+  commands?: CommandSummary[];
 }
 
 export interface StoredMessage {
   id: string;
+  seq?: number;
   role: "user" | "assistant" | "tool" | string;
   content: string;
+  reasoning?: string;
   toolCallId?: string;
   toolName?: string;
+  toolArgs?: string;
   createdAt: string;
 }
 
@@ -49,10 +187,36 @@ export interface SessionSummary {
   id: string;
   actorId: string;
   title?: string;
+  model?: string;
+  totalTokens?: number;
   createdAt: string;
   updatedAt: string;
   messages?: StoredMessage[];
+  attachments?: WorkspaceAttachment[];
   contextUsage?: ContextUsage;
+  pendingInterrupt?: InterruptedResult;
+}
+
+export interface AuditLogEntry {
+  id?: string;
+  timestamp: string;
+  sessionId?: string;
+  runId?: string;
+  actor: {
+    id: string;
+    name?: string;
+    roles?: string[];
+  };
+  action: string;
+  toolName?: string;
+  toolArgs?: string;
+  model?: string;
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  status: string;
+  durationMs: number;
+  error?: string;
 }
 
 export interface CompactResponse {
@@ -60,6 +224,11 @@ export interface CompactResponse {
   beforeTokens: number;
   afterTokens: number;
   session: SessionSummary;
+}
+
+export interface SessionsResult {
+  sessions: SessionSummary[];
+  unauthenticated: boolean;
 }
 
 function authHeaders(token: string | null): Record<string, string> {
@@ -70,8 +239,15 @@ function authHeaders(token: string | null): Record<string, string> {
   return headers;
 }
 
-export async function fetchConfig(token: string | null): Promise<UIConfig> {
-  const res = await fetch("./api/config", {
+export async function fetchConfig(
+  token: string | null,
+  context?: Record<string, unknown>,
+): Promise<UIConfig> {
+  let url = "./api/config";
+  if (context && Object.keys(context).length > 0) {
+    url += `?context=${encodeURIComponent(JSON.stringify(context))}`;
+  }
+  const res = await fetch(url, {
     credentials: "same-origin",
     headers: authHeaders(token),
   });
@@ -81,19 +257,19 @@ export async function fetchConfig(token: string | null): Promise<UIConfig> {
   return res.json();
 }
 
-export async function fetchSessions(token: string | null): Promise<SessionSummary[]> {
+export async function fetchSessions(token: string | null): Promise<SessionsResult> {
   const res = await fetch("./api/sessions", {
     credentials: "same-origin",
     headers: authHeaders(token),
   });
   if (res.status === 401) {
-    return [];
+    return { sessions: [], unauthenticated: true };
   }
   if (!res.ok) {
     throw new Error(`Failed to load sessions (${res.status})`);
   }
   const data = await res.json();
-  return Array.isArray(data) ? data : [];
+  return { sessions: Array.isArray(data) ? data : [], unauthenticated: false };
 }
 
 export async function fetchSessionDetail(
@@ -143,6 +319,193 @@ export async function deleteSessionById(id: string, token: string | null): Promi
   }
 }
 
+export function encodeUploadPath(relPath: string): string {
+  return relPath
+    .split("/")
+    .filter((seg) => seg.length > 0)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
+export async function uploadAttachments(
+  files: File[],
+  sessionId: string,
+  token: string | null,
+): Promise<WorkspaceAttachment[]> {
+  const form = new FormData();
+  if (sessionId) {
+    form.append("sessionId", sessionId);
+  }
+  for (const file of files) {
+    form.append("files", file, file.name);
+  }
+  const res = await fetch("./api/uploads", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: authHeaders(token),
+    body: form,
+  });
+  if (!res.ok) {
+    let errText = `附件上传失败 (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.error) errText = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(errText);
+  }
+  const data = await res.json();
+  return Array.isArray(data?.attachments) ? data.attachments : [];
+}
+
+export async function deleteAttachment(relPath: string, token: string | null): Promise<void> {
+  const encoded = encodeUploadPath(relPath);
+  if (!encoded) return;
+  const res = await fetch(`./api/uploads/${encoded}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: authHeaders(token),
+  });
+  if (!res.ok && res.status !== 204 && res.status !== 404) {
+    throw new Error(`Failed to delete attachment (${res.status})`);
+  }
+}
+
+export async function executeCommand(
+  name: string,
+  payload: { args?: string; sessionId?: string; pageContext?: Record<string, unknown> },
+  token: string | null,
+): Promise<CommandResult> {
+  const res = await fetch(`./api/commands/${encodeURIComponent(name)}`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    let errText = `指令执行失败 (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.error) errText = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(errText);
+  }
+  return res.json();
+}
+
+export async function fetchAuditLogs(
+  params: { sessionId?: string; action?: string; limit?: number; scope?: "all" | "self" },
+  token: string | null,
+): Promise<AuditLogEntry[]> {
+  const qs = new URLSearchParams();
+  if (params.sessionId) qs.set("sessionId", params.sessionId);
+  if (params.action) qs.set("action", params.action);
+  if (params.limit) qs.set("limit", String(params.limit));
+  if (params.scope === "all") qs.set("scope", "all");
+  const query = qs.toString();
+  const res = await fetch(`./api/logs${query ? `?${query}` : ""}`, {
+    credentials: "same-origin",
+    headers: authHeaders(token),
+  });
+  if (!res.ok) {
+    let errText = `日志加载失败 (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.error) errText = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(errText);
+  }
+  const data = await res.json();
+  return Array.isArray(data) ? data : [];
+}
+
+export interface ResumeStreamChunk {
+  type: string;
+  id?: string;
+  delta?: string;
+  toolCallId?: string;
+  toolName?: string;
+  input?: unknown;
+  output?: unknown;
+  errorText?: string;
+  finishReason?: string;
+  data?: unknown;
+}
+
+export async function streamResume(
+  req: ResumeRequest,
+  token: string | null,
+  onChunk: (chunk: ResumeStreamChunk) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch("./api/chat/resume", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(req),
+    signal,
+  });
+  if (!res.ok) {
+    let errText = `恢复执行失败 (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.error) errText = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(errText);
+  }
+  if (!res.body) {
+    return;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trimEnd();
+    if (!line.startsWith("data: ")) return;
+    const payload = line.slice(6).trim();
+    if (!payload || payload === "[DONE]") return;
+    try {
+      const parsed = JSON.parse(payload) as ResumeStreamChunk;
+      if (parsed && typeof parsed.type === "string") {
+        onChunk(parsed);
+      }
+    } catch {
+      // ignore malformed chunk
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let nlIdx = buffer.indexOf("\n");
+    while (nlIdx >= 0) {
+      const line = buffer.slice(0, nlIdx);
+      buffer = buffer.slice(nlIdx + 1);
+      processLine(line);
+      nlIdx = buffer.indexOf("\n");
+    }
+  }
+  if (buffer.trim()) {
+    processLine(buffer);
+  }
+}
+
 function tryParseJSON(raw: string): unknown {
   try {
     return JSON.parse(raw);
@@ -153,7 +516,7 @@ function tryParseJSON(raw: string): unknown {
 
 /**
  * Converts persisted backend messages into AI SDK UIMessage[] so useChat + assistant-ui
- * render restored conversation history and tool outputs seamlessly.
+ * render restored conversation history, reasoning blocks, and tool arguments/outputs seamlessly.
  */
 export function hydrateToUIMessages(stored: StoredMessage[] = []): UIMessage[] {
   const out: UIMessage[] = [];
@@ -175,17 +538,21 @@ export function hydrateToUIMessages(stored: StoredMessage[] = []): UIMessage[] {
         parts: [{ type: "text", text: m.content }],
       });
     } else if (m.role === "tool") {
+      const parsedInput = m.toolArgs ? tryParseJSON(m.toolArgs) : {};
       const toolPart = {
         type: "dynamic-tool",
         toolName: m.toolName || "tool",
         toolCallId: m.toolCallId || m.id || `tc-${pendingParts.length}`,
         state: "output-available",
-        input: {},
+        input: parsedInput && typeof parsedInput === "object" ? parsedInput : {},
         output: tryParseJSON(m.content),
       } as unknown as UIMessage["parts"][number];
       pendingParts.push(toolPart);
     } else if (m.role === "assistant") {
       const parts: UIMessage["parts"] = [...pendingParts];
+      if (m.reasoning) {
+        parts.push({ type: "reasoning", text: m.reasoning } as UIMessage["parts"][number]);
+      }
       if (m.content) {
         parts.push({ type: "text", text: m.content });
       }

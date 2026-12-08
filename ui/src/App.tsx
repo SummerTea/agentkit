@@ -1,61 +1,160 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from "react";
 import { useChat } from "@ai-sdk/react";
-import { DefaultChatTransport } from "ai";
+import { DefaultChatTransport, type FileUIPart, type UIMessage } from "ai";
 import {
   ActionBarPrimitive,
   AssistantRuntimeProvider,
   MessagePrimitive,
   ThreadPrimitive,
+  type FileMessagePartComponent,
+  type ImageMessagePartComponent,
   type TextMessagePartComponent,
 } from "@assistant-ui/react";
 import { useAISDKRuntime } from "@assistant-ui/react-ai-sdk";
 
 import {
   compactSessionById,
+  deleteAttachment,
   deleteSessionById,
+  executeCommand,
   fetchConfig,
   fetchSessionDetail,
   fetchSessions,
   hydrateToUIMessages,
+  streamResume,
+  uploadAttachments,
+  type ApprovalMode,
+  type AutoApprovalInfo,
+  type CommandSummary,
   type ContextUsage,
+  type InterruptedResult,
+  type ResumeDecisionPayload,
   type SessionSummary,
   type SkillSummary,
   type ToolSummary,
   type UIConfig,
+  type WorkspaceAttachment,
 } from "./api";
 import { useHostBridge } from "./bridge";
 import {
+  ActivityIcon,
+  AlertCircleIcon,
   ArrowDownIcon,
-  ArrowRightIcon,
   ArrowUpIcon,
-  BookOpenIcon,
+  CommandIcon,
   CopyIcon,
+  DownloadIcon,
+  FileIcon,
+  LoaderIcon,
   MinimizeIcon,
   MoonIcon,
   PanelLeftIcon,
+  PaperclipIcon,
   RotateCcwIcon,
-  SparklesIcon,
+  ShieldIcon,
   SquareStopIcon,
   SunIcon,
-  WrenchIcon,
+  TerminalIcon,
   XIcon,
 } from "./components/Icons";
+import { InterruptCard } from "./components/InterruptCard";
 import { Markdown } from "./components/Markdown";
+import { ReasoningBlock } from "./components/ReasoningBlock";
 import { Sidebar } from "./components/Sidebar";
-import { ToolCallCard } from "./components/ToolCallCard";
-import { ToolsDrawer } from "./components/ToolsDrawer";
+import { SlashMenu, type SlashCandidate } from "./components/SlashMenu";
+import {
+  AutoApprovalContext,
+  ImageZoomContext,
+  ToolCallCard,
+  ToolMetaContext,
+} from "./components/ToolCallCard";
+import { ToolsDrawer, type InspectorTab } from "./components/ToolsDrawer";
+import { WelcomeView } from "./components/WelcomeView";
 
 const DEFAULT_CONFIG: UIConfig = {
   title: "AgentKit Assistant",
-  welcome: "可以排查系统状态、调用已绑定工具或进行多轮对话。",
+  welcome: "嵌入式企业运维与工程诊断助手。",
   suggestions: [],
-  maxContextTokens: 256000,
+  maxContextTokens: 128000,
   autoCompactThreshold: 0.85,
+  approvalMode: "auto",
+  allowApprovalModeOverride: false,
+  uploads: { enabled: false },
   tools: [],
   skills: [],
+  commands: [],
 };
 
 const ACTIVE_SESSION_STORAGE_KEY = "agentkit:activeSessionId";
+const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+const AuthTokenContext = createContext<string | null>(null);
+
+interface PendingAttachment {
+  localId: string;
+  name: string;
+  mediaType: string;
+  sizeBytes: number;
+  isImage: boolean;
+  previewUrl?: string;
+  uploading?: boolean;
+  workspace?: WorkspaceAttachment;
+  inlineDataUrl?: string;
+}
+
+function isDirectURL(src: string): boolean {
+  return (
+    src.startsWith("data:") ||
+    src.startsWith("http://") ||
+    src.startsWith("https://") ||
+    src.startsWith("blob:") ||
+    src.startsWith("./") ||
+    src.startsWith("/")
+  );
+}
+
+function isUploadApiURL(src: string): boolean {
+  return src.startsWith("./api/uploads/") || src.startsWith("/api/uploads/");
+}
+
+function decodeWorkspaceUploadPath(src: string): string | undefined {
+  let rest = "";
+  if (src.startsWith("./api/uploads/")) {
+    rest = src.slice("./api/uploads/".length);
+  } else if (src.startsWith("/api/uploads/")) {
+    rest = src.slice("/api/uploads/".length);
+  } else {
+    return undefined;
+  }
+  const clean = rest.split(/[?#]/)[0];
+  try {
+    return clean
+      .split("/")
+      .map((s) => decodeURIComponent(s))
+      .join("/");
+  } catch {
+    return clean;
+  }
+}
+
+function formatFileBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const kib = 1024;
+  const mib = kib * 1024;
+  if (bytes < kib) return `${bytes} B`;
+  if (bytes < mib) return `${(bytes / kib).toFixed(1)} KiB`;
+  return `${(bytes / mib).toFixed(1)} MiB`;
+}
 
 function newId(prefix: string): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -71,16 +170,110 @@ function formatTokens(n: number): string {
   return String(n);
 }
 
+function messageToPlainMarkdown(m: UIMessage): string {
+  const header = m.role === "user" ? "## User" : "## Assistant";
+  const lines: string[] = [header, ""];
+  for (const p of m.parts ?? []) {
+    if (p.type === "text" && "text" in p && p.text) {
+      lines.push(p.text, "");
+    } else if (p.type === "reasoning" && "text" in p && p.text) {
+      lines.push("<details><summary>思考过程</summary>", "", p.text, "", "</details>", "");
+    } else if (p.type === "dynamic-tool" && "toolName" in p) {
+      const tp = p as unknown as { toolName: string; input?: unknown; output?: unknown };
+      lines.push(`> Tool \`${tp.toolName}\``, "");
+      if (tp.input) {
+        lines.push("```json", JSON.stringify(tp.input, null, 2), "```", "");
+      }
+      if (tp.output) {
+        lines.push("```json", JSON.stringify(tp.output, null, 2), "```", "");
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
 const MarkdownTextPart: TextMessagePartComponent = ({ text }) => {
   if (!text) return null;
   return <Markdown content={text} />;
+};
+
+const UserImagePart: ImageMessagePartComponent = ({ image, filename }) => {
+  const authToken = useContext(AuthTokenContext);
+  const [blobSrc, setBlobSrc] = useState<string | null>(null);
+  const needsAuthFetch = Boolean(image && isUploadApiURL(image) && authToken);
+
+  useEffect(() => {
+    if (!needsAuthFetch || !image || !authToken) {
+      setBlobSrc(null);
+      return;
+    }
+    let active = true;
+    let objectUrl: string | null = null;
+    fetch(image, {
+      credentials: "same-origin",
+      headers: { Authorization: `Bearer ${authToken}` },
+    })
+      .then((res) => (res.ok ? res.blob() : Promise.reject(new Error(`status ${res.status}`))))
+      .then((blob) => {
+        if (!active) return;
+        objectUrl = URL.createObjectURL(blob);
+        setBlobSrc(objectUrl);
+      })
+      .catch(() => {
+        if (active) setBlobSrc(null);
+      });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [authToken, image, needsAuthFetch]);
+
+  const openZoom = useCallback((src: string, cap?: string) => {
+    window.dispatchEvent(new CustomEvent("ak:zoom-image", { detail: { src, caption: cap } }));
+  }, []);
+
+  const displaySrc = needsAuthFetch ? blobSrc : image;
+  if (!displaySrc) return null;
+  return (
+    <button
+      type="button"
+      className="ak-user-img-btn"
+      onClick={() => openZoom(displaySrc, filename || "附件图片")}
+    >
+      <img src={displaySrc} alt={filename || "attachment"} className="ak-user-img-thumb" />
+    </button>
+  );
+};
+
+const UserFilePart: FileMessagePartComponent = ({ data, mimeType, filename }) => {
+  if (!data) return null;
+  const src = isDirectURL(data)
+    ? data
+    : mimeType
+      ? `data:${mimeType};base64,${data}`
+      : data;
+  if (mimeType?.startsWith("image/")) {
+    return <UserImagePart type="image" image={src} filename={filename} status={{ type: "complete" }} />;
+  }
+  const wsPath = decodeWorkspaceUploadPath(src);
+  return (
+    <span className="ak-file-pill" title={wsPath || filename || mimeType || "file"}>
+      <FileIcon size={12} />
+      <span>{filename || wsPath || mimeType || "file"}</span>
+    </span>
+  );
 };
 
 function UserMessage() {
   return (
     <MessagePrimitive.Root className="ak-msg ak-msg-user">
       <div className="ak-msg-bubble-user">
-        <MessagePrimitive.Content />
+        <MessagePrimitive.Content
+          components={{
+            Image: UserImagePart,
+            File: UserFilePart,
+          }}
+        />
       </div>
     </MessagePrimitive.Root>
   );
@@ -90,12 +283,13 @@ function AssistantMessage() {
   return (
     <MessagePrimitive.Root className="ak-msg ak-msg-assistant">
       <div className="ak-msg-avatar" aria-hidden="true">
-        <SparklesIcon size={15} />
+        <TerminalIcon size={14} />
       </div>
       <div className="ak-msg-body">
         <MessagePrimitive.Content
           components={{
             Text: MarkdownTextPart,
+            Reasoning: ReasoningBlock,
             tools: {
               Fallback: ToolCallCard,
             },
@@ -121,26 +315,87 @@ function AssistantMessage() {
 }
 
 export function App() {
-  const { isEmbedded, theme, setTheme, context, hasToken, tokenRef, contextRef } = useHostBridge();
+  const {
+    isEmbedded,
+    theme,
+    setTheme,
+    applyDefaultMode,
+    context,
+    hasToken,
+    tokenRef,
+    contextRef,
+    layoutOverride,
+    sidebarOverride,
+    postHostAction,
+  } = useHostBridge();
 
   const [uiConfig, setUIConfig] = useState<UIConfig>(DEFAULT_CONFIG);
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => !isEmbedded && window.innerWidth >= 900);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(
+    () => !isEmbedded && window.innerWidth >= 900,
+  );
+  const [isNarrow, setIsNarrow] = useState<boolean>(() => window.innerWidth < 540);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<"tools" | "workspace">("tools");
+  const [drawerTab, setDrawerTab] = useState<InspectorTab>("tools");
 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [unauthenticated, setUnauthenticated] = useState(false);
   const [activeSessionId, setActiveSessionId] = useState<string>(() => {
     return sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY) || newId("thread");
   });
 
   const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
+  const [toolDurations, setToolDurations] = useState<Record<string, number>>({});
+  const [autoApprovals, setAutoApprovals] = useState<Record<string, AutoApprovalInfo>>({});
+  const [approvalMode, setApprovalMode] = useState<ApprovalMode>("auto");
+  const approvalModeRef = useRef<ApprovalMode>("auto");
+  const allowOverrideRef = useRef<boolean>(false);
+  const [pendingInterrupt, setPendingInterrupt] = useState<InterruptedResult | null>(null);
+  const [resuming, setResuming] = useState(false);
+  const resumeAbortRef = useRef<AbortController | null>(null);
   const [compacting, setCompacting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [input, setInput] = useState("");
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [dragOver, setDragOver] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [zoomedImage, setZoomedImage] = useState<{ src: string; caption?: string } | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  pendingAttachmentsRef.current = pendingAttachments;
+
+  useEffect(() => {
+    return () => {
+      for (const att of pendingAttachmentsRef.current) {
+        if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const onResize = () => setIsNarrow(window.innerWidth < 540);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  useEffect(() => {
+    const onZoom = (e: Event) => {
+      const detail = (e as CustomEvent<{ src: string; caption?: string }>).detail;
+      if (detail?.src) setZoomedImage(detail);
+    };
+    window.addEventListener("ak:zoom-image", onZoom);
+    return () => window.removeEventListener("ak:zoom-image", onZoom);
+  }, []);
+
+  useEffect(() => {
+    if (sidebarOverride !== null) {
+      setSidebarOpen(sidebarOverride);
+    }
+  }, [sidebarOverride]);
 
   useEffect(() => {
     sessionStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, activeSessionId);
@@ -156,9 +411,10 @@ export function App() {
   const refreshSessions = useCallback(async () => {
     setSessionsLoading(true);
     try {
-      const list = await fetchSessions(tokenRef.current);
-      setSessions(list);
-      return list;
+      const res = await fetchSessions(tokenRef.current);
+      setUnauthenticated(res.unauthenticated);
+      setSessions(res.sessions);
+      return res.sessions;
     } catch {
       return [];
     } finally {
@@ -177,7 +433,14 @@ export function App() {
         },
         body: () => {
           const ctx = contextRef.current;
-          return Object.keys(ctx).length > 0 ? { pageContext: ctx } : {};
+          const extra: Record<string, unknown> = {};
+          if (Object.keys(ctx).length > 0) {
+            extra.pageContext = ctx;
+          }
+          if (allowOverrideRef.current) {
+            extra.approvalMode = approvalModeRef.current;
+          }
+          return extra;
         },
       }),
     [contextRef, tokenRef],
@@ -194,6 +457,18 @@ export function App() {
         showNotice(
           `已触发自动压缩（>85%）：${formatTokens(d.beforeTokens ?? 0)} → ${formatTokens(d.afterTokens ?? 0)} tokens`,
         );
+      } else if (part.type === "data-tool-meta" && part.data && typeof part.data === "object") {
+        const d = part.data as { toolCallId?: string; durationMs?: number };
+        if (d.toolCallId && typeof d.durationMs === "number") {
+          setToolDurations((prev) => ({ ...prev, [d.toolCallId!]: d.durationMs! }));
+        }
+      } else if (part.type === "data-approval-auto" && part.data && typeof part.data === "object") {
+        const d = part.data as AutoApprovalInfo;
+        if (d.toolCallId) {
+          setAutoApprovals((prev) => ({ ...prev, [d.toolCallId]: d }));
+        }
+      } else if (part.type === "data-interrupt" && part.data && typeof part.data === "object") {
+        setPendingInterrupt(part.data as InterruptedResult);
       }
     },
     onFinish: () => {
@@ -204,25 +479,51 @@ export function App() {
     },
   });
 
-  const runtime = useAISDKRuntime(chat);
-  const isStreaming = chat.status === "submitted" || chat.status === "streaming";
+  const messagesRef = useRef<UIMessage[]>([]);
+  messagesRef.current = chat.messages;
 
+  const runtime = useAISDKRuntime(chat);
+  const isStreaming = chat.status === "submitted" || chat.status === "streaming" || resuming;
+
+  // Refresh config on mount, auth update, or pageContext change (supports WelcomeProvider).
   useEffect(() => {
     let alive = true;
-    fetchConfig(tokenRef.current)
+    fetchConfig(tokenRef.current, context)
       .then((cfg) => {
         if (!alive) return;
+        const resolvedMode =
+          cfg.approvalMode === "yolo" || cfg.approvalMode === "strict"
+            ? cfg.approvalMode
+            : "auto";
+        allowOverrideRef.current = Boolean(cfg.allowApprovalModeOverride);
+        approvalModeRef.current = resolvedMode;
+        setApprovalMode(resolvedMode);
         setUIConfig({
           title: cfg.title || DEFAULT_CONFIG.title,
           welcome: cfg.welcome || DEFAULT_CONFIG.welcome,
           suggestions: Array.isArray(cfg.suggestions) ? cfg.suggestions : [],
+          model: cfg.model,
+          supportsVision: cfg.supportsVision,
+          theme: cfg.theme,
+          welcomePage: cfg.welcomePage,
+          hasCustomCSS: cfg.hasCustomCSS,
+          hasAuditLogs: cfg.hasAuditLogs,
           maxContextTokens: cfg.maxContextTokens || DEFAULT_CONFIG.maxContextTokens,
           autoCompactThreshold: cfg.autoCompactThreshold ?? DEFAULT_CONFIG.autoCompactThreshold,
+          approvalMode: resolvedMode,
+          allowApprovalModeOverride: Boolean(cfg.allowApprovalModeOverride),
+          workspaceRoot: cfg.workspaceRoot,
+          skillPromptMode: cfg.skillPromptMode,
           agentsMDPath: cfg.agentsMDPath,
           agentsMDPreview: cfg.agentsMDPreview,
+          uploads: cfg.uploads,
           tools: Array.isArray(cfg.tools) ? cfg.tools : [],
           skills: Array.isArray(cfg.skills) ? cfg.skills : [],
+          commands: Array.isArray(cfg.commands) ? cfg.commands : [],
         });
+        if (cfg.theme?.defaultMode) {
+          applyDefaultMode(cfg.theme.defaultMode);
+        }
         if (cfg.title) {
           document.title = cfg.title;
         }
@@ -231,7 +532,7 @@ export function App() {
     return () => {
       alive = false;
     };
-  }, [tokenRef]);
+  }, [applyDefaultMode, context, hasToken, tokenRef]);
 
   const initialHydratedRef = useRef(false);
   useEffect(() => {
@@ -246,7 +547,8 @@ export function App() {
           .then((detail) => {
             if (!alive) return;
             chat.setMessages(hydrateToUIMessages(detail.messages));
-            if (detail.contextUsage) setContextUsage(detail.contextUsage);
+            setContextUsage(detail.contextUsage ?? null);
+            setPendingInterrupt(detail.pendingInterrupt ?? null);
           })
           .catch(() => {});
       }
@@ -258,21 +560,31 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape" && zoomedImage) {
+        setZoomedImage(null);
+        return;
+      }
       if (e.key === "Escape" && isStreaming) {
+        resumeAbortRef.current?.abort();
         void chat.stop();
         void refreshSessions();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [chat, isStreaming, refreshSessions]);
+  }, [chat, isStreaming, refreshSessions, zoomedImage]);
 
   const handleNewChat = useCallback(() => {
     if (isStreaming) {
       void chat.stop();
     }
+    for (const att of pendingAttachmentsRef.current) {
+      if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+    }
     setErrorMessage(null);
     setContextUsage(null);
+    setPendingInterrupt(null);
+    setPendingAttachments([]);
     chat.setMessages([]);
     setActiveSessionId(newId("thread"));
     if (window.innerWidth < 900) {
@@ -280,6 +592,23 @@ export function App() {
     }
     textareaRef.current?.focus();
   }, [chat, isStreaming]);
+
+  const handleExportMarkdown = useCallback(() => {
+    if (chat.messages.length === 0) {
+      showNotice("当前会话暂无内容可导出");
+      return;
+    }
+    const header = `# ${uiConfig.title}\n\n- Session: \`${activeSessionId}\`\n- Exported: ${new Date().toISOString()}\n\n---\n\n`;
+    const body = chat.messages.map(messageToPlainMarkdown).join("\n---\n\n");
+    const blob = new Blob([header + body], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `agentkit-${activeSessionId}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showNotice("已导出 Markdown 对话记录");
+  }, [activeSessionId, chat.messages, showNotice, uiConfig.title]);
 
   const handleCompact = useCallback(async () => {
     if (compacting || isStreaming) return;
@@ -312,53 +641,159 @@ export function App() {
     }
   }, [activeSessionId, chat, compacting, isStreaming, refreshSessions, showNotice, tokenRef]);
 
+  const runClientAction = useCallback(
+    (action: string) => {
+      switch (action) {
+        case "new_chat":
+          handleNewChat();
+          break;
+        case "compact":
+          void handleCompact();
+          break;
+        case "open_tools":
+          setDrawerTab("tools");
+          setDrawerOpen(true);
+          break;
+        case "open_skills":
+          setDrawerTab("workspace");
+          setDrawerOpen(true);
+          break;
+        case "open_logs":
+          setDrawerTab("logs");
+          setDrawerOpen(true);
+          break;
+        case "export_markdown":
+          handleExportMarkdown();
+          break;
+        default:
+          if (action.startsWith("host:")) {
+            const name = action.slice(5);
+            postHostAction(name, { sessionId: activeSessionId });
+            showNotice(`已通知宿主执行动作：${name}`);
+          }
+          break;
+      }
+    },
+    [activeSessionId, handleCompact, handleExportMarkdown, handleNewChat, postHostAction, showNotice],
+  );
+
+  const findRegisteredCommand = useCallback(
+    (rawCmdNoSlash: string): CommandSummary | undefined => {
+      const target = rawCmdNoSlash.toLowerCase();
+      return (uiConfig.commands ?? []).find(
+        (c) =>
+          c.name.toLowerCase() === target ||
+          (c.aliases ?? []).some((al) => al.toLowerCase() === target),
+      );
+    },
+    [uiConfig.commands],
+  );
+
   const handleSend = useCallback(
     async (overrideText?: string) => {
       const text = (overrideText ?? input).trim();
-      if (!text) return;
+      const attachmentsToSend = overrideText ? [] : pendingAttachments;
+      if (!text && attachmentsToSend.length === 0) return;
 
-      if (text.startsWith("/")) {
+      if (attachmentsToSend.some((a) => a.uploading)) {
+        showNotice("附件仍在上传中，请稍候…");
+        return;
+      }
+
+      if (text.startsWith("/") && attachmentsToSend.length === 0) {
         const [cmdRaw, ...restParts] = text.split(/\s+/);
-        const cmd = cmdRaw.toLowerCase();
+        const cmdName = cmdRaw.slice(1).toLowerCase();
         const rest = restParts.join(" ").trim();
 
-        if (cmd === "/compact") {
+        const matchedCmd = findRegisteredCommand(cmdName);
+        if (matchedCmd) {
           setInput("");
-          void handleCompact();
-          return;
+          setSlashDismissed(false);
+          if (matchedCmd.kind === "client") {
+            const clientMap: Record<string, string> = {
+              new: "new_chat",
+              clear: "new_chat",
+              compact: "compact",
+              tools: "open_tools",
+              skills: "open_skills",
+              agents: "open_skills",
+              logs: "open_logs",
+              export: "export_markdown",
+            };
+            const mapped = clientMap[matchedCmd.name.toLowerCase()];
+            if (mapped) {
+              runClientAction(mapped);
+              return;
+            }
+          }
+
+          try {
+            const res = await executeCommand(
+              matchedCmd.name,
+              {
+                args: rest,
+                sessionId: activeSessionId,
+                pageContext: contextRef.current,
+              },
+              tokenRef.current,
+            );
+            if (res.clientAction) {
+              runClientAction(res.clientAction);
+              return;
+            }
+            if (res.notice) {
+              showNotice(res.notice);
+            }
+            if (res.markdown) {
+              const userMsg: UIMessage = {
+                id: newId("cmd_u"),
+                role: "user",
+                parts: [{ type: "text", text }],
+              };
+              const asstMsg: UIMessage = {
+                id: newId("cmd_a"),
+                role: "assistant",
+                parts: [{ type: "text", text: res.markdown }],
+              };
+              chat.setMessages([...chat.messages, userMsg, asstMsg]);
+              return;
+            }
+            if (res.prompt) {
+              if (isStreaming) await chat.stop();
+              await chat.sendMessage({ text: res.prompt });
+              return;
+            }
+            return;
+          } catch (err) {
+            setErrorMessage(err instanceof Error ? err.message : "指令执行失败");
+            return;
+          }
         }
-        if (cmd === "/new" || cmd === "/clear") {
-          setInput("");
-          handleNewChat();
-          return;
-        }
-        if (cmd === "/tools") {
-          setInput("");
-          setDrawerTab("tools");
-          setDrawerOpen(true);
-          return;
-        }
-        if (cmd === "/skills" || cmd === "/agents") {
-          setInput("");
-          setDrawerTab("workspace");
-          setDrawerOpen(true);
-          return;
-        }
+
         const matchedSkill = (uiConfig.skills ?? []).find(
-          (s) => `/${s.name.toLowerCase()}` === cmd,
+          (s) => s.name.toLowerCase() === cmdName,
         );
         if (matchedSkill) {
           const expanded = rest
             ? `请先使用 load_skill 加载技能 "${matchedSkill.name}"，并按其步骤处理：${rest}`
             : `请先使用 load_skill 加载技能 "${matchedSkill.name}"，并按其说明执行检查。`;
           setInput("");
-          await handleSend(expanded);
+          if (isStreaming) await chat.stop();
+          await chat.sendMessage({ text: expanded });
           return;
         }
       }
 
       setErrorMessage(null);
+      setPendingInterrupt(null);
       setInput("");
+      if (!overrideText) {
+        for (const att of attachmentsToSend) {
+          if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+        }
+        setPendingAttachments([]);
+      }
+      setSlashDismissed(false);
       if (textareaRef.current) {
         textareaRef.current.style.height = "auto";
       }
@@ -366,9 +801,53 @@ export function App() {
       if (isStreaming) {
         await chat.stop();
       }
-      await chat.sendMessage({ text });
+      const filesToSend: FileUIPart[] = [];
+      const workspaceAtts: WorkspaceAttachment[] = [];
+      for (const att of attachmentsToSend) {
+        const url = att.workspace?.url || att.inlineDataUrl || "";
+        if (url) {
+          filesToSend.push({
+            type: "file",
+            mediaType: att.mediaType || "application/octet-stream",
+            filename: att.name,
+            url,
+          });
+        }
+        if (att.workspace) {
+          workspaceAtts.push(att.workspace);
+        }
+      }
+      if (filesToSend.length > 0) {
+        const fallbackText = uiConfig.uploads?.enabled
+          ? "请结合附带附件进行分析"
+          : "请结合附带图片进行分析";
+        await chat.sendMessage(
+          {
+            text: text || fallbackText,
+            files: filesToSend,
+          },
+          workspaceAtts.length > 0
+            ? { body: { attachments: workspaceAtts } }
+            : undefined,
+        );
+      } else {
+        await chat.sendMessage({ text });
+      }
     },
-    [chat, handleCompact, handleNewChat, input, isStreaming, uiConfig.skills],
+    [
+      activeSessionId,
+      chat,
+      contextRef,
+      findRegisteredCommand,
+      input,
+      isStreaming,
+      pendingAttachments,
+      runClientAction,
+      showNotice,
+      tokenRef,
+      uiConfig.skills,
+      uiConfig.uploads?.enabled,
+    ],
   );
 
   const handleSelectSession = useCallback(
@@ -381,6 +860,7 @@ export function App() {
         await chat.stop();
       }
       setErrorMessage(null);
+      setPendingInterrupt(null);
       setActiveSessionId(id);
       if (window.innerWidth < 900) {
         setSidebarOpen(false);
@@ -389,6 +869,7 @@ export function App() {
         const detail = await fetchSessionDetail(id, tokenRef.current);
         chat.setMessages(hydrateToUIMessages(detail.messages));
         setContextUsage(detail.contextUsage ?? null);
+        setPendingInterrupt(detail.pendingInterrupt ?? null);
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : "加载历史会话失败");
       }
@@ -411,6 +892,401 @@ export function App() {
     [activeSessionId, handleNewChat, tokenRef],
   );
 
+  const handleResumeDecisions = useCallback(
+    async (decisions: Record<string, ResumeDecisionPayload>) => {
+      if (!pendingInterrupt || resuming) return;
+      setResuming(true);
+      setErrorMessage(null);
+
+      let working = [...messagesRef.current];
+      let liveAssistantIdx = -1;
+      let nextInterrupt: InterruptedResult | null = null;
+      const reasoningPartMap = new Map<string, number>();
+      const textPartMap = new Map<string, number>();
+      const toolPartMap = new Map<string, number>();
+
+      const ensureLiveAssistant = (): number => {
+        if (liveAssistantIdx >= 0 && working[liveAssistantIdx]) {
+          return liveAssistantIdx;
+        }
+        const msg: UIMessage = {
+          id: newId("res"),
+          role: "assistant",
+          parts: [],
+        };
+        working = [...working, msg];
+        liveAssistantIdx = working.length - 1;
+        return liveAssistantIdx;
+      };
+
+      const commitMessages = () => {
+        messagesRef.current = working;
+        chat.setMessages([...working]);
+      };
+
+      try {
+        const controller = new AbortController();
+        resumeAbortRef.current = controller;
+        await streamResume(
+          {
+            sessionId: activeSessionId,
+            checkpointId: pendingInterrupt.checkpointId,
+            approvalMode: allowOverrideRef.current ? approvalModeRef.current : undefined,
+            decisions,
+          },
+          tokenRef.current,
+          (ch) => {
+            if (ch.type === "data-usage" && ch.data && typeof ch.data === "object") {
+              setContextUsage(ch.data as ContextUsage);
+              return;
+            }
+            if (ch.type === "data-tool-meta" && ch.data && typeof ch.data === "object") {
+              const d = ch.data as { toolCallId?: string; durationMs?: number };
+              if (d.toolCallId && typeof d.durationMs === "number") {
+                setToolDurations((prev) => ({ ...prev, [d.toolCallId!]: d.durationMs! }));
+              }
+              return;
+            }
+            if (ch.type === "data-approval-auto" && ch.data && typeof ch.data === "object") {
+              const d = ch.data as AutoApprovalInfo;
+              if (d.toolCallId) {
+                setAutoApprovals((prev) => ({ ...prev, [d.toolCallId]: d }));
+              }
+              return;
+            }
+            if (ch.type === "data-interrupt" && ch.data && typeof ch.data === "object") {
+              nextInterrupt = ch.data as InterruptedResult;
+              return;
+            }
+            if (ch.type === "error" && ch.errorText) {
+              setErrorMessage(ch.errorText);
+              return;
+            }
+
+            if (ch.type === "tool-output-available" && ch.toolCallId) {
+              for (let i = working.length - 1; i >= 0; i--) {
+                const msg = working[i];
+                if (msg.role !== "assistant") continue;
+                const pIdx = (msg.parts ?? []).findIndex(
+                  (p) => (p as unknown as { toolCallId?: string }).toolCallId === ch.toolCallId,
+                );
+                if (pIdx >= 0) {
+                  const nextParts = [...msg.parts];
+                  const curPart = nextParts[pIdx] as unknown as Record<string, unknown>;
+                  nextParts[pIdx] = {
+                    ...curPart,
+                    state: "output-available",
+                    output: ch.output,
+                  } as unknown as UIMessage["parts"][number];
+                  working[i] = { ...msg, parts: nextParts };
+                  commitMessages();
+                  return;
+                }
+              }
+              const idx = ensureLiveAssistant();
+              const cur = working[idx];
+              const nextParts = [
+                ...cur.parts,
+                {
+                  type: "dynamic-tool",
+                  toolCallId: ch.toolCallId,
+                  toolName: ch.toolName || "tool",
+                  state: "output-available",
+                  input: {},
+                  output: ch.output,
+                } as unknown as UIMessage["parts"][number],
+              ];
+              working[idx] = { ...cur, parts: nextParts };
+              commitMessages();
+              return;
+            }
+
+            if (ch.type === "tool-input-start" && ch.toolCallId) {
+              const idx = ensureLiveAssistant();
+              const cur = working[idx];
+              const partIdx = cur.parts.length;
+              toolPartMap.set(ch.toolCallId, partIdx);
+              working[idx] = {
+                ...cur,
+                parts: [
+                  ...cur.parts,
+                  {
+                    type: "dynamic-tool",
+                    toolCallId: ch.toolCallId,
+                    toolName: ch.toolName || "tool",
+                    state: "input-streaming",
+                    input: {},
+                  } as unknown as UIMessage["parts"][number],
+                ],
+              };
+              commitMessages();
+              return;
+            }
+
+            if (ch.type === "tool-input-available" && ch.toolCallId) {
+              const idx = ensureLiveAssistant();
+              const cur = working[idx];
+              const pIdx = toolPartMap.get(ch.toolCallId);
+              const nextPart = {
+                type: "dynamic-tool",
+                toolCallId: ch.toolCallId,
+                toolName: ch.toolName || "tool",
+                state: "input-available",
+                input: ch.input ?? {},
+              } as unknown as UIMessage["parts"][number];
+              const nextParts = [...cur.parts];
+              if (pIdx !== undefined && nextParts[pIdx]) {
+                nextParts[pIdx] = nextPart;
+              } else {
+                toolPartMap.set(ch.toolCallId, nextParts.length);
+                nextParts.push(nextPart);
+              }
+              working[idx] = { ...cur, parts: nextParts };
+              commitMessages();
+              return;
+            }
+
+            if (ch.type === "reasoning-start" && ch.id) {
+              const idx = ensureLiveAssistant();
+              const cur = working[idx];
+              reasoningPartMap.set(ch.id, cur.parts.length);
+              working[idx] = {
+                ...cur,
+                parts: [
+                  ...cur.parts,
+                  { type: "reasoning", text: "" } as UIMessage["parts"][number],
+                ],
+              };
+              commitMessages();
+              return;
+            }
+
+            if (ch.type === "reasoning-delta" && ch.id && ch.delta) {
+              const idx = ensureLiveAssistant();
+              const cur = working[idx];
+              const pIdx = reasoningPartMap.get(ch.id);
+              if (pIdx !== undefined && cur.parts[pIdx]) {
+                const nextParts = [...cur.parts];
+                const prevText = ((nextParts[pIdx] as unknown as { text?: string }).text) ?? "";
+                nextParts[pIdx] = {
+                  type: "reasoning",
+                  text: prevText + ch.delta,
+                } as UIMessage["parts"][number];
+                working[idx] = { ...cur, parts: nextParts };
+                commitMessages();
+              }
+              return;
+            }
+
+            if (ch.type === "text-start" && ch.id) {
+              const idx = ensureLiveAssistant();
+              const cur = working[idx];
+              textPartMap.set(ch.id, cur.parts.length);
+              working[idx] = {
+                ...cur,
+                parts: [...cur.parts, { type: "text", text: "" }],
+              };
+              commitMessages();
+              return;
+            }
+
+            if (ch.type === "text-delta" && ch.id && ch.delta) {
+              const idx = ensureLiveAssistant();
+              const cur = working[idx];
+              const pIdx = textPartMap.get(ch.id);
+              if (pIdx !== undefined && cur.parts[pIdx]) {
+                const nextParts = [...cur.parts];
+                const prevText = ((nextParts[pIdx] as { text?: string }).text) ?? "";
+                nextParts[pIdx] = { type: "text", text: prevText + ch.delta };
+                working[idx] = { ...cur, parts: nextParts };
+                commitMessages();
+              }
+            }
+          },
+          resumeAbortRef.current?.signal,
+        );
+        setPendingInterrupt(nextInterrupt);
+        void refreshSessions();
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === "AbortError")) {
+          setErrorMessage(err instanceof Error ? err.message : "恢复执行失败");
+        }
+      } finally {
+        resumeAbortRef.current = null;
+        setResuming(false);
+      }
+    },
+    [activeSessionId, chat, pendingInterrupt, refreshSessions, resuming, tokenRef],
+  );
+
+  const handleAttachFiles = useCallback(
+    (fileList: FileList | File[]) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+
+      if (uiConfig.uploads?.enabled) {
+        const maxFiles = uiConfig.uploads.maxFilesPerRequest || 10;
+        const maxBytes = uiConfig.uploads.maxFileBytes || 20 * 1024 * 1024;
+        const allowedExts = (uiConfig.uploads.allowedExtensions ?? []).map((e) => e.toLowerCase());
+        const remaining = Math.max(0, maxFiles - pendingAttachmentsRef.current.length);
+        if (remaining <= 0) {
+          showNotice(`单次最多附加 ${maxFiles} 个文件`);
+          return;
+        }
+
+        const acceptedFiles: File[] = [];
+        const optimisticItems: PendingAttachment[] = [];
+        for (const f of files) {
+          if (acceptedFiles.length >= remaining) {
+            showNotice(`单次最多附加 ${maxFiles} 个文件（已忽略多余文件）`);
+            break;
+          }
+          if (allowedExts.length > 0) {
+            const dotIdx = f.name.lastIndexOf(".");
+            const ext = dotIdx >= 0 ? f.name.slice(dotIdx).toLowerCase() : "";
+            if (!ext || !allowedExts.includes(ext)) {
+              showNotice(`不支持的文件类型：${f.name}（允许：${allowedExts.join(", ")}）`);
+              continue;
+            }
+          }
+          if (f.size > maxBytes) {
+            showNotice(`文件 ${f.name} 超过 ${formatFileBytes(maxBytes)} 上限`);
+            continue;
+          }
+          const isImg = f.type.startsWith("image/");
+          acceptedFiles.push(f);
+          optimisticItems.push({
+            localId: newId("att"),
+            name: f.name || "attachment",
+            mediaType: f.type || "application/octet-stream",
+            sizeBytes: f.size,
+            isImage: isImg,
+            previewUrl: isImg ? URL.createObjectURL(f) : undefined,
+            uploading: true,
+          });
+        }
+
+        if (acceptedFiles.length === 0) return;
+        setPendingAttachments((prev) => [...prev, ...optimisticItems]);
+
+        const ids = optimisticItems.map((item) => item.localId);
+        void uploadAttachments(acceptedFiles, activeSessionId, tokenRef.current)
+          .then((uploaded) => {
+            setPendingAttachments((prev) =>
+              prev.flatMap((item) => {
+                const idx = ids.indexOf(item.localId);
+                if (idx < 0) return [item];
+                const meta = uploaded[idx];
+                if (!meta) {
+                  if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+                  return [];
+                }
+                return [
+                  {
+                    ...item,
+                    name: meta.name || item.name,
+                    mediaType: meta.mediaType || item.mediaType,
+                    sizeBytes: meta.sizeBytes ?? item.sizeBytes,
+                    isImage: meta.isImage,
+                    uploading: false,
+                    workspace: meta,
+                  },
+                ];
+              }),
+            );
+          })
+          .catch((err) => {
+            for (const item of optimisticItems) {
+              if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+            }
+            setPendingAttachments((prev) => prev.filter((item) => !ids.includes(item.localId)));
+            setErrorMessage(err instanceof Error ? err.message : "附件上传失败");
+          });
+        return;
+      }
+
+      for (const f of files) {
+        if (!f.type.startsWith("image/")) {
+          showNotice(`仅支持图片附件（已忽略 ${f.name}）`);
+          continue;
+        }
+        if (f.size > MAX_ATTACHMENT_BYTES) {
+          showNotice(`图片 ${f.name} 超过 4MB 上限`);
+          continue;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          const url = typeof reader.result === "string" ? reader.result : "";
+          if (!url) return;
+          setPendingAttachments((prev) => [
+            ...prev.slice(0, 3),
+            {
+              localId: newId("img"),
+              name: f.name || "pasted-image.png",
+              mediaType: f.type,
+              sizeBytes: f.size,
+              isImage: true,
+              previewUrl: url,
+              inlineDataUrl: url,
+            },
+          ]);
+        };
+        reader.readAsDataURL(f);
+      }
+    },
+    [activeSessionId, showNotice, tokenRef, uiConfig.uploads],
+  );
+
+  const handleRemoveAttachment = useCallback(
+    (att: PendingAttachment) => {
+      if (att.previewUrl && att.previewUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(att.previewUrl);
+      }
+      setPendingAttachments((prev) => prev.filter((item) => item.localId !== att.localId));
+      if (att.workspace?.path) {
+        void deleteAttachment(att.workspace.path, tokenRef.current).catch(() => {});
+      }
+    },
+    [tokenRef],
+  );
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === "file" && (uiConfig.uploads?.enabled || item.type.startsWith("image/"))) {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      handleAttachFiles(files);
+    }
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    setDragOver(true);
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDragOver(false);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    setDragOver(false);
+    const files = e.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+    e.preventDefault();
+    handleAttachFiles(files);
+  };
+
   const handleTryTool = (tool: ToolSummary) => {
     setInput(`请调用 ${tool.name} 工具并解释结果`);
     textareaRef.current?.focus();
@@ -421,301 +1297,559 @@ export function App() {
     textareaRef.current?.focus();
   };
 
+  const tools = uiConfig.tools ?? [];
+  const skills = uiConfig.skills ?? [];
+  const commands = uiConfig.commands ?? [];
+  const contextKeys = Object.keys(context);
+
+  const slashCandidates = useMemo<SlashCandidate[]>(() => {
+    if (slashDismissed || !input.startsWith("/") || input.includes(" ")) return [];
+    const q = input.toLowerCase();
+    const all: SlashCandidate[] = [
+      ...commands.map((c) => ({
+        cmd: `/${c.name}`,
+        argsHint: c.argsHint,
+        desc: c.description,
+        category: c.category || "扩展指令",
+        kind: "command" as const,
+        commandKind: c.kind,
+      })),
+      ...skills.map((s) => ({
+        cmd: `/${s.name}`,
+        desc: s.description || "调用工作区技能",
+        category: "工作区 Skills",
+        kind: "skill" as const,
+      })),
+    ];
+    return all.filter((item) => item.cmd.toLowerCase().startsWith(q));
+  }, [commands, input, skills, slashDismissed]);
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [input, slashCandidates.length]);
+
+  const handleSelectSlash = useCallback(
+    (item: SlashCandidate) => {
+      if (item.kind === "command" && item.commandKind === "client") {
+        void handleSend(item.cmd);
+      } else if (item.kind === "command" && item.commandKind === "action" && !item.argsHint) {
+        void handleSend(item.cmd);
+      } else {
+        setInput(`${item.cmd} `);
+        setSlashDismissed(false);
+        textareaRef.current?.focus();
+      }
+    },
+    [handleSend],
+  );
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashCandidates.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashIndex((i) => (i + 1) % slashCandidates.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashIndex((i) => (i - 1 + slashCandidates.length) % slashCandidates.length);
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const picked = slashCandidates[slashIndex] ?? slashCandidates[0];
+        if (picked) {
+          setInput(`${picked.cmd} `);
+        }
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+        e.preventDefault();
+        const picked = slashCandidates[slashIndex] ?? slashCandidates[0];
+        if (picked) {
+          handleSelectSlash(picked);
+          return;
+        }
+      }
+    }
+
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void handleSend();
     }
   };
 
-  const tools = uiConfig.tools ?? [];
-  const skills = uiConfig.skills ?? [];
-  const contextKeys = Object.keys(context);
-
-  const slashCandidates = useMemo(() => {
-    if (!input.startsWith("/") || input.includes(" ")) return [];
-    const q = input.toLowerCase();
-    const base = [
-      { cmd: "/compact", desc: "压缩当前会话上下文" },
-      { cmd: "/new", desc: "新建空白对话" },
-      { cmd: "/tools", desc: "查看已绑定工具列表" },
-      { cmd: "/skills", desc: "查看 Skills 与 AGENTS.md" },
-      ...skills.map((s) => ({ cmd: `/${s.name}`, desc: s.description || "调用工作区技能" })),
-    ];
-    return base.filter((item) => item.cmd.toLowerCase().startsWith(q));
-  }, [input, skills]);
+  const showThinkingIndicator = useMemo(() => {
+    if (!isStreaming) return false;
+    const last = chat.messages[chat.messages.length - 1];
+    if (!last || last.role === "user") return true;
+    const hasRenderablePart = (last.parts ?? []).some((p) => {
+      if (p.type === "text" || p.type === "reasoning") {
+        return Boolean("text" in p && p.text);
+      }
+      return p.type !== "step-start";
+    });
+    return !hasRenderablePart;
+  }, [chat.messages, isStreaming]);
 
   const maxCtx = contextUsage?.maxContextTokens || uiConfig.maxContextTokens || 256000;
   const usedCtx = contextUsage?.totalTokens ?? 0;
   const pctCtx = contextUsage?.percent ?? 0;
   const meterTone = pctCtx >= 85 ? "is-danger" : pctCtx >= 65 ? "is-warn" : "is-ok";
+  const showCtxMeter = chat.messages.length > 0 || usedCtx > 0;
+  const hasUploadingAttachments = pendingAttachments.some((a) => a.uploading);
+  const uploadsEnabled = Boolean(uiConfig.uploads?.enabled);
+  const fileAccept = uploadsEnabled
+    ? (uiConfig.uploads?.allowedExtensions?.length
+        ? uiConfig.uploads.allowedExtensions.join(",")
+        : undefined)
+    : "image/png,image/jpeg,image/gif,image/webp";
 
   return (
+    <AuthTokenContext.Provider value={hasToken ? tokenRef.current : null}>
     <AssistantRuntimeProvider runtime={runtime}>
-      <div className={`ak-layout ${isEmbedded ? "ak-embedded" : ""}`}>
-        <Sidebar
-          open={sidebarOpen}
-          sessions={sessions}
-          activeSessionId={activeSessionId}
-          loading={sessionsLoading}
-          toolCount={tools.length}
-          skillCount={skills.length}
-          hasAgentsMD={Boolean(uiConfig.agentsMDPath)}
-          onNewChat={handleNewChat}
-          onSelectSession={(id) => void handleSelectSession(id)}
-          onDeleteSession={(id) => void handleDeleteSession(id)}
-          onOpenTools={() => {
-            setDrawerTab("tools");
-            setDrawerOpen(true);
-          }}
-          onOpenWorkspace={() => {
-            setDrawerTab("workspace");
-            setDrawerOpen(true);
-          }}
-          onClose={() => setSidebarOpen(false)}
-        />
+      <ToolMetaContext.Provider value={toolDurations}>
+        <AutoApprovalContext.Provider value={autoApprovals}>
+          <ImageZoomContext.Provider
+            value={(src, caption) => setZoomedImage({ src, caption })}
+          >
+          <div className={`ak-layout ${isEmbedded ? "ak-embedded" : ""}`}>
+            <Sidebar
+              open={sidebarOpen}
+              sessions={sessions}
+              activeSessionId={activeSessionId}
+              loading={sessionsLoading}
+              toolCount={tools.length}
+              skillCount={skills.length}
+              hasAgentsMD={Boolean(uiConfig.agentsMDPath)}
+              hasAuditLogs={uiConfig.hasAuditLogs !== false}
+              onNewChat={handleNewChat}
+              onSelectSession={(id) => void handleSelectSession(id)}
+              onDeleteSession={(id) => void handleDeleteSession(id)}
+              onOpenTools={() => {
+                setDrawerTab("tools");
+                setDrawerOpen(true);
+              }}
+              onOpenWorkspace={() => {
+                setDrawerTab("workspace");
+                setDrawerOpen(true);
+              }}
+              onOpenLogs={() => {
+                setDrawerTab("logs");
+                setDrawerOpen(true);
+              }}
+              onClose={() => setSidebarOpen(false)}
+            />
 
-        <div className="ak-main">
-          <header className="ak-header">
-            <div className="ak-header-left">
-              <button
-                type="button"
-                className="ak-ghost-btn"
-                onClick={() => setSidebarOpen((v) => !v)}
-                title={sidebarOpen ? "收起侧边栏" : "展开侧边栏"}
-              >
-                <PanelLeftIcon size={17} />
-              </button>
-              <div className="ak-brand">
-                <span className="ak-brand-mark">
-                  <SparklesIcon size={14} />
-                </span>
-                <h1 className="ak-title">{uiConfig.title}</h1>
-              </div>
-              {contextKeys.length > 0 && (
-                <span className="ak-pill" title={JSON.stringify(context, null, 2)}>
-                  {contextKeys.slice(0, 2).join(" · ")}
-                </span>
-              )}
-              {isEmbedded && hasToken && <span className="ak-pill ak-pill-ok">Bearer</span>}
-            </div>
+            <div className="ak-main">
+              <header className="ak-header">
+                <div className="ak-header-left">
+                  <button
+                    type="button"
+                    className="ak-ghost-btn"
+                    onClick={() => setSidebarOpen((v) => !v)}
+                    title={sidebarOpen ? "收起侧边栏" : "展开侧边栏"}
+                  >
+                    <PanelLeftIcon size={16} />
+                  </button>
+                  <div className="ak-brand">
+                    <span className="ak-brand-mark">
+                      <TerminalIcon size={13} />
+                    </span>
+                    <h1 className="ak-title">{uiConfig.title}</h1>
+                  </div>
+                  {uiConfig.model && !isNarrow && (
+                    <span className="ak-pill ak-pill-mono">{uiConfig.model}</span>
+                  )}
+                  {contextKeys.length > 0 && (
+                    <span className="ak-pill" title={JSON.stringify(context, null, 2)}>
+                      {contextKeys.slice(0, 2).join(" · ")}
+                    </span>
+                  )}
+                  {isEmbedded && hasToken && <span className="ak-pill ak-pill-ok">Auth</span>}
+                </div>
 
-            <div className="ak-header-right">
-              <div
-                className={`ak-ctx-meter ${meterTone}`}
-                title={`上下文用量：${usedCtx} / ${maxCtx} tokens（>${Math.round((uiConfig.autoCompactThreshold ?? 0.85) * 100)}% 自动压缩）`}
-              >
-                <span className="ak-ctx-bar">
-                  <span className="ak-ctx-fill" style={{ width: `${Math.min(100, pctCtx)}%` }} />
-                </span>
-                <span className="ak-ctx-text">
-                  {formatTokens(usedCtx)} / {formatTokens(maxCtx)}
-                </span>
-                <button
-                  type="button"
-                  className="ak-ctx-compact-btn"
-                  disabled={compacting || isStreaming || chat.messages.length <= 2}
-                  onClick={() => void handleCompact()}
-                  title="压缩上下文 (/compact)"
-                >
-                  <MinimizeIcon size={12} />
-                  <span>{compacting ? "压缩中" : "压缩"}</span>
-                </button>
-              </div>
-
-              <button
-                type="button"
-                className="ak-ghost-btn"
-                onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-                title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
-              >
-                {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
-              </button>
-            </div>
-          </header>
-
-          {notice && (
-            <div className="ak-toast ak-toast-ok" role="status">
-              <span>{notice}</span>
-              <button type="button" className="ak-toast-close" onClick={() => setNotice(null)}>
-                <XIcon size={14} />
-              </button>
-            </div>
-          )}
-
-          {errorMessage && (
-            <div className="ak-toast ak-toast-err" role="alert">
-              <span>{errorMessage}</span>
-              <button
-                type="button"
-                className="ak-toast-close"
-                onClick={() => setErrorMessage(null)}
-              >
-                <XIcon size={14} />
-              </button>
-            </div>
-          )}
-
-          <ThreadPrimitive.Root className="ak-thread-root">
-            <ThreadPrimitive.Viewport className="ak-viewport">
-              <div className="ak-column">
-                <ThreadPrimitive.Empty>
-                  <div className="ak-empty">
-                    <div className="ak-empty-glow" aria-hidden="true" />
-                    <div className="ak-empty-logo">
-                      <SparklesIcon size={24} />
+                <div className="ak-header-right">
+                  {showCtxMeter && (
+                    <div
+                      className={`ak-ctx-meter ${meterTone}`}
+                      title={`上下文用量：${usedCtx} / ${maxCtx} tokens（>${Math.round((uiConfig.autoCompactThreshold ?? 0.85) * 100)}% 自动压缩）`}
+                    >
+                      <span className="ak-ctx-bar">
+                        <span
+                          className="ak-ctx-fill"
+                          style={{ width: `${Math.min(100, pctCtx)}%` }}
+                        />
+                      </span>
+                      <span className="ak-ctx-text">
+                        {formatTokens(usedCtx)}/{formatTokens(maxCtx)}
+                      </span>
+                      <button
+                        type="button"
+                        className="ak-ctx-compact-btn"
+                        disabled={compacting || isStreaming || chat.messages.length <= 2}
+                        onClick={() => void handleCompact()}
+                        title="压缩上下文 (/compact)"
+                      >
+                        <MinimizeIcon size={11} />
+                        <span>{compacting ? "压缩中" : "压缩"}</span>
+                      </button>
                     </div>
-                    <h2 className="ak-empty-title">{uiConfig.title}</h2>
-                    <p className="ak-empty-desc">{uiConfig.welcome}</p>
-                    {uiConfig.suggestions && uiConfig.suggestions.length > 0 && (
-                      <div className="ak-suggestions">
-                        {uiConfig.suggestions.map((prompt) => (
-                          <button
-                            key={prompt}
-                            type="button"
-                            className="ak-suggestion-btn"
-                            onClick={() => void handleSend(prompt)}
-                          >
-                            <span className="ak-suggestion-text">{prompt}</span>
-                            <ArrowRightIcon size={14} className="ak-suggestion-arrow" />
-                          </button>
-                        ))}
+                  )}
+
+                  {chat.messages.length > 0 && (
+                    <button
+                      type="button"
+                      className="ak-ghost-btn"
+                      onClick={handleExportMarkdown}
+                      title="导出当前对话 (/export)"
+                    >
+                      <DownloadIcon size={15} />
+                    </button>
+                  )}
+
+                  {uiConfig.hasAuditLogs !== false && (
+                    <button
+                      type="button"
+                      className="ak-ghost-btn"
+                      onClick={() => {
+                        setDrawerTab("logs");
+                        setDrawerOpen(true);
+                      }}
+                      title="审计日志 (/logs)"
+                    >
+                      <ActivityIcon size={15} />
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="ak-ghost-btn"
+                    onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+                    title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
+                  >
+                    {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+                  </button>
+                </div>
+              </header>
+
+              {unauthenticated && !hasToken && (
+                <div className="ak-auth-banner" role="alert">
+                  <ShieldIcon size={14} />
+                  <span>
+                    当前未携带认证凭据（401）：请通过宿主登录态 Cookie 或 iframe{" "}
+                    <code>postMessage</code> 注入 Bearer Token。
+                  </span>
+                </div>
+              )}
+
+              {notice && (
+                <div className="ak-toast ak-toast-ok" role="status">
+                  <span>{notice}</span>
+                  <button
+                    type="button"
+                    className="ak-toast-close"
+                    onClick={() => setNotice(null)}
+                  >
+                    <XIcon size={14} />
+                  </button>
+                </div>
+              )}
+
+              {errorMessage && (
+                <div className="ak-toast ak-toast-err" role="alert">
+                  <AlertCircleIcon size={14} />
+                  <span>{errorMessage}</span>
+                  <button
+                    type="button"
+                    className="ak-toast-close"
+                    onClick={() => setErrorMessage(null)}
+                  >
+                    <XIcon size={14} />
+                  </button>
+                </div>
+              )}
+
+              <ThreadPrimitive.Root className="ak-thread-root">
+                <ThreadPrimitive.Viewport className="ak-viewport">
+                  <div className="ak-column">
+                    <ThreadPrimitive.Empty>
+                      <WelcomeView
+                        uiConfig={uiConfig}
+                        layoutOverride={layoutOverride}
+                        isNarrow={isNarrow}
+                        onSendPrompt={(prompt) => void handleSend(prompt)}
+                        onRunCommand={(cmd) => void handleSend(cmd)}
+                      />
+                    </ThreadPrimitive.Empty>
+
+                    <ThreadPrimitive.Messages
+                      components={{
+                        UserMessage,
+                        AssistantMessage,
+                      }}
+                    />
+
+                    {pendingInterrupt && (
+                      <InterruptCard
+                        interrupt={pendingInterrupt}
+                        submitting={resuming}
+                        onSubmit={(decisions) => void handleResumeDecisions(decisions)}
+                      />
+                    )}
+
+                    {showThinkingIndicator && (
+                      <div className="ak-thinking">
+                        <span className="ak-thinking-dots" aria-hidden="true">
+                          <i />
+                          <i />
+                          <i />
+                        </span>
+                        <span>正在调度模型与工具…</span>
                       </div>
                     )}
                   </div>
-                </ThreadPrimitive.Empty>
+                </ThreadPrimitive.Viewport>
 
-                <ThreadPrimitive.Messages
-                  components={{
-                    UserMessage,
-                    AssistantMessage,
-                  }}
-                />
-              </div>
-            </ThreadPrimitive.Viewport>
+                <ThreadPrimitive.ScrollToBottom
+                  className="ak-scroll-bottom"
+                  title="回到底部"
+                >
+                  <ArrowDownIcon size={15} />
+                </ThreadPrimitive.ScrollToBottom>
+              </ThreadPrimitive.Root>
 
-            <ThreadPrimitive.ScrollToBottom className="ak-scroll-bottom" title="回到底部">
-              <ArrowDownIcon size={15} />
-            </ThreadPrimitive.ScrollToBottom>
-          </ThreadPrimitive.Root>
+              <div className="ak-composer-wrap">
+                <div className="ak-composer-inner">
+                  <SlashMenu
+                    items={slashCandidates}
+                    activeIndex={slashIndex}
+                    onHover={setSlashIndex}
+                    onSelect={handleSelectSlash}
+                  />
 
-          <div className="ak-composer-wrap">
-            <div className="ak-composer-inner">
-              {slashCandidates.length > 0 && (
-                <div className="ak-slash-menu">
-                  {slashCandidates.map((item) => (
-                    <button
-                      key={item.cmd}
-                      type="button"
-                      className="ak-slash-item"
-                      onClick={() => {
-                        if (
-                          item.cmd === "/compact" ||
-                          item.cmd === "/new" ||
-                          item.cmd === "/tools" ||
-                          item.cmd === "/skills"
-                        ) {
-                          void handleSend(item.cmd);
-                        } else {
-                          setInput(`${item.cmd} `);
-                          textareaRef.current?.focus();
+                  <div
+                    className={`ak-composer ${isStreaming ? "is-streaming" : ""} ${dragOver ? "is-dragover" : ""}`}
+                    onDragOver={handleDragOver}
+                    onDragLeave={handleDragLeave}
+                    onDrop={handleDrop}
+                  >
+                    {pendingAttachments.length > 0 && (
+                      <div className="ak-attach-strip">
+                        {pendingAttachments.map((att) => (
+                          <div
+                            key={att.localId}
+                            className={`ak-attach-chip ${att.uploading ? "is-uploading" : ""}`}
+                            title={att.workspace?.path || att.name}
+                          >
+                            {att.uploading ? (
+                              <span className="ak-attach-icon">
+                                <LoaderIcon size={13} className="ak-spin" />
+                              </span>
+                            ) : att.isImage && att.previewUrl ? (
+                              <img src={att.previewUrl} alt={att.name} />
+                            ) : (
+                              <span className="ak-attach-icon">
+                                <FileIcon size={13} />
+                              </span>
+                            )}
+                            <span className="ak-attach-name">{att.name}</span>
+                            <span className="ak-attach-size">{formatFileBytes(att.sizeBytes)}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveAttachment(att)}
+                              title="移除附件"
+                            >
+                              <XIcon size={12} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <textarea
+                      ref={textareaRef}
+                      className="ak-composer-input"
+                      value={input}
+                      onChange={(e) => {
+                        setInput(e.target.value);
+                        setSlashDismissed(false);
+                        e.target.style.height = "auto";
+                        e.target.style.height = `${Math.min(e.target.scrollHeight, 180)}px`;
+                      }}
+                      onKeyDown={handleKeyDown}
+                      onPaste={handlePaste}
+                      placeholder={
+                        isStreaming
+                          ? "生成中… 直接输入回车可插话，按 Esc 中断"
+                          : uploadsEnabled
+                            ? "输入问题、拖拽或粘贴文件/图片，或输入 / 调起指令面板…"
+                            : "输入问题、粘贴图片，或输入 / 调起指令面板…"
+                      }
+                      rows={1}
+                    />
+
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept={fileAccept}
+                      multiple
+                      hidden
+                      onChange={(e) => {
+                        if (e.target.files) {
+                          handleAttachFiles(e.target.files);
+                          e.target.value = "";
                         }
                       }}
-                    >
-                      <code>{item.cmd}</code>
-                      <span>{item.desc}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
+                    />
 
-              <div className={`ak-composer ${isStreaming ? "is-streaming" : ""}`}>
-                <textarea
-                  ref={textareaRef}
-                  className="ak-composer-input"
-                  value={input}
-                  onChange={(e) => {
-                    setInput(e.target.value);
-                    e.target.style.height = "auto";
-                    e.target.style.height = `${Math.min(e.target.scrollHeight, 180)}px`;
-                  }}
-                  onKeyDown={handleKeyDown}
-                  placeholder={
-                    isStreaming
-                      ? "生成中… 直接输入内容回车可「插话」，按 Esc 中断"
-                      : "发消息给助手，或输入 / 触发技能与指令…"
-                  }
-                  rows={1}
-                />
+                    <div className="ak-composer-bar">
+                      <div className="ak-composer-tools">
+                        <button
+                          type="button"
+                          className="ak-chip-btn"
+                          onClick={() => fileInputRef.current?.click()}
+                          title={uploadsEnabled ? "上传附件到工作区" : "上传图片附件"}
+                        >
+                          <PaperclipIcon size={13} />
+                          {!isNarrow && <span>{uploadsEnabled ? "附件" : "图片"}</span>}
+                        </button>
+                        <button
+                          type="button"
+                          className="ak-chip-btn"
+                          onClick={() => {
+                            setInput("/");
+                            setSlashDismissed(false);
+                            textareaRef.current?.focus();
+                          }}
+                          title="打开 / 指令面板"
+                        >
+                          <CommandIcon size={13} />
+                          {!isNarrow && <span>指令</span>}
+                        </button>
 
-                <div className="ak-composer-bar">
-                  <div className="ak-composer-tools">
-                    <button
-                      type="button"
-                      className="ak-chip-btn"
-                      onClick={() => {
-                        setDrawerTab("tools");
-                        setDrawerOpen(true);
-                      }}
-                    >
-                      <WrenchIcon size={13} />
-                      <span>工具 {tools.length}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="ak-chip-btn"
-                      onClick={() => {
-                        setDrawerTab("workspace");
-                        setDrawerOpen(true);
-                      }}
-                    >
-                      <BookOpenIcon size={13} />
-                      <span>Skills {skills.length}</span>
-                    </button>
+                        <div
+                          className={`ak-mode-switch ${uiConfig.allowApprovalModeOverride ? "" : "is-locked"}`}
+                          role="group"
+                          aria-label="审批模式"
+                          title={
+                            uiConfig.allowApprovalModeOverride
+                              ? "切换工具执行审批策略（Auto / YOLO / Strict）"
+                              : `当前由服务端策略固定为 ${approvalMode.toUpperCase()} 模式`
+                          }
+                        >
+                          {(
+                            [
+                              { id: "auto", label: "Auto", desc: "旁路模型自动评估风险" },
+                              { id: "yolo", label: "YOLO", desc: "自动放行确认工具（表单仍交互）" },
+                              { id: "strict", label: "Strict", desc: "高危工具一律人工审批" },
+                            ] as const
+                          ).map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              disabled={!uiConfig.allowApprovalModeOverride}
+                              className={`ak-mode-btn ${approvalMode === m.id ? "is-active" : ""} is-${m.id}`}
+                              title={m.desc}
+                              onClick={() => {
+                                if (!uiConfig.allowApprovalModeOverride) return;
+                                approvalModeRef.current = m.id;
+                                setApprovalMode(m.id);
+                              }}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="ak-composer-actions">
+                        {isStreaming && (
+                          <button
+                            type="button"
+                            className="ak-stop-circle"
+                            onClick={() => {
+                              resumeAbortRef.current?.abort();
+                              void chat.stop();
+                              void refreshSessions();
+                            }}
+                            title="中断当前生成 (Esc)"
+                          >
+                            <SquareStopIcon size={14} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="ak-send-circle"
+                          disabled={hasUploadingAttachments || (!input.trim() && pendingAttachments.length === 0)}
+                          onClick={() => void handleSend()}
+                          title={hasUploadingAttachments ? "附件上传中…" : isStreaming ? "插话发送" : "发送 (Enter)"}
+                        >
+                          <ArrowUpIcon size={15} />
+                        </button>
+                      </div>
+                    </div>
                   </div>
 
-                  <div className="ak-composer-actions">
-                    {isStreaming && (
-                      <button
-                        type="button"
-                        className="ak-stop-circle"
-                        onClick={() => {
-                          void chat.stop();
-                          void refreshSessions();
-                        }}
-                        title="中断当前生成 (Esc)"
-                      >
-                        <SquareStopIcon size={15} />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="ak-send-circle"
-                      disabled={!input.trim()}
-                      onClick={() => void handleSend()}
-                      title={isStreaming ? "插话发送" : "发送 (Enter)"}
-                    >
-                      <ArrowUpIcon size={16} />
-                    </button>
-                  </div>
+                  {uiConfig.welcomePage?.footerNote && (
+                    <div className="ak-composer-footer">
+                      {uiConfig.welcomePage.footerNote}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
-          </div>
-        </div>
 
-        <ToolsDrawer
-          open={drawerOpen}
-          initialTab={drawerTab}
-          tools={tools}
-          skills={skills}
-          agentsMDPath={uiConfig.agentsMDPath}
-          agentsMDPreview={uiConfig.agentsMDPreview}
-          onClose={() => setDrawerOpen(false)}
-          onTryTool={handleTryTool}
-          onTrySkill={handleTrySkill}
-        />
-      </div>
+            <ToolsDrawer
+              open={drawerOpen}
+              initialTab={drawerTab}
+              tools={tools}
+              skills={skills}
+              agentsMDPath={uiConfig.agentsMDPath}
+              agentsMDPreview={uiConfig.agentsMDPreview}
+              hasAuditLogs={uiConfig.hasAuditLogs !== false}
+              token={tokenRef.current}
+              onClose={() => setDrawerOpen(false)}
+              onTryTool={handleTryTool}
+              onTrySkill={handleTrySkill}
+            />
+
+            {zoomedImage && (
+              <div
+                className="ak-modal-backdrop"
+                onClick={() => setZoomedImage(null)}
+                role="dialog"
+                aria-modal="true"
+              >
+                <div className="ak-zoom-modal" onClick={(e) => e.stopPropagation()}>
+                  <div className="ak-zoom-head">
+                    <span>{zoomedImage.caption || "图片预览"}</span>
+                    <button
+                      type="button"
+                      className="ak-ghost-btn"
+                      onClick={() => setZoomedImage(null)}
+                    >
+                      <XIcon size={15} />
+                    </button>
+                  </div>
+                  <img
+                    src={zoomedImage.src}
+                    alt={zoomedImage.caption || "preview"}
+                    className="ak-zoom-img"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+          </ImageZoomContext.Provider>
+        </AutoApprovalContext.Provider>
+      </ToolMetaContext.Provider>
     </AssistantRuntimeProvider>
+    </AuthTokenContext.Provider>
   );
 }

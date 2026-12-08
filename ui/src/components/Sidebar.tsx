@@ -1,5 +1,5 @@
 import type { SessionSummary } from "../api";
-import { BookOpenIcon, PlusIcon, TrashIcon, WrenchIcon } from "./Icons";
+import { ActivityIcon, BookOpenIcon, PlusIcon, TrashIcon, WrenchIcon } from "./Icons";
 
 interface SidebarProps {
   open: boolean;
@@ -9,11 +9,13 @@ interface SidebarProps {
   toolCount: number;
   skillCount: number;
   hasAgentsMD: boolean;
+  hasAuditLogs: boolean;
   onNewChat: () => void;
   onSelectSession: (id: string) => void;
   onDeleteSession: (id: string) => void;
   onOpenTools: () => void;
   onOpenWorkspace: () => void;
+  onOpenLogs: () => void;
   onClose: () => void;
 }
 
@@ -37,11 +39,13 @@ export function Sidebar({
   toolCount,
   skillCount,
   hasAgentsMD,
+  hasAuditLogs,
   onNewChat,
   onSelectSession,
   onDeleteSession,
   onOpenTools,
   onOpenWorkspace,
+  onOpenLogs,
   onClose,
 }: SidebarProps) {
   return (
@@ -50,19 +54,19 @@ export function Sidebar({
       <aside className={`ak-sidebar ${open ? "is-open" : "is-closed"}`}>
         <div className="ak-sidebar-top">
           <button type="button" className="ak-new-chat-btn" onClick={onNewChat}>
-            <PlusIcon size={15} />
-            <span>新建对话</span>
+            <PlusIcon size={14} />
+            <span>新建会话</span>
           </button>
         </div>
 
-        <div className="ak-sidebar-section-label">最近对话</div>
+        <div className="ak-sidebar-section-label">会话历史</div>
 
         <div className="ak-session-list">
           {loading && sessions.length === 0 && (
             <div className="ak-sidebar-empty">加载中…</div>
           )}
           {!loading && sessions.length === 0 && (
-            <div className="ak-sidebar-empty">暂无历史对话</div>
+            <div className="ak-sidebar-empty">暂无历史会话</div>
           )}
           {sessions.map((s) => {
             const active = s.id === activeSessionId;
@@ -79,14 +83,14 @@ export function Sidebar({
               >
                 <div className="ak-session-meta">
                   <div className="ak-session-title">
-                    {s.title || `对话 ${s.id.slice(-6)}`}
+                    {s.title || `会话 ${s.id.slice(-6)}`}
                   </div>
                   <div className="ak-session-time">{formatTime(s.updatedAt)}</div>
                 </div>
                 <button
                   type="button"
                   className="ak-session-del"
-                  title="删除对话"
+                  title="删除会话"
                   onClick={(e) => {
                     e.stopPropagation();
                     onDeleteSession(s.id);
@@ -116,6 +120,15 @@ export function Sidebar({
               {skillCount}
             </span>
           </button>
+          {hasAuditLogs && (
+            <button type="button" className="ak-sidebar-util" onClick={onOpenLogs}>
+              <span className="ak-sidebar-util-left">
+                <ActivityIcon size={14} />
+                <span>审计日志</span>
+              </span>
+              <span className="ak-badge">LIVE</span>
+            </button>
+          )}
         </div>
       </aside>
     </>
