@@ -167,6 +167,13 @@ func resolveActorSafePath(ctx context.Context, opts FSOptions, requested string)
 					return "", "", err
 				}
 			}
+		} else if parentReal, perr := nearestRealAncestor(filepath.Dir(abs)); perr == nil {
+			if parentRel, relErr := filepath.Rel(realRoot, parentReal); relErr == nil {
+				candidateRel := filepath.ToSlash(filepath.Join(parentRel, filepath.Base(abs)))
+				if err := enforceUploadActorAccess(ctx, opts.UploadDir, candidateRel); err != nil {
+					return "", "", err
+				}
+			}
 		}
 	}
 	return abs, rel, nil

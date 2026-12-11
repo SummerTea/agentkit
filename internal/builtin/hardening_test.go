@@ -103,6 +103,21 @@ func TestFSToolsCrossActorUploadIsolation(t *testing.T) {
 	if err != nil || !strings.Contains(got, "alice-log") {
 		t.Fatalf("expected actor to read own upload, err=%v out=%s", err, got)
 	}
+
+	// Non-existent destination inside a workspace symlink pointing to another actor's upload dir must also be blocked.
+	if err := os.Symlink(bobDir, filepath.Join(root, "bob-dir-link")); err != nil {
+		t.Fatal(err)
+	}
+	writeOpts := FSOptions{RootDir: root, AllowWrite: true}
+	if _, err := WriteFileTool(writeOpts).Execute(aliceCtx, json.RawMessage(`{"path":"bob-dir-link/nested/new.log","content":"pwn"}`)); err == nil {
+		t.Fatal("expected write_file through symlinked dir to another actor's upload to be denied")
+	}
+	if err := os.WriteFile(filepath.Join(root, "alice-src.txt"), []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MoveFileTool(writeOpts).Execute(aliceCtx, json.RawMessage(`{"from":"alice-src.txt","to":"bob-dir-link/moved.log"}`)); err == nil {
+		t.Fatal("expected move_file through symlinked dir to another actor's upload to be denied")
+	}
 }
 
 func TestReadFileStopsPastEndLine(t *testing.T) {
