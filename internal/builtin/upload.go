@@ -400,7 +400,14 @@ func (s *UploadStore) ListSession(actorID, sessionID string, limit int) ([]Uploa
 		return nil, err
 	}
 
-	files := make([]UploadedFile, 0, len(entries))
+	type uploadCandidate struct {
+		name       string
+		relPath    string
+		absFile    string
+		sizeBytes  int64
+		uploadedAt time.Time
+	}
+	candidates := make([]uploadCandidate, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
@@ -409,34 +416,50 @@ func (s *UploadStore) ListSession(actorID, sessionID string, limit int) ([]Uploa
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		relPath := path.Join(cleanRelDir, entry.Name())
-		absFile := filepath.Join(absDir, entry.Name())
-		head, herr := readFileHead(absFile, 512)
-		if herr != nil {
-			continue
-		}
-		displayName := stripSavedPrefix(entry.Name())
-		mediaType, isImage := detectUploadedFileMime(displayName, head)
-		files = append(files, UploadedFile{
-			ID:         attachmentIDForPath(relPath),
-			Name:       displayName,
-			Path:       relPath,
-			MediaType:  mediaType,
-			SizeBytes:  info.Size(),
-			IsImage:    isImage,
-			UploadedAt: info.ModTime().UTC(),
+		candidates = append(candidates, uploadCandidate{
+			name:       entry.Name(),
+			relPath:    path.Join(cleanRelDir, entry.Name()),
+			absFile:    filepath.Join(absDir, entry.Name()),
+			sizeBytes:  info.Size(),
+			uploadedAt: info.ModTime().UTC(),
 		})
 	}
 
-	sort.Slice(files, func(i, j int) bool {
-		if !files[i].UploadedAt.Equal(files[j].UploadedAt) {
-			return files[i].UploadedAt.Before(files[j].UploadedAt)
+	sort.Slice(candidates, func(i, j int) bool {
+		if !candidates[i].uploadedAt.Equal(candidates[j].uploadedAt) {
+			return candidates[i].uploadedAt.Before(candidates[j].uploadedAt)
 		}
-		return files[i].Path < files[j].Path
+		return candidates[i].relPath < candidates[j].relPath
 	})
 
-	if limit > 0 && len(files) > limit {
-		files = files[len(files)-limit:]
+	capHint := len(candidates)
+	if limit > 0 && limit < capHint {
+		capHint = limit
+	}
+	files := make([]UploadedFile, 0, capHint)
+	for i := len(candidates) - 1; i >= 0; i-- {
+		if limit > 0 && len(files) >= limit {
+			break
+		}
+		c := candidates[i]
+		head, herr := readFileHead(c.absFile, 512)
+		if herr != nil {
+			continue
+		}
+		displayName := stripSavedPrefix(c.name)
+		mediaType, isImage := detectUploadedFileMime(displayName, head)
+		files = append(files, UploadedFile{
+			ID:         attachmentIDForPath(c.relPath),
+			Name:       displayName,
+			Path:       c.relPath,
+			MediaType:  mediaType,
+			SizeBytes:  c.sizeBytes,
+			IsImage:    isImage,
+			UploadedAt: c.uploadedAt,
+		})
+	}
+	for i, j := 0, len(files)-1; i < j; i, j = i+1, j-1 {
+		files[i], files[j] = files[j], files[i]
 	}
 	return files, nil
 }
@@ -549,6 +572,26 @@ func InspectWorkspaceFile(rootDir, relPath string) (string, UploadedFile, error)
 	}, nil
 }
 
+func readFileUpTo(absPath string, maxBytes int64) ([]byte, bool, error) {
+	if maxBytes <= 0 {
+		data, err := os.ReadFile(absPath)
+		return data, false, err
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return nil, false, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	_ = f.Close()
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, true, nil
+	}
+	return data, false, nil
+}
+
 // EncodeImageDataURL reads an image file up to maxBytes and returns a base64 data URL.
 func EncodeImageDataURL(absPath, mediaType string, maxBytes int64) (string, error) {
 	stat, err := os.Stat(absPath)
@@ -558,11 +601,11 @@ func EncodeImageDataURL(absPath, mediaType string, maxBytes int64) (string, erro
 	if maxBytes > 0 && stat.Size() > maxBytes {
 		return "", fmt.Errorf("%w: image (%d bytes) exceeds limit %d", ErrUploadTooLarge, stat.Size(), maxBytes)
 	}
-	data, err := os.ReadFile(absPath)
+	data, tooLarge, err := readFileUpTo(absPath, maxBytes)
 	if err != nil {
 		return "", err
 	}
-	if maxBytes > 0 && int64(len(data)) > maxBytes {
+	if tooLarge {
 		return "", fmt.Errorf("%w: image exceeds limit %d", ErrUploadTooLarge, maxBytes)
 	}
 	return "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(data), nil

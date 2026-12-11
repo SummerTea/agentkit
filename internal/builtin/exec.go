@@ -96,6 +96,7 @@ var sensitiveEnvSubstrings = []string{
 // ExecOptions configures the sandboxed run_cmd and optional run_shell tools.
 type ExecOptions struct {
 	WorkDir             string
+	UploadDir           string
 	AllowedCommands     []string
 	Timeout             time.Duration
 	MaxOutputBytes      int
@@ -229,7 +230,7 @@ func RunCmdTool(opts ExecOptions) ToolSpec {
 			}
 
 			if opts.ReadOnly {
-				if err := validateReadOnlyCmdArgsInDir(cmdName, opts.WorkDir, in.Args); err != nil {
+				if err := validateReadOnlyCmdArgsForActor(ctx, cmdName, opts.WorkDir, opts.UploadDir, in.Args); err != nil {
 					return "", err
 				}
 			}
@@ -285,6 +286,10 @@ func validateReadOnlyCmdArgs(cmdName string, args []string) error {
 }
 
 func validateReadOnlyCmdArgsInDir(cmdName, workDir string, args []string) error {
+	return validateReadOnlyCmdArgsForActor(context.Background(), cmdName, workDir, "", args)
+}
+
+func validateReadOnlyCmdArgsForActor(ctx context.Context, cmdName, workDir, uploadDir string, args []string) error {
 	switch cmdName {
 	case "git":
 		if len(args) == 0 {
@@ -352,8 +357,8 @@ func validateReadOnlyCmdArgsInDir(cmdName, workDir string, args []string) error 
 				return fmt.Errorf("run_cmd: path argument %q escapes workspace in read-only mode", arg)
 			}
 			if baseDir != "" {
-				if _, _, err := ResolveSafePath(baseDir, check); err != nil {
-					return fmt.Errorf("run_cmd: path argument %q escapes workspace in read-only mode", arg)
+				if _, _, err := resolveActorSafePath(ctx, FSOptions{RootDir: baseDir, UploadDir: uploadDir}, check); err != nil {
+					return fmt.Errorf("run_cmd: path argument %q is not allowed in read-only mode: %w", arg, err)
 				}
 			}
 		}

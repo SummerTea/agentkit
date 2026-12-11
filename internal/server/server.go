@@ -2388,19 +2388,37 @@ func (h *Handler) compactInputMessages(ctx context.Context, msgs []datastream.UI
 	return out, beforeTok, afterTok, true
 }
 
+const maxSummarizeTranscriptRunes = 48000
+
+func boundSummarizeTranscript(transcript string, maxRunes int) string {
+	if maxRunes <= 0 || len(transcript) <= maxRunes {
+		return transcript
+	}
+	runes := []rune(transcript)
+	if len(runes) <= maxRunes {
+		return transcript
+	}
+	return "…（更早的对话已截断，仅摘要以下近期内容）\n" + string(runes[len(runes)-maxRunes:])
+}
+
 func (h *Handler) summarizeWithFallback(ctx context.Context, transcript string) string {
 	if eng := h.currentEngine(); eng != nil {
+		bounded := boundSummarizeTranscript(transcript, maxSummarizeTranscriptRunes)
 		sumCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
-		if summary, err := eng.Summarize(sumCtx, transcript); err == nil && strings.TrimSpace(summary) != "" {
+		if summary, err := eng.Summarize(sumCtx, bounded); err == nil && strings.TrimSpace(summary) != "" {
 			return summary
 		}
 	}
-	runes := []rune(strings.TrimSpace(transcript))
-	if len(runes) > 600 {
-		return string(runes[:600]) + "\n…（已按长度截断压缩）"
+	trimmed := strings.TrimSpace(transcript)
+	count := 0
+	for i := range trimmed {
+		if count == 600 {
+			return trimmed[:i] + "\n…（已按长度截断压缩）"
+		}
+		count++
 	}
-	return string(runes)
+	return trimmed
 }
 
 func (h *Handler) serveUI(w http.ResponseWriter, r *http.Request, cleanPath string) {

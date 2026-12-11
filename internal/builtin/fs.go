@@ -114,8 +114,6 @@ func FSWriteTools(opts FSOptions) []ToolSpec {
 	}
 }
 
-// ResolveSafePath verifies that requested resolves strictly inside rootDir,
-// including after resolving symlinks on the target or nearest existing ancestor.
 func normalizeUploadPrefix(uploadDir string) string {
 	trimmed := strings.Trim(strings.ReplaceAll(strings.TrimSpace(uploadDir), "\\", "/"), "/")
 	if trimmed == "" {
@@ -148,6 +146,39 @@ func enforceUploadActorAccess(ctx context.Context, uploadDir, rel string) error 
 	return nil
 }
 
+func resolveLogicalRealPath(target string, symlinkDepth int) (string, error) {
+	if symlinkDepth > 32 {
+		return "", errors.New("fs tool: too many symlink levels")
+	}
+	if realTarget, err := filepath.EvalSymlinks(target); err == nil {
+		return realTarget, nil
+	}
+	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		rawLink, rerr := os.Readlink(target)
+		if rerr != nil {
+			return "", rerr
+		}
+		next := rawLink
+		if !filepath.IsAbs(next) {
+			parentReal, perr := resolveLogicalRealPath(filepath.Dir(target), symlinkDepth+1)
+			if perr != nil {
+				return "", perr
+			}
+			next = filepath.Join(parentReal, rawLink)
+		}
+		return resolveLogicalRealPath(filepath.Clean(next), symlinkDepth+1)
+	}
+	parent := filepath.Dir(target)
+	if parent == target {
+		return target, nil
+	}
+	parentReal, err := resolveLogicalRealPath(parent, symlinkDepth)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parentReal, filepath.Base(target)), nil
+}
+
 func resolveActorSafePath(ctx context.Context, opts FSOptions, requested string) (string, string, error) {
 	abs, rel, err := ResolveSafePath(opts.RootDir, requested)
 	if err != nil {
@@ -156,29 +187,32 @@ func resolveActorSafePath(ctx context.Context, opts FSOptions, requested string)
 	if err := enforceUploadActorAccess(ctx, opts.UploadDir, rel); err != nil {
 		return "", "", err
 	}
-	if absRoot, aerr := filepath.Abs(opts.RootDir); aerr == nil {
-		realRoot, rerr := filepath.EvalSymlinks(absRoot)
-		if rerr != nil {
-			realRoot = absRoot
+	if actor, ok := RunActorFromContext(ctx); ok && strings.TrimSpace(actor.ID) != "" {
+		absRoot, aerr := filepath.Abs(opts.RootDir)
+		if aerr != nil {
+			return "", "", aerr
 		}
-		if realTarget, serr := filepath.EvalSymlinks(abs); serr == nil {
-			if realRel, relErr := filepath.Rel(realRoot, realTarget); relErr == nil {
-				if err := enforceUploadActorAccess(ctx, opts.UploadDir, filepath.ToSlash(realRel)); err != nil {
-					return "", "", err
-				}
-			}
-		} else if parentReal, perr := nearestRealAncestor(filepath.Dir(abs)); perr == nil {
-			if parentRel, relErr := filepath.Rel(realRoot, parentReal); relErr == nil {
-				candidateRel := filepath.ToSlash(filepath.Join(parentRel, filepath.Base(abs)))
-				if err := enforceUploadActorAccess(ctx, opts.UploadDir, candidateRel); err != nil {
-					return "", "", err
-				}
-			}
+		realRoot, rerr := resolveLogicalRealPath(absRoot, 0)
+		if rerr != nil {
+			return "", "", rerr
+		}
+		logicalReal, lerr := resolveLogicalRealPath(abs, 0)
+		if lerr != nil {
+			return "", "", lerr
+		}
+		realRel, relErr := filepath.Rel(realRoot, logicalReal)
+		if relErr != nil {
+			return "", "", relErr
+		}
+		if err := enforceUploadActorAccess(ctx, opts.UploadDir, filepath.ToSlash(realRel)); err != nil {
+			return "", "", err
 		}
 	}
 	return abs, rel, nil
 }
 
+// ResolveSafePath verifies that requested resolves strictly inside rootDir,
+// including after resolving symlinks on the target or nearest existing ancestor.
 func ResolveSafePath(rootDir, requested string) (absPath string, relPath string, err error) {
 	if strings.TrimSpace(rootDir) == "" {
 		return "", "", errors.New("fs tool: root directory is not configured")
@@ -686,36 +720,64 @@ func matchGlob(pattern, relSlash string) (bool, error) {
 }
 
 func matchSegments(patSegs, pathSegs []string) (bool, error) {
-	if len(patSegs) == 0 {
-		return len(pathSegs) == 0, nil
+	collapsed := make([]string, 0, len(patSegs))
+	for _, seg := range patSegs {
+		if seg == "**" && len(collapsed) > 0 && collapsed[len(collapsed)-1] == "**" {
+			continue
+		}
+		collapsed = append(collapsed, seg)
 	}
-	if patSegs[0] == "**" {
-		// Collapse consecutive ** segments.
-		for len(patSegs) > 1 && patSegs[1] == "**" {
-			patSegs = patSegs[1:]
+	m, n := len(collapsed), len(pathSegs)
+	// memo states: 0 = unvisited, 1 = false, 2 = true.
+	memo := make([]uint8, (m+1)*(n+1))
+	var dp func(pi, si int) (bool, error)
+	dp = func(pi, si int) (bool, error) {
+		if pi == m {
+			return si == n, nil
 		}
-		if len(patSegs) == 1 {
-			return true, nil
+		idx := pi*(n+1) + si
+		if state := memo[idx]; state != 0 {
+			return state == 2, nil
 		}
-		for i := 0; i <= len(pathSegs); i++ {
-			ok, err := matchSegments(patSegs[1:], pathSegs[i:])
+		var matched bool
+		if collapsed[pi] == "**" {
+			if pi == m-1 {
+				matched = true
+			} else {
+				ok, err := dp(pi+1, si)
+				if err != nil {
+					return false, err
+				}
+				if ok {
+					matched = true
+				} else if si < n {
+					ok, err = dp(pi, si+1)
+					if err != nil {
+						return false, err
+					}
+					matched = ok
+				}
+			}
+		} else if si < n {
+			ok, err := filepath.Match(collapsed[pi], pathSegs[si])
 			if err != nil {
 				return false, err
 			}
 			if ok {
-				return true, nil
+				matched, err = dp(pi+1, si+1)
+				if err != nil {
+					return false, err
+				}
 			}
 		}
-		return false, nil
+		if matched {
+			memo[idx] = 2
+		} else {
+			memo[idx] = 1
+		}
+		return matched, nil
 	}
-	if len(pathSegs) == 0 {
-		return false, nil
-	}
-	ok, err := filepath.Match(patSegs[0], pathSegs[0])
-	if err != nil || !ok {
-		return false, err
-	}
-	return matchSegments(patSegs[1:], pathSegs[1:])
+	return dp(0, 0)
 }
 
 // GrepSearchTool searches across text files with substring or regex mode, file_pattern filter, and binary skip.

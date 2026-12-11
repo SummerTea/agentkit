@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -294,6 +295,8 @@ func (wc *WorkspaceContext) PromptSupplement() string {
 	return sb.String()
 }
 
+const maxSkillReferenceBytes = 256 * 1024
+
 // LoadSkillTool returns a read-only tool that loads a skill's full SKILL.md body
 // or a bundled reference file on demand (Stage 2 & Stage 3 progressive disclosure).
 func (wc *WorkspaceContext) LoadSkillTool() Tool {
@@ -333,15 +336,35 @@ func (wc *WorkspaceContext) LoadSkillTool() Tool {
 				if targetFS == nil {
 					targetFS = wc.fsys
 				}
-				data, err := fs.ReadFile(targetFS, candidate)
+				f, err := targetFS.Open(candidate)
 				if err != nil {
 					return "", err
 				}
-				b, _ := json.Marshal(map[string]any{
+				data, err := io.ReadAll(io.LimitReader(f, maxSkillReferenceBytes+1))
+				_ = f.Close()
+				if err != nil {
+					return "", err
+				}
+				truncated := len(data) > maxSkillReferenceBytes
+				if truncated {
+					data = data[:maxSkillReferenceBytes]
+					for i := 0; i < utf8.UTFMax-1 && len(data) > 0; i++ {
+						r, size := utf8.DecodeLastRune(data)
+						if r != utf8.RuneError || size != 1 {
+							break
+						}
+						data = data[:len(data)-1]
+					}
+				}
+				resp := map[string]any{
 					"name":      sk.Name,
 					"reference": cleaned,
 					"content":   string(data),
-				})
+				}
+				if truncated {
+					resp["truncated"] = true
+				}
+				b, _ := json.Marshal(resp)
 				return string(b), nil
 			}
 			b, _ := json.Marshal(map[string]any{

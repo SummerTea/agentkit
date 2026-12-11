@@ -57,9 +57,12 @@ func ReadImageTool(opts FSOptions) ToolSpec {
 			if info.Size() > int64(opts.MaxImageBytes) {
 				return nil, fmt.Errorf("image %q is %d bytes (exceeds limit %d bytes)", rel, info.Size(), opts.MaxImageBytes)
 			}
-			data, err := os.ReadFile(abs)
+			data, tooLarge, err := readFileUpTo(abs, int64(opts.MaxImageBytes))
 			if err != nil {
 				return nil, err
+			}
+			if tooLarge {
+				return nil, fmt.Errorf("image %q exceeds limit %d bytes", rel, opts.MaxImageBytes)
 			}
 
 			mime := detectImageMime(rel, data)

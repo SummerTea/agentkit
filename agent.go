@@ -359,6 +359,10 @@ func toDatastreamAttachment(a Attachment) datastream.WorkspaceAttachment {
 
 func (a *Agent) registerBuiltinTools() {
 	b := a.cfg.Builtins
+	uploadDir := a.cfg.Workspace.Uploads.Dir
+	if a.uploads != nil {
+		uploadDir = a.uploads.UploadDir()
+	}
 	if b.FS != nil && b.FS.Enabled {
 		root := strings.TrimSpace(b.FS.RootDir)
 		if root == "" {
@@ -366,10 +370,6 @@ func (a *Agent) registerBuiltinTools() {
 		}
 		if root == "" {
 			root = "."
-		}
-		uploadDir := a.cfg.Workspace.Uploads.Dir
-		if a.uploads != nil {
-			uploadDir = a.uploads.UploadDir()
 		}
 		specs := builtin.FSTools(builtin.FSOptions{
 			RootDir:        root,
@@ -395,6 +395,7 @@ func (a *Agent) registerBuiltinTools() {
 		}
 		execOpts := builtin.ExecOptions{
 			WorkDir:             wd,
+			UploadDir:           uploadDir,
 			AllowedCommands:     b.Exec.AllowedCommands,
 			Timeout:             b.Exec.Timeout,
 			MaxOutputBytes:      b.Exec.MaxOutputBytes,

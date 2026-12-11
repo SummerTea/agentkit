@@ -2,6 +2,7 @@ package server
 
 import (
 	"compress/gzip"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -63,5 +64,22 @@ func TestServeCachedAssetBytesCachesGzip(t *testing.T) {
 	}
 	if _, ok := h.gzipCache.Load("assets/app.js"); !ok {
 		t.Fatal("expected compressed asset bytes to be stored in gzipCache")
+	}
+}
+
+func TestBoundSummarizeTranscriptKeepsRecentTail(t *testing.T) {
+	short := "hello world"
+	if got := boundSummarizeTranscript(short, 100); got != short {
+		t.Fatalf("short transcript modified: %q", got)
+	}
+	long := strings.Repeat("旧", 50) + "RECENT-MARKER"
+	got := boundSummarizeTranscript(long, 20)
+	if !strings.HasSuffix(got, "RECENT-MARKER") || !strings.Contains(got, "已截断") {
+		t.Fatalf("unexpected bounded transcript: %q", got)
+	}
+	h := &Handler{}
+	fallback := h.summarizeWithFallback(context.Background(), strings.Repeat("字", 700))
+	if !strings.HasSuffix(fallback, "…（已按长度截断压缩）") || len([]rune(strings.Split(fallback, "\n")[0])) != 600 {
+		t.Fatalf("unexpected fallback summary len=%d", len([]rune(fallback)))
 	}
 }

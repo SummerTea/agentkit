@@ -864,24 +864,15 @@ func (s *SQLStore) Get(ctx context.Context, checkpointID string) ([]byte, bool, 
 
 func (s *SQLStore) Set(ctx context.Context, checkpointID string, data []byte) error {
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(
+	_, err := s.db.ExecContext(
 		ctx,
-		s.rebind(fmt.Sprintf(`UPDATE %scheckpoints SET data = ?, updated_at = ? WHERE id = ?`, s.tablePrefix)),
-		data, now, checkpointID,
+		s.rebind(fmt.Sprintf(
+			`INSERT INTO %scheckpoints (id, data, updated_at) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+			s.tablePrefix,
+		)),
+		checkpointID, data, now,
 	)
-	if err != nil {
-		return err
-	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		_, err = s.db.ExecContext(
-			ctx,
-			s.rebind(fmt.Sprintf(`INSERT INTO %scheckpoints (id, data, updated_at) VALUES (?, ?, ?)`, s.tablePrefix)),
-			checkpointID, data, now,
-		)
-		return err
-	}
-	return nil
+	return err
 }
 
 // Delete removes a single persisted checkpoint row by ID.

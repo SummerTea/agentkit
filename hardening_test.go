@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
+	"unicode/utf8"
 )
 
 func TestUploadsDisabledByDefault(t *testing.T) {
@@ -292,5 +294,50 @@ func TestSQLStoreCheckpointIndexAndListSessionsQuery(t *testing.T) {
 	}
 	if len(rec.queries) != 1 || !strings.Contains(rec.queries[0], "SUBSTR(m.content, 1, 200)") || !strings.Contains(rec.queries[0], "LIMIT 500") {
 		t.Fatalf("unexpected ListSessions SQL: %v", rec.queries)
+	}
+}
+
+func TestSQLStoreCheckpointSetUsesAtomicUpsert(t *testing.T) {
+	db, rec := openSpyDB(t)
+	st, err := NewSQLStore(db, DialectPostgres, "ak_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Set(context.Background(), "cp-1", []byte("payload")); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if len(rec.queries) != 1 || !strings.Contains(rec.queries[0], "ON CONFLICT (id) DO UPDATE") {
+		t.Fatalf("expected single atomic upsert query, got: %v", rec.queries)
+	}
+}
+
+func TestLoadSkillReferenceTruncatesWithValidUTF8(t *testing.T) {
+	// Place a 3-byte UTF-8 rune spanning the maxSkillReferenceBytes boundary.
+	payload := strings.Repeat("a", maxSkillReferenceBytes-1) + "中tail"
+	mfs := fstest.MapFS{
+		"skills/demo/references/big.md": &fstest.MapFile{Data: []byte(payload)},
+	}
+	sk := SkillMetadata{Name: "demo", skillRelDir: "skills/demo"}
+	wc := &WorkspaceContext{
+		fsys:   mfs,
+		Skills: []SkillMetadata{sk},
+		byName: map[string]SkillMetadata{"demo": sk},
+	}
+	raw, err := wc.LoadSkillTool().Execute(context.Background(), json.RawMessage(`{"name":"demo","reference":"big.md"}`))
+	if err != nil {
+		t.Fatalf("load_skill failed: %v", err)
+	}
+	var resp struct {
+		Content   string `json:"content"`
+		Truncated bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Truncated {
+		t.Fatal("expected truncated=true for oversized reference")
+	}
+	if len(resp.Content) > maxSkillReferenceBytes || !utf8.ValidString(resp.Content) {
+		t.Fatalf("invalid truncated content: len=%d validUTF8=%v", len(resp.Content), utf8.ValidString(resp.Content))
 	}
 }

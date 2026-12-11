@@ -236,3 +236,104 @@ func TestHTTPRedirectStripsDefaultHeadersCrossHost(t *testing.T) {
 		t.Fatalf("expected cross-host redirect to strip Authorization header, got %q", targetAuth)
 	}
 }
+
+func TestResolveActorSafePathNestedSymlinkSuffixAndDanglingLink(t *testing.T) {
+	root := t.TempDir()
+	uploadsRoot := filepath.Join(root, ".agentkit", "uploads")
+	if err := os.MkdirAll(uploadsRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(uploadsRoot, filepath.Join(root, "uploads-link")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	bobSeg := actorDirSegment("bob")
+	aliceSeg := actorDirSegment("alice")
+	// Dangling symlink pointing directly into bob's not-yet-created upload path.
+	if err := os.Symlink(filepath.Join(".agentkit", "uploads", bobSeg, "s1", "future.log"), filepath.Join(root, "dangling-bob.log")); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := FSOptions{RootDir: root, AllowWrite: true}
+	aliceCtx := WithRunContext(context.Background(), RunActor{ID: "alice"}, "s1", nil)
+
+	// Final segment matches aliceSeg, while intermediate non-existent segment belongs to bobSeg.
+	spoofPath := "uploads-link/" + bobSeg + "/s1/" + aliceSeg
+	if _, _, err := resolveActorSafePath(aliceCtx, opts, spoofPath); err == nil {
+		t.Fatalf("expected multi-level non-existent suffix bypass %q to be denied", spoofPath)
+	}
+	if _, _, err := resolveActorSafePath(aliceCtx, opts, "dangling-bob.log"); err == nil {
+		t.Fatal("expected dangling symlink targeting another actor's upload dir to be denied")
+	}
+	ownPath := "uploads-link/" + aliceSeg + "/s1/new.log"
+	if _, _, err := resolveActorSafePath(aliceCtx, opts, ownPath); err != nil {
+		t.Fatalf("expected actor's own non-existent upload path %q to be allowed, got %v", ownPath, err)
+	}
+}
+
+func TestMatchSegmentsDoubleStarNoExponentialBacktracking(t *testing.T) {
+	pat := "a/**/a/**/a/**/a/**/a/**/a/**/a/**/a/**/b"
+	rel := strings.Repeat("a/", 30) + "c"
+	ok, err := matchGlob(pat, rel)
+	if err != nil {
+		t.Fatalf("matchGlob error: %v", err)
+	}
+	if ok {
+		t.Fatal("expected non-matching glob to return false")
+	}
+	ok, err = matchGlob("src/**/*.go", "src/a/b/main.go")
+	if err != nil || !ok {
+		t.Fatalf("expected src/**/*.go to match, got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestValidateReadOnlyCmdArgsForActorBlocksCrossActorUploads(t *testing.T) {
+	root := t.TempDir()
+	aliceDir := filepath.Join(root, ".agentkit", "uploads", actorDirSegment("alice"), "s1")
+	bobDir := filepath.Join(root, ".agentkit", "uploads", actorDirSegment("bob"), "s1")
+	if err := os.MkdirAll(aliceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(bobDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bobFile := filepath.Join(bobDir, "secret.log")
+	if err := os.WriteFile(bobFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aliceDir, "mine.log"), []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink(bobFile, filepath.Join(root, "peek.log"))
+
+	aliceCtx := WithRunContext(context.Background(), RunActor{ID: "alice"}, "s1", nil)
+	blocked := [][]string{
+		{".agentkit/uploads"},
+		{".agentkit/uploads/" + actorDirSegment("bob") + "/s1/secret.log"},
+		{"peek.log"},
+		{"--", "peek.log"},
+	}
+	for _, args := range blocked {
+		if err := validateReadOnlyCmdArgsForActor(aliceCtx, "cat", root, "", args); err == nil {
+			t.Fatalf("expected read-only cat %v to be denied for alice", args)
+		}
+	}
+	own := []string{".agentkit/uploads/" + actorDirSegment("alice") + "/s1/mine.log"}
+	if err := validateReadOnlyCmdArgsForActor(aliceCtx, "cat", root, "", own); err != nil {
+		t.Fatalf("expected actor's own upload %v to be allowed, got %v", own, err)
+	}
+}
+
+func TestReadFileUpToRejectsOversized(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "data.bin")
+	if err := os.WriteFile(p, []byte("1234567890"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	data, tooLarge, err := readFileUpTo(p, 5)
+	if err != nil || !tooLarge || data != nil {
+		t.Fatalf("readFileUpTo(limit=5) = (%v, %v, %v), want (nil, true, nil)", data, tooLarge, err)
+	}
+	data, tooLarge, err = readFileUpTo(p, 10)
+	if err != nil || tooLarge || string(data) != "1234567890" {
+		t.Fatalf("readFileUpTo(limit=10) = (%q, %v, %v), want full content", string(data), tooLarge, err)
+	}
+}
