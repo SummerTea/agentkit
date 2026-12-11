@@ -207,9 +207,13 @@ func initEngine(llm LLMConfig) (*engine.Engine, error) {
 }
 
 func toEngineLLMOptions(llm LLMConfig) engine.LLMOptions {
+	return toEngineLLMOptionsWithDefault(llm, DefaultLLMTimeout)
+}
+
+func toEngineLLMOptionsWithDefault(llm LLMConfig, defaultTimeout time.Duration) engine.LLMOptions {
 	timeout := llm.HTTPTimeout
 	if timeout <= 0 {
-		timeout = DefaultLLMTimeout
+		timeout = defaultTimeout
 	}
 	opts := engine.LLMOptions{
 		BaseURL:         llm.BaseURL,
@@ -225,11 +229,12 @@ func toEngineLLMOptions(llm LLMConfig) engine.LLMOptions {
 		JudgeTimeout:    llm.JudgeTimeout,
 	}
 	if llm.SummaryModel != nil {
-		sub := toEngineLLMOptions(*llm.SummaryModel)
+		// Preserve zero HTTPTimeout so engine.initSubChatModel inherits the primary model timeout.
+		sub := toEngineLLMOptionsWithDefault(*llm.SummaryModel, 0)
 		opts.SummaryModel = &sub
 	}
 	if llm.JudgeModel != nil {
-		jm := toEngineLLMOptions(*llm.JudgeModel)
+		jm := toEngineLLMOptionsWithDefault(*llm.JudgeModel, 0)
 		opts.JudgeModel = &jm
 	}
 	return opts
@@ -306,15 +311,12 @@ func resolveUploadRootDir(cfg Config) string {
 }
 
 func initUploadStore(cfg Config) (*builtin.UploadStore, error) {
-	if cfg.Workspace.Uploads.Enabled != nil && !*cfg.Workspace.Uploads.Enabled {
+	if cfg.Workspace.Uploads.Enabled == nil || !*cfg.Workspace.Uploads.Enabled {
 		return nil, nil
 	}
 	rootDir := resolveUploadRootDir(cfg)
 	if rootDir == "" {
-		if cfg.Workspace.Uploads.Enabled != nil && *cfg.Workspace.Uploads.Enabled {
-			return nil, errors.New("agentkit: workspace uploads require Workspace.Dir or Builtins.FS.RootDir")
-		}
-		return nil, nil
+		return nil, errors.New("agentkit: workspace uploads require Workspace.Dir or Builtins.FS.RootDir")
 	}
 	store, err := builtin.NewUploadStore(builtin.UploadConfig{
 		RootDir:            rootDir,
@@ -365,6 +367,10 @@ func (a *Agent) registerBuiltinTools() {
 		if root == "" {
 			root = "."
 		}
+		uploadDir := a.cfg.Workspace.Uploads.Dir
+		if a.uploads != nil {
+			uploadDir = a.uploads.UploadDir()
+		}
 		specs := builtin.FSTools(builtin.FSOptions{
 			RootDir:        root,
 			AllowWrite:     b.FS.AllowWrite,
@@ -372,6 +378,7 @@ func (a *Agent) registerBuiltinTools() {
 			MaxReadBytes:   b.FS.MaxReadBytes,
 			MaxImageBytes:  b.FS.MaxImageBytes,
 			IgnoredDirs:    b.FS.IgnoredDirs,
+			UploadDir:      uploadDir,
 		})
 		for _, s := range specs {
 			a.RegisterTools(wrapBuiltinSpec(s))
@@ -922,7 +929,13 @@ func (a *Agent) Run(ctx context.Context, in RunInput) (*RunOutput, error) {
 		return nil
 	})
 	if runErr != nil {
-		a.recordAuditEvent(ctx, AuditEvent{
+		auditCtx := ctx
+		if ctx.Err() != nil {
+			var auditCancel context.CancelFunc
+			auditCtx, auditCancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer auditCancel()
+		}
+		a.recordAuditEvent(auditCtx, AuditEvent{
 			SessionID: sessionID,
 			RunID:     runID,
 			Actor:     in.Actor,
@@ -1224,15 +1237,20 @@ func (a *Agent) buildSystemPrompt(ctx context.Context, actor Actor, pageCtx Page
 	provider := a.promptProvider
 	extraSys := a.extraSystemPrompt
 	extenders := append([]PromptProvider(nil), a.promptExtenders...)
-	var attachTools []string
+	var candidateAttachTools []Tool
 	for _, name := range []string{"read_file", "tail_file", "grep_search", "stat_file", "read_image", "list_dir"} {
 		if idx, ok := a.toolIdx[name]; ok && idx >= 0 && idx < len(a.tools) {
-			if a.isToolAllowed(ctx, actor, a.tools[idx]) {
-				attachTools = append(attachTools, "`"+name+"`")
-			}
+			candidateAttachTools = append(candidateAttachTools, a.tools[idx])
 		}
 	}
 	a.mu.RUnlock()
+
+	var attachTools []string
+	for _, t := range candidateAttachTools {
+		if a.isToolAllowed(ctx, actor, t) {
+			attachTools = append(attachTools, "`"+t.Name()+"`")
+		}
+	}
 
 	if provider == nil {
 		provider = DefaultPromptProvider(a.cfg.SystemPrompt)

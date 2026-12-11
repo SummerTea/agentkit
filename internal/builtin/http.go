@@ -223,6 +223,13 @@ func executeAllowlistedHTTP(ctx context.Context, opts HTTPOptions, method, rawUR
 			if _, rerr := validateHTTPTargetURL(r.URL.String(), opts.AllowedHosts); rerr != nil {
 				return fmt.Errorf("http tool: redirect blocked: %w", rerr)
 			}
+			if len(via) > 0 && (!strings.EqualFold(r.URL.Host, via[0].URL.Host) || (strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(r.URL.Scheme, "https"))) {
+				for k := range opts.DefaultHeaders {
+					if trimmed := strings.TrimSpace(k); trimmed != "" {
+						r.Header.Del(trimmed)
+					}
+				}
+			}
 			return nil
 		},
 	}

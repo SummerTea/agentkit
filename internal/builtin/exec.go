@@ -1,7 +1,6 @@
 package builtin
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,8 +9,54 @@ import (
 	osexec "os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
+
+// limitedBuffer caps captured subprocess output in memory while draining excess bytes
+// so noisy commands neither exhaust host RAM nor stall on a full pipe.
+type limitedBuffer struct {
+	mu        sync.Mutex
+	limit     int
+	buf       []byte
+	truncated bool
+}
+
+func newLimitedBuffer(limit int) *limitedBuffer {
+	return &limitedBuffer{limit: limit}
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	rem := b.limit - len(b.buf)
+	if rem > 0 {
+		if len(p) <= rem {
+			b.buf = append(b.buf, p...)
+			return len(p), nil
+		}
+		b.buf = append(b.buf, p[:rem]...)
+	}
+	if len(p) > rem {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) Result() (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.truncated {
+		return string(b.buf), false
+	}
+	return TruncateUTF8(string(b.buf), b.limit), true
+}
 
 // DefaultReadOnlyCommands is a conservative allowlist of diagnostic commands.
 var DefaultReadOnlyCommands = []string{
@@ -162,7 +207,7 @@ func RunCmdTool(opts ExecOptions) ToolSpec {
 			if cmdName == "" || strings.ContainsAny(cmdName, "/\\") || !allowed[cmdName] || !defaultReadOnly[cmdName] {
 				return false, ""
 			}
-			if err := validateReadOnlyCmdArgs(cmdName, in.Args); err != nil {
+			if err := validateReadOnlyCmdArgsInDir(cmdName, opts.WorkDir, in.Args); err != nil {
 				return false, ""
 			}
 			return true, fmt.Sprintf("read-only %s command exempt from sidecar judge", cmdName)
@@ -184,7 +229,7 @@ func RunCmdTool(opts ExecOptions) ToolSpec {
 			}
 
 			if opts.ReadOnly {
-				if err := validateReadOnlyCmdArgs(cmdName, in.Args); err != nil {
+				if err := validateReadOnlyCmdArgsInDir(cmdName, opts.WorkDir, in.Args); err != nil {
 					return "", err
 				}
 			}
@@ -202,20 +247,15 @@ func RunCmdTool(opts ExecOptions) ToolSpec {
 			}
 			cmd.Env = ScrubbedEnv()
 
-			var buf bytes.Buffer
-			cmd.Stdout = &buf
-			cmd.Stderr = &buf
+			buf := newLimitedBuffer(opts.MaxOutputBytes)
+			cmd.Stdout = buf
+			cmd.Stderr = buf
 
 			start := time.Now()
 			err := runCommandWithProcessGroup(runCtx, cmd)
 			durMs := time.Since(start).Milliseconds()
 
-			output := buf.String()
-			truncated := false
-			if len(output) > opts.MaxOutputBytes {
-				output = TruncateUTF8(output, opts.MaxOutputBytes)
-				truncated = true
-			}
+			output, truncated := buf.Result()
 
 			exitCode := 0
 			if err != nil {
@@ -241,6 +281,10 @@ func RunCmdTool(opts ExecOptions) ToolSpec {
 }
 
 func validateReadOnlyCmdArgs(cmdName string, args []string) error {
+	return validateReadOnlyCmdArgsInDir(cmdName, "", args)
+}
+
+func validateReadOnlyCmdArgsInDir(cmdName, workDir string, args []string) error {
 	switch cmdName {
 	case "git":
 		if len(args) == 0 {
@@ -283,9 +327,18 @@ func validateReadOnlyCmdArgs(cmdName string, args []string) error {
 			return fmt.Errorf("run_cmd: go subcommand %q is blocked in read-only mode", sub)
 		}
 	case "ls", "cat", "head", "tail", "wc":
+		baseDir := strings.TrimSpace(workDir)
+		if baseDir == "" {
+			baseDir, _ = os.Getwd()
+		}
+		afterDoubleDash := false
 		for _, arg := range args {
+			if !afterDoubleDash && arg == "--" {
+				afterDoubleDash = true
+				continue
+			}
 			check := arg
-			if strings.HasPrefix(arg, "-") {
+			if !afterDoubleDash && strings.HasPrefix(arg, "-") {
 				if _, val, ok := strings.Cut(arg, "="); ok {
 					check = val
 				} else {
@@ -297,6 +350,11 @@ func validateReadOnlyCmdArgs(cmdName string, args []string) error {
 			}
 			if filepath.IsAbs(check) || strings.HasPrefix(check, "/") || strings.HasPrefix(check, "~") || strings.Contains(check, "..") {
 				return fmt.Errorf("run_cmd: path argument %q escapes workspace in read-only mode", arg)
+			}
+			if baseDir != "" {
+				if _, _, err := ResolveSafePath(baseDir, check); err != nil {
+					return fmt.Errorf("run_cmd: path argument %q escapes workspace in read-only mode", arg)
+				}
 			}
 		}
 	}
@@ -388,20 +446,15 @@ func RunShellTool(opts ExecOptions) ToolSpec {
 			}
 			cmd.Env = ScrubbedEnv()
 
-			var buf bytes.Buffer
-			cmd.Stdout = &buf
-			cmd.Stderr = &buf
+			buf := newLimitedBuffer(opts.MaxOutputBytes)
+			cmd.Stdout = buf
+			cmd.Stderr = buf
 
 			start := time.Now()
 			err := runCommandWithProcessGroup(runCtx, cmd)
 			durMs := time.Since(start).Milliseconds()
 
-			output := buf.String()
-			truncated := false
-			if len(output) > opts.MaxOutputBytes {
-				output = TruncateUTF8(output, opts.MaxOutputBytes)
-				truncated = true
-			}
+			output, truncated := buf.Result()
 
 			exitCode := 0
 			if err != nil {

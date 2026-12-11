@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 // Writer encodes AI SDK UI Message Stream v1 chunks as `data: <json>\n\n` SSE frames
@@ -16,6 +17,10 @@ type Writer struct {
 
 // NewWriter sets mandatory SSE + AI SDK v1 protocol headers and returns a Writer.
 func NewWriter(w http.ResponseWriter) *Writer {
+	rc := http.NewResponseController(w)
+	// Clear any server-wide WriteTimeout inherited from the host http.Server so long SSE streams stay open.
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -24,7 +29,6 @@ func NewWriter(w http.ResponseWriter) *Writer {
 	h.Set(HeaderStreamProtocol, HeaderStreamProtocolVersion)
 	w.WriteHeader(http.StatusOK)
 
-	rc := http.NewResponseController(w)
 	_ = rc.Flush()
 	return &Writer{w: w, rc: rc}
 }

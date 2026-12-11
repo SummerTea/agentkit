@@ -223,7 +223,7 @@ resolver := agentkit.ChainActorResolvers(
 ### 3.3 敏感信息脱敏（`Redactor`）与审计日志（`AuditHook` / `AuditStore`）
 
 - **`Redactor`**：`Config.Redactor` 为 `nil` 时自动启用 `DefaultRedactor()`（脱敏 Bearer Token、`sk-/pk-/rk-/ghp_...` 密钥、JWT 以及 JSON/kv 中的 `password`/`secret`/`api_key`/`token` 字段），作用于工具入参/出参持久化与进入 LLM 的工具输出。可使用 `ChainRedactors` 叠加自定义正则或函数 `RedactorFunc`。
-- **审计事件**：`run.start`、`run.finish`、`run.error`、`run.interrupted`、`run.quota`、`tool.call`、`command.exec`、`approval.auto`、`approval.judge`、`approval.resume`、`session.compact`、`session.auto_compact`、`workspace.upload`、`workspace.upload.delete` 等事件会同步写入 `AuditStore`（配置 `Database` 或默认 `MemoryStore` 时自动装配）并回调 `Config.AuditHook`。
+- **审计事件**：`run.start`、`run.finish`、`run.error`、`run.interrupted`、`run.quota`、`tool.call`、`command.exec`、`approval.auto`、`approval.judge`、`approval.resume`、`session.compact`、`session.auto_compact`、`workspace.upload`、`workspace.upload.delete` 等已鉴权事件会同步写入 `AuditStore`（配置 `Database` 或默认 `MemoryStore` 时自动装配）并回调 `Config.AuditHook`。为避免未鉴权扫描对数据库造成 1:1 写放大，`ActorResolver` 返回 `401`/`403` 时默认**不写入** `AuditStore`，请在宿主网关或 HTTP 中间件的 access log 中记录。
 - **日志查询权限**：`GET /api/logs` 默认仅返回当前操作者自己的记录；传入 `?scope=all` 时要求 `Actor.Roles` 包含 `admin`、`sre`、`ops`、`operator` 或 `auditor`（大小写不敏感），否则返回 `403`。
 
 ---
@@ -254,6 +254,20 @@ LLM: agentkit.LLMConfig{
 - **运行时热切换模型**：`agent.UpdateLLM(nextLLMConfig)` 可在不重启服务或重建 `http.Handler` 的前提下原子替换底层引擎（若未显式填写 `ContextWindow`/`AutoCompactThreshold` 会继承旧配置）。
 - **自定义 Token 统计**：`Config.TokenCounter` 默认使用中英文启发式估算 `EstimateTokens`（ASCII ~4 chars/token、多字节/中文 ~1.5 runes/token）；可替换为 `tiktoken-go` 等实现 `TokenCounter`。
 - **上下文压缩**：当 `POST /api/chat` 输入消息数 `> 4` 且估算 Token 占比达到 `AutoCompactThreshold` 时，自动调用 `SummaryModel`（或主模型）压缩早期轮次并向前端推送 `data-compacted` 事件；也可通过界面或 `POST /api/sessions/{id}/compact` 手动触发。
+- **独立 `HTTPClient` 与长流超时**：默认 `HTTPTimeout`（`120s`）作用于 `http.Client.Timeout`（覆盖整条 SSE 生命周期），且未提供 `HTTPClient` 时会复用 `http.DefaultTransport`（`MaxIdleConnsPerHost=2`）。生产高并发或长推理场景建议注入独立 `HTTPClient`（`SummaryModel` 与 `JudgeModel` 未单独指定时会自动继承）：
+
+```go
+tr := http.DefaultTransport.(*http.Transport).Clone()
+tr.MaxIdleConnsPerHost = 32
+tr.ResponseHeaderTimeout = 60 * time.Second
+
+LLM: agentkit.LLMConfig{
+	// ...
+	HTTPClient: &http.Client{Transport: tr}, // 不设整体 Timeout，长流取消交由请求 ctx 控制
+}
+```
+
+- **宿主 `http.Server.WriteTimeout`**：SSE 写入器会在建流时调用 `http.ResponseController.SetWriteDeadline(time.Time{})`，无需为了兼容 Agent 流式响应而移除宿主全局 `WriteTimeout`。
 
 ---
 
@@ -357,13 +371,13 @@ Workspace: agentkit.WorkspaceConfig{
 
 ### 6.2 Workspace 附件上传配置与运行机制
 
-当配置了 `Workspace.Dir`（或启用了 `Builtins.FS` 且设置 `RootDir`）时，Workspace 附件上传能力**默认自动开启**（也可通过 `Workspace.Uploads` 精细控制或显式关闭）：
+Workspace 附件上传能力**默认关闭**（`Enabled == nil` 等同于关闭）；需同时配置 `Workspace.Dir`（或 `Builtins.FS.RootDir`）并显式设置 `Enabled: agentkit.Bool(true)` 才会启用：
 
 ```go
 Workspace: agentkit.WorkspaceConfig{
 	Dir: "/srv/ops-workspace",
 	Uploads: agentkit.WorkspaceUploadConfig{
-		Enabled:            agentkit.Bool(true),        // nil 时只要存在工作区根目录即自动开启
+		Enabled:            agentkit.Bool(true),        // 默认关闭，需显式开启
 		Dir:                ".agentkit/uploads",        // 相对工作区根目录的路径（默认 ".agentkit/uploads"）
 		MaxFileBytes:       20 * 1024 * 1024,           // 单文件上限（默认 20 MiB）
 		MaxFilesPerRequest: 10,                         // 单次请求最多文件数（默认 10）
@@ -378,6 +392,8 @@ Workspace: agentkit.WorkspaceConfig{
 - **路径与符号链接防逃逸**：拒绝绝对路径、`..` 穿越及路径中任意层级的符号链接。
 - **安全下载响应头**：`GET /api/uploads/...` 强制携带 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: sandbox`；仅受限光栅图（PNG / JPEG / GIF / WebP）以 `inline` 展示，HTML / SVG / 脚本 / 文本等一律强制 `Content-Disposition: attachment` 下载。
 - **会话删除联动清理**：调用 `DELETE /api/sessions/{id}` 时自动删除该操作者在此会话下上传的工作区附件目录。
+- **FS 工具隔离**：内置 `Builtins.FS` 默认忽略 `.agentkit` 目录，并按当前运行上下文的 `Actor.ID` 拒绝跨操作者访问上传目录（包括符号链接间接指向）。
+- **磁盘配额、TTL 与 `tmpfs` 说明**：SDK 不内置常驻清理协程或全局磁盘配额。`POST /api/uploads` 超过 `4 MiB` 的 multipart 缓冲会溢写至 `os.TempDir()`（在 Kubernetes 的 `tmpfs` 下会占用容器内存/临时存储）。开启上传时建议挂独立持久卷与 `TMPDIR`，在网关层限制上传并发/速率，并由宿主机定时任务清理历史/未绑定会话（`general/`）文件。
 
 #### 模型上下文感知与视觉联动
 1. **System Prompt 感知**：自动注入 `[Workspace Attachments]` 指引，明确提示工具需传入工作区相对路径。
@@ -404,7 +420,7 @@ Workspace: agentkit.WorkspaceConfig{
 |---|---|---|---|
 | 文件系统与图像 | `Builtins.FS` (`*BuiltinFSConfig`) | 只读 7 个：`read_file`、`read_image`、`list_dir`、`find_files`、`grep_search`、`stat_file`、`tail_file`<br>可写 4 个（`AllowWrite: true`）：`write_file`、`edit_file`、`move_file`、`delete_file` | 严格限制在 `RootDir`（默认 `Workspace.Dir`）内并防御 symlink 逃逸；写工具默认 `RequireConfirm=true` |
 | 命令与 Shell | `Builtins.Exec` (`*BuiltinExecConfig`) | `run_cmd`；当 `EnableShell: true` 时增加 `run_shell` | `run_cmd` 非 `AllowWrite` 模式仅放行只读白名单命令并拦截写操作子命令；自动清理密钥环境变量、Unix 进程组超时强杀 |
-| 运行时诊断 | `Builtins.Runtime: true` | `runtime_stats`、`runtime_gc_stats`、`runtime_health`、`runtime_goroutines`、`system_info` | 全部只读，采集 Go 内存、GC、`pprof` 协程栈聚合与主机信息 |
+| 运行时诊断 | `Builtins.Runtime: true` | `runtime_stats`、`runtime_gc_stats`、`runtime_health`、`runtime_goroutines`、`system_info` | 全部只读，但 `ReadMemStats`/`ReadGCStats`/`goroutine` dump 会触发进程级 STW，数万协程高并发实例慎开 |
 | HTTP 探测 | `Builtins.HTTP` (`*BuiltinHTTPConfig`) | `http_get`；配置 `AllowMethods`（如 `POST`/`PUT`/`PATCH`/`DELETE`）时增加 `http_request` | 必填 `AllowedHosts` 白名单；默认 `AllowPrivateIPs=false` 拦截环回/内网/元数据 IP 防 SSRF；`http_request` 默认 `RequireConfirm=true` |
 | 人工交互表单 | `Builtins.HumanForm: true` | `ask_user` | 触发结构化表单中断等待前端提交 |
 
@@ -564,7 +580,7 @@ agent.RegisterCommands(
 
 ## 10. 持久化存储（PostgreSQL / SQLite / Memory）
 
-- 未配置 `Database` 且未自定义 `SessionStore` / `CheckpointStore` / `AuditStore` 时，默认使用进程内并发安全的 `MemoryStore`。
+- 未配置 `Database` 且未自定义 `SessionStore` / `CheckpointStore` / `AuditStore` 时，默认使用进程内并发安全的 `MemoryStore`（**无容量上限与 TTL，仅限本地开发、Demo 或单测使用**，生产环境请务必切换为持久化 Store）。
 - 生产环境建议配置 `Config.Database`（仅支持 **PostgreSQL** 与 **SQLite**）。`agentkit` 根包零 SQL 驱动依赖，由宿主二进制负责 blank import 对应驱动（如 `_ "github.com/lib/pq"`、`_ "github.com/jackc/pgx/v5/stdlib"` 或 `_ "github.com/mattn/go-sqlite3"`）。
 
 ```go
@@ -590,8 +606,9 @@ Database: agentkit.DatabaseConfig{
 自动创建的 4 张核心表（以默认前缀 `agentkit_` 为例）：
 - `agentkit_sessions`：会话元数据（`id`、`actor_id`、`title`、`model`、`total_tokens` 等）。
 - `agentkit_messages`：消息明细（`seq`、`role`、`content`、`reasoning`、`tool_call_id`、`tool_name`、`tool_args` 等）。
-- `agentkit_checkpoints`：HITL 中断检查点及 `updated_at`（支持 `PruneCheckpoints` 按 `CheckpointTTL` 自动裁剪）。
-- `agentkit_audit_logs`：全链路审计日志（按 `actor_id`、`session_id`、`action` 建索引）。
+- `agentkit_checkpoints`：HITL 中断检查点及 `updated_at` 索引（支持 `PruneCheckpoints` 按 `CheckpointTTL` 自动裁剪）。
+- `agentkit_audit_logs`：全链路审计日志（按 `created_at`、`actor_id`、`session_id` 建索引）。SDK 不自起归档协程，请由宿主定时任务或数据库分区表定期清理历史审计行。
+- **连接池与超时**：若复用业务库，优先使用方式一传入独立管控连接池上限、空闲/存活时间（`SetMaxOpenConns`/`SetConnMaxLifetime`/`SetConnMaxIdleTime`）的 `*sql.DB`（SQLite 建议 `MaxOpenConns=1`）；方式二若将 `MaxOpenConns` 留空（`0`），`database/sql` 不会限制最大连接数。`SQLStore.ListSessions` 单次最多返回最近 `500` 条会话。
 
 也可显式构造 `store, err := agentkit.NewSQLStore(db, agentkit.DialectPostgres, "agentkit_")` 单独注入到 `SessionStore` / `CheckpointStore` / `AuditStore`。
 
@@ -714,8 +731,20 @@ out, err := agent.Run(ctx, agentkit.RunInput{
 
 ## 14. 生产上线检查清单与常见问题
 
+### 宿主隔离与集成边界
+
+`agentkit` 保持零常驻后台协程设计，以下生产治理能力约定由宿主服务或网关承担：
+- **流量防护**：内置限流（`MaxConcurrentRunsPerActor` / `RateLimitPerMinute`）仅按单操作者内存计数（适用于内部有限用户，不淘汰空闲 key）。面向高并发或高基数身份时，请在反代/网关层施加全局并发限制、上传速率限制、IP 防刷与 `401`/`403` access log；`Agent.Run` / `Agent.Ask` 为进程内 Go API，不经过 HTTP 配额与自动压缩，由调用方自行编排。
+- **端口与依赖**：对核心高 SLA 业务进程，建议挂载到独立内网管理端口；不需要内嵌前端时使用 `-tags agentkit_noui` 构建（内嵌静态资源约 `1.1M`，服务端已对 gzip 结果做内存缓存）。模块当前传递引入约 322 个包（含 `cloudwego/eino` 与 `bytedance/sonic v1.15.5`，支持 Go 1.22–1.27，Go 1.28+ 回退纯 Go 实现）。
+- **开发态与高开销开关**：生产环境保持 `Workspace.AutoReload: false`；`Builtins.Exec` 按最小命令白名单收敛（注意默认只读白名单含 `go`，在共享容器中 `go list`/`go vet` 可能带来编译或 CPU/内存尖峰）；高协程服务按需开启 `Builtins.Runtime`。
+- **资源清理**：按需显式开启 `Workspace.Uploads` 并配置独立存储卷与定时清理任务；定期清理 `agentkit_audit_logs`。
+
 ### 上线前检查清单
-- [ ] 已配置非空的 `ActorResolver`（验证未带凭据请求稳定返回 `401`）。
+- [ ] 已配置非空的 `ActorResolver`（验证未带凭据请求稳定返回 `401`，且 `GET /api/config` 不暴露工具与工作区元数据）。
+- [ ] 已接入宿主托管的持久化 `*sql.DB`（未回退到 `MemoryStore`），并配置 `MaxOpenConns`、连接生命周期与 `agentkit_audit_logs` 清理策略。
+- [ ] 已注入独立 `LLM.HTTPClient`（独立 `Transport`，按需用 `ResponseHeaderTimeout` 替代整段 `Timeout`）。
+- [ ] 已在网关/中间件层挂载鉴权、全局并发/上传限流与 `401`/`403` 访问日志。
+- [ ] 生产环境已保持 `Workspace.AutoReload: false`；`Workspace.Uploads` 仅在需要时显式设为 `Bool(true)` 并隔离 `TMPDIR`/磁盘卷。
 - [ ] 已为多实例场景设置独立的 `Database.TablePrefix` 与挂载前缀。
 - [ ] 已正确配置 `Config.ApprovalMode` 与 `CheckpointStore`（使用 `SQLStore` 确保进程重启后审批断点不丢失）。
 - [ ] 启用了 `Builtins.FS` / `Builtins.Exec` / `Workspace.Uploads` 时，确认 `Workspace.Dir` 指向受控沙箱目录且配置了合理的 `AllowedExtensions` 与 `MaxFileBytes`。

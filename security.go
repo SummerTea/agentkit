@@ -119,6 +119,9 @@ func ChainActorResolvers(resolvers ...ActorResolver) ActorResolver {
 			if err == nil && strings.TrimSpace(actor.ID) != "" {
 				return actor, nil
 			}
+			if errors.Is(err, ErrForbidden) {
+				return Actor{}, err
+			}
 		}
 		return Actor{}, ErrUnauthenticated
 	}

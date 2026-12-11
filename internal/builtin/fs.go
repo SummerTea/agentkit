@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -26,12 +27,15 @@ const (
 	defaultMaxSearchHits  = 80
 	defaultMaxGrepFileSz  = 1024 * 1024
 	defaultMaxStatLineSz  = 2 * 1024 * 1024
+	defaultMaxEditFileSz  = 4 * 1024 * 1024
+	defaultUploadRelDir   = ".agentkit/uploads"
 )
 
 var defaultIgnoredDirs = map[string]bool{
 	".git":         true,
 	"node_modules": true,
 	".slim":        true,
+	".agentkit":    true,
 	"vendor":       true,
 }
 
@@ -43,6 +47,7 @@ type FSOptions struct {
 	MaxReadBytes   int
 	MaxImageBytes  int
 	IgnoredDirs    []string
+	UploadDir      string
 }
 
 func (o *FSOptions) applyDefaults() {
@@ -111,6 +116,62 @@ func FSWriteTools(opts FSOptions) []ToolSpec {
 
 // ResolveSafePath verifies that requested resolves strictly inside rootDir,
 // including after resolving symlinks on the target or nearest existing ancestor.
+func normalizeUploadPrefix(uploadDir string) string {
+	trimmed := strings.Trim(strings.ReplaceAll(strings.TrimSpace(uploadDir), "\\", "/"), "/")
+	if trimmed == "" {
+		return defaultUploadRelDir
+	}
+	clean := path.Clean(trimmed)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return defaultUploadRelDir
+	}
+	return clean
+}
+
+func enforceUploadActorAccess(ctx context.Context, uploadDir, rel string) error {
+	actor, ok := RunActorFromContext(ctx)
+	if !ok || strings.TrimSpace(actor.ID) == "" {
+		return nil
+	}
+	prefix := normalizeUploadPrefix(uploadDir)
+	cleanRel := path.Clean(strings.Trim(strings.ReplaceAll(rel, "\\", "/"), "/"))
+	if cleanRel == prefix {
+		return fmt.Errorf("fs tool: access to shared uploads root %q is not allowed", rel)
+	}
+	if strings.HasPrefix(cleanRel, prefix+"/") {
+		rest := strings.TrimPrefix(cleanRel, prefix+"/")
+		actorSeg, _, _ := strings.Cut(rest, "/")
+		if actorSeg != actorDirSegment(actor.ID) {
+			return fmt.Errorf("fs tool: path %q belongs to another actor", rel)
+		}
+	}
+	return nil
+}
+
+func resolveActorSafePath(ctx context.Context, opts FSOptions, requested string) (string, string, error) {
+	abs, rel, err := ResolveSafePath(opts.RootDir, requested)
+	if err != nil {
+		return "", "", err
+	}
+	if err := enforceUploadActorAccess(ctx, opts.UploadDir, rel); err != nil {
+		return "", "", err
+	}
+	if absRoot, aerr := filepath.Abs(opts.RootDir); aerr == nil {
+		realRoot, rerr := filepath.EvalSymlinks(absRoot)
+		if rerr != nil {
+			realRoot = absRoot
+		}
+		if realTarget, serr := filepath.EvalSymlinks(abs); serr == nil {
+			if realRel, relErr := filepath.Rel(realRoot, realTarget); relErr == nil {
+				if err := enforceUploadActorAccess(ctx, opts.UploadDir, filepath.ToSlash(realRel)); err != nil {
+					return "", "", err
+				}
+			}
+		}
+	}
+	return abs, rel, nil
+}
+
 func ResolveSafePath(rootDir, requested string) (absPath string, relPath string, err error) {
 	if strings.TrimSpace(rootDir) == "" {
 		return "", "", errors.New("fs tool: root directory is not configured")
@@ -268,7 +329,7 @@ func ReadFileTool(opts FSOptions) ToolSpec {
 			"start_line": {Type: "integer", Description: "Optional 1-based starting line number"},
 			"end_line":   {Type: "integer", Description: "Optional 1-based ending line number (inclusive)"},
 		}, "path"),
-		Handler: func(_ context.Context, args json.RawMessage) (string, error) {
+		Handler: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var in struct {
 				Path      string `json:"path"`
 				StartLine int    `json:"start_line"`
@@ -280,7 +341,7 @@ func ReadFileTool(opts FSOptions) ToolSpec {
 			if strings.TrimSpace(in.Path) == "" {
 				return "", errors.New("path is required")
 			}
-			abs, rel, err := ResolveSafePath(opts.RootDir, in.Path)
+			abs, rel, err := resolveActorSafePath(ctx, opts, in.Path)
 			if err != nil {
 				return "", err
 			}
@@ -290,6 +351,9 @@ func ReadFileTool(opts FSOptions) ToolSpec {
 			}
 			if info.IsDir() {
 				return "", fmt.Errorf("path %q is a directory; use list_dir instead", rel)
+			}
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("path %q is not a regular file", rel)
 			}
 
 			f, err := os.Open(abs)
@@ -327,14 +391,19 @@ func ReadFileTool(opts FSOptions) ToolSpec {
 			lineNo := 0
 			totalLines := 0
 			truncated := false
+			hasMore := false
 
 			for scanner.Scan() {
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
 				lineNo++
+				if end > 0 && lineNo > end {
+					hasMore = true
+					break
+				}
 				totalLines = lineNo
 				if lineNo < start {
-					continue
-				}
-				if end > 0 && lineNo > end {
 					continue
 				}
 				entry := fmt.Sprintf("%d: %s\n", lineNo, scanner.Text())
@@ -343,6 +412,7 @@ func ReadFileTool(opts FSOptions) ToolSpec {
 						sb.WriteString(TruncateUTF8(entry, opts.MaxReadBytes))
 					}
 					truncated = true
+					hasMore = true
 					break
 				}
 				sb.WriteString(entry)
@@ -356,6 +426,7 @@ func ReadFileTool(opts FSOptions) ToolSpec {
 				"start_line":  start,
 				"end_line":    end,
 				"total_lines": totalLines,
+				"has_more":    hasMore,
 				"truncated":   truncated,
 				"content":     sb.String(),
 			}
@@ -379,7 +450,7 @@ func ListDirTool(opts FSOptions) ToolSpec {
 			"depth":          {Type: "integer", Description: "Optional traversal depth between 1 and 3 (default 1)"},
 			"include_hidden": {Type: "boolean", Description: "Include dotfiles/hidden entries (default false)"},
 		}),
-		Handler: func(_ context.Context, args json.RawMessage) (string, error) {
+		Handler: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var in struct {
 				Path          string `json:"path"`
 				Depth         int    `json:"depth"`
@@ -397,7 +468,7 @@ func ListDirTool(opts FSOptions) ToolSpec {
 				depth = 3
 			}
 
-			abs, rel, err := ResolveSafePath(opts.RootDir, in.Path)
+			abs, rel, err := resolveActorSafePath(ctx, opts, in.Path)
 			if err != nil {
 				return "", err
 			}
@@ -419,6 +490,9 @@ func ListDirTool(opts FSOptions) ToolSpec {
 
 			var walk func(dirAbs, dirRel string, level int) error
 			walk = func(dirAbs, dirRel string, level int) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				entries, err := os.ReadDir(dirAbs)
 				if err != nil {
 					return err
@@ -450,6 +524,9 @@ func ListDirTool(opts FSOptions) ToolSpec {
 					childRel := name
 					if dirRel != "" && dirRel != "." {
 						childRel = dirRel + "/" + name
+					}
+					if err := enforceUploadActorAccess(ctx, opts.UploadDir, childRel); err != nil {
+						continue
 					}
 					it := item{
 						Name:  name,
@@ -503,7 +580,7 @@ func FindFilesTool(opts FSOptions) ToolSpec {
 			"pattern": {Type: "string", Description: "Glob pattern (e.g. '*.go', 'internal/**/*.go', '*test*')"},
 			"path":    {Type: "string", Description: "Optional subdirectory to search in (default '.')"},
 		}, "pattern"),
-		Handler: func(_ context.Context, args json.RawMessage) (string, error) {
+		Handler: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var in struct {
 				Pattern string `json:"pattern"`
 				Path    string `json:"path"`
@@ -518,7 +595,7 @@ func FindFilesTool(opts FSOptions) ToolSpec {
 			if strings.TrimSpace(in.Path) == "" {
 				in.Path = "."
 			}
-			abs, _, err := ResolveSafePath(opts.RootDir, in.Path)
+			abs, _, err := resolveActorSafePath(ctx, opts, in.Path)
 			if err != nil {
 				return "", err
 			}
@@ -534,8 +611,19 @@ func FindFilesTool(opts FSOptions) ToolSpec {
 			var matches []string
 			truncated := false
 			err = filepath.WalkDir(abs, func(p string, d fs.DirEntry, walkErr error) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if walkErr != nil {
 					return nil
+				}
+				if relCheck, rerr := filepath.Rel(absRoot, p); rerr == nil {
+					if err := enforceUploadActorAccess(ctx, opts.UploadDir, filepath.ToSlash(relCheck)); err != nil {
+						if d.IsDir() {
+							return filepath.SkipDir
+						}
+						return nil
+					}
 				}
 				if d.IsDir() {
 					if ignored[d.Name()] {
@@ -639,7 +727,7 @@ func GrepSearchTool(opts FSOptions) ToolSpec {
 			"file_pattern":   {Type: "string", Description: "Optional filename/path glob filter (e.g. '*.go')"},
 			"case_sensitive": {Type: "boolean", Description: "Match case sensitively (default false)"},
 		}, "query"),
-		Handler: func(_ context.Context, args json.RawMessage) (string, error) {
+		Handler: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var in struct {
 				Query         string `json:"query"`
 				Path          string `json:"path"`
@@ -674,7 +762,7 @@ func GrepSearchTool(opts FSOptions) ToolSpec {
 			if strings.TrimSpace(in.Path) == "" {
 				in.Path = "."
 			}
-			abs, _, err := ResolveSafePath(opts.RootDir, in.Path)
+			abs, _, err := resolveActorSafePath(ctx, opts, in.Path)
 			if err != nil {
 				return "", err
 			}
@@ -698,8 +786,19 @@ func GrepSearchTool(opts FSOptions) ToolSpec {
 			skippedLarge := 0
 
 			err = filepath.WalkDir(abs, func(p string, d fs.DirEntry, walkErr error) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if walkErr != nil {
 					return nil
+				}
+				if relCheck, rerr := filepath.Rel(absRoot, p); rerr == nil {
+					if err := enforceUploadActorAccess(ctx, opts.UploadDir, filepath.ToSlash(relCheck)); err != nil {
+						if d.IsDir() {
+							return filepath.SkipDir
+						}
+						return nil
+					}
 				}
 				if d.IsDir() {
 					if ignored[d.Name()] {
@@ -712,8 +811,8 @@ func GrepSearchTool(opts FSOptions) ToolSpec {
 						return nil
 					}
 				}
-				info, err := d.Info()
-				if err != nil {
+				info, err := os.Stat(p)
+				if err != nil || !info.Mode().IsRegular() {
 					return nil
 				}
 				if info.Size() > defaultMaxGrepFileSz {
@@ -751,6 +850,9 @@ func GrepSearchTool(opts FSOptions) ToolSpec {
 				scanner.Buffer(make([]byte, 0, 32*1024), defaultMaxGrepFileSz)
 				lineNo := 0
 				for scanner.Scan() {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					lineNo++
 					line := scanner.Text()
 					matched := false
@@ -802,7 +904,7 @@ func StatFileTool(opts FSOptions) ToolSpec {
 		Schema: ObjectSchema(map[string]SchemaProp{
 			"path": {Type: "string", Description: "Relative path inside the workspace"},
 		}, "path"),
-		Handler: func(_ context.Context, args json.RawMessage) (string, error) {
+		Handler: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var in struct {
 				Path string `json:"path"`
 			}
@@ -812,7 +914,7 @@ func StatFileTool(opts FSOptions) ToolSpec {
 			if strings.TrimSpace(in.Path) == "" {
 				return "", errors.New("path is required")
 			}
-			abs, rel, err := ResolveSafePath(opts.RootDir, in.Path)
+			abs, rel, err := resolveActorSafePath(ctx, opts, in.Path)
 			if err != nil {
 				return "", err
 			}
@@ -835,7 +937,7 @@ func StatFileTool(opts FSOptions) ToolSpec {
 				"mode":       info.Mode().String(),
 				"mod_time":   info.ModTime().UTC().Format(time.RFC3339),
 			}
-			if !info.IsDir() {
+			if info.Mode().IsRegular() {
 				if f, err := os.Open(abs); err == nil {
 					defer f.Close()
 					head := make([]byte, 512)
@@ -877,7 +979,7 @@ func TailFileTool(opts FSOptions) ToolSpec {
 			"path":  {Type: "string", Description: "Relative path inside the workspace"},
 			"lines": {Type: "integer", Description: "Number of trailing lines to read (default 100, max 500)"},
 		}, "path"),
-		Handler: func(_ context.Context, args json.RawMessage) (string, error) {
+		Handler: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var in struct {
 				Path  string `json:"path"`
 				Lines int    `json:"lines"`
@@ -896,7 +998,7 @@ func TailFileTool(opts FSOptions) ToolSpec {
 				wantLines = 500
 			}
 
-			abs, rel, err := ResolveSafePath(opts.RootDir, in.Path)
+			abs, rel, err := resolveActorSafePath(ctx, opts, in.Path)
 			if err != nil {
 				return "", err
 			}
@@ -906,6 +1008,9 @@ func TailFileTool(opts FSOptions) ToolSpec {
 			}
 			if info.IsDir() {
 				return "", fmt.Errorf("path %q is a directory", rel)
+			}
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("path %q is not a regular file", rel)
 			}
 
 			f, err := os.Open(abs)
@@ -1003,7 +1108,7 @@ func WriteFileTool(opts FSOptions) ToolSpec {
 			"path":    {Type: "string", Description: "Relative file path inside the workspace"},
 			"content": {Type: "string", Description: "Full file content to write"},
 		}, "path", "content"),
-		Handler: func(_ context.Context, args json.RawMessage) (string, error) {
+		Handler: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var in struct {
 				Path    string `json:"path"`
 				Content string `json:"content"`
@@ -1011,7 +1116,7 @@ func WriteFileTool(opts FSOptions) ToolSpec {
 			if err := json.Unmarshal(args, &in); err != nil {
 				return "", err
 			}
-			abs, rel, err := ResolveSafePath(opts.RootDir, in.Path)
+			abs, rel, err := resolveActorSafePath(ctx, opts, in.Path)
 			if err != nil {
 				return "", err
 			}
@@ -1040,7 +1145,7 @@ func EditFileTool(opts FSOptions) ToolSpec {
 			"target":      {Type: "string", Description: "Exact existing text to replace (must occur once)"},
 			"replacement": {Type: "string", Description: "Replacement text"},
 		}, "path", "target", "replacement"),
-		Handler: func(_ context.Context, args json.RawMessage) (string, error) {
+		Handler: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var in struct {
 				Path        string `json:"path"`
 				Target      string `json:"target"`
@@ -1052,13 +1157,35 @@ func EditFileTool(opts FSOptions) ToolSpec {
 			if in.Target == "" {
 				return "", errors.New("target must not be empty")
 			}
-			abs, rel, err := ResolveSafePath(opts.RootDir, in.Path)
+			abs, rel, err := resolveActorSafePath(ctx, opts, in.Path)
 			if err != nil {
 				return "", err
 			}
-			data, err := os.ReadFile(abs)
+			info, err := os.Stat(abs)
 			if err != nil {
 				return "", err
+			}
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("path %q is not a regular file", rel)
+			}
+			if info.Size() > defaultMaxEditFileSz {
+				return "", fmt.Errorf("file %q is %d bytes (exceeds edit limit %d bytes)", rel, info.Size(), defaultMaxEditFileSz)
+			}
+			f, err := os.Open(abs)
+			if err != nil {
+				return "", err
+			}
+			data, err := io.ReadAll(io.LimitReader(f, defaultMaxEditFileSz+1))
+			_ = f.Close()
+			if err != nil {
+				return "", err
+			}
+			if int64(len(data)) > defaultMaxEditFileSz {
+				return "", fmt.Errorf("file %q exceeds edit limit %d bytes", rel, defaultMaxEditFileSz)
+			}
+			perm := info.Mode().Perm()
+			if perm == 0 {
+				perm = 0o644
 			}
 			src := string(data)
 			count := strings.Count(src, in.Target)
@@ -1071,7 +1198,7 @@ func EditFileTool(opts FSOptions) ToolSpec {
 			linesBefore := strings.Count(src, "\n") + 1
 			updated := strings.Replace(src, in.Target, in.Replacement, 1)
 			linesAfter := strings.Count(updated, "\n") + 1
-			if err := os.WriteFile(abs, []byte(updated), 0o644); err != nil {
+			if err := os.WriteFile(abs, []byte(updated), perm); err != nil {
 				return "", err
 			}
 			diffPreview := buildDiffPreview(in.Target, in.Replacement)
@@ -1110,7 +1237,7 @@ func MoveFileTool(opts FSOptions) ToolSpec {
 			"from": {Type: "string", Description: "Relative source path"},
 			"to":   {Type: "string", Description: "Relative destination path"},
 		}, "from", "to"),
-		Handler: func(_ context.Context, args json.RawMessage) (string, error) {
+		Handler: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var in struct {
 				From string `json:"from"`
 				To   string `json:"to"`
@@ -1118,11 +1245,11 @@ func MoveFileTool(opts FSOptions) ToolSpec {
 			if err := json.Unmarshal(args, &in); err != nil {
 				return "", err
 			}
-			absFrom, relFrom, err := ResolveSafePath(opts.RootDir, in.From)
+			absFrom, relFrom, err := resolveActorSafePath(ctx, opts, in.From)
 			if err != nil {
 				return "", err
 			}
-			absTo, relTo, err := ResolveSafePath(opts.RootDir, in.To)
+			absTo, relTo, err := resolveActorSafePath(ctx, opts, in.To)
 			if err != nil {
 				return "", err
 			}
@@ -1152,14 +1279,14 @@ func DeleteFileTool(opts FSOptions) ToolSpec {
 		Schema: ObjectSchema(map[string]SchemaProp{
 			"path": {Type: "string", Description: "Relative file path inside the workspace"},
 		}, "path"),
-		Handler: func(_ context.Context, args json.RawMessage) (string, error) {
+		Handler: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var in struct {
 				Path string `json:"path"`
 			}
 			if err := json.Unmarshal(args, &in); err != nil {
 				return "", err
 			}
-			abs, rel, err := ResolveSafePath(opts.RootDir, in.Path)
+			abs, rel, err := resolveActorSafePath(ctx, opts, in.Path)
 			if err != nil {
 				return "", err
 			}

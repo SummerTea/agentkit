@@ -1063,8 +1063,11 @@ func TestWorkspaceUploadsContextAndVisionEndToEnd(t *testing.T) {
 	mock := &inspectingMockModel{autoReadLog: true}
 
 	a, err := newWithEngine(Config{
-		Name:            "upload-e2e",
-		Workspace:       WorkspaceConfig{Dir: dir},
+		Name: "upload-e2e",
+		Workspace: WorkspaceConfig{
+			Dir:     dir,
+			Uploads: WorkspaceUploadConfig{Enabled: Bool(true)},
+		},
 		Builtins:        BuiltinsReadOnly(dir),
 		SessionStore:    mem,
 		CheckpointStore: mem,
@@ -2053,7 +2056,10 @@ func TestProductUXAllNineScenarios(t *testing.T) {
 		Name:                      "ux-ops",
 		LLM:                       LLMConfig{BaseURL: mockSrv.URL + "/v1", APIKey: "sk-mock", Model: "ux-mock", SupportsReasoning: true, ReasoningEffort: "low"},
 		Builtins:                  BuiltinsStandard(wsDir),
-		Workspace:                 WorkspaceConfig{Dir: wsDir},
+		Workspace: WorkspaceConfig{
+			Dir:     wsDir,
+			Uploads: WorkspaceUploadConfig{Enabled: Bool(true)},
+		},
 		SessionStore:              store,
 		CheckpointStore:           store,
 		AuditStore:                store,

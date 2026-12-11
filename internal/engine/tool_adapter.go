@@ -415,12 +415,19 @@ func (g *guardedTool) sanitizeArgs(raw string) string {
 }
 
 func (g *guardedTool) sanitizeTextOutput(out string) (string, string) {
+	status := "ok"
+	limit := g.guard.MaxToolOutputBytes
+	if limit > 0 && len(out) > limit {
+		// Keep a small lookahead margin before redacting so secrets crossing the byte boundary are still matched.
+		const redactMargin = 256
+		out = TruncateUTF8(out, limit+redactMargin)
+		status = "truncated"
+	}
 	if g.guard.Redact != nil {
 		out = g.guard.Redact(out)
 	}
-	status := "ok"
-	if g.guard.MaxToolOutputBytes > 0 && len(out) > g.guard.MaxToolOutputBytes {
-		out = TruncateUTF8(out, g.guard.MaxToolOutputBytes)
+	if limit > 0 && len(out) > limit {
+		out = TruncateUTF8(out, limit)
 		status = "truncated"
 	}
 	return out, status

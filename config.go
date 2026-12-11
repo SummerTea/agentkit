@@ -317,7 +317,7 @@ type WorkspaceConfig struct {
 // WorkspaceUploadConfig configures sandboxed attachment uploads into the workspace.
 type WorkspaceUploadConfig struct {
 	// Enabled turns workspace attachment uploads on or off.
-	// When nil (default), uploads are automatically enabled when a workspace directory is configured.
+	// Defaults to disabled when nil; set Enabled to Bool(true) explicitly to allow uploads.
 	Enabled *bool
 	// Dir sets the workspace-relative directory where uploaded files are stored (default: DefaultUploadDir).
 	Dir string

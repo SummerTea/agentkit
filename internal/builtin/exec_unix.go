@@ -12,6 +12,9 @@ import (
 
 func runCommandWithProcessGroup(ctx context.Context, cmd *osexec.Cmd) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if cmd.WaitDelay == 0 {
+		cmd.WaitDelay = 500 * time.Millisecond
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -30,7 +33,7 @@ func runCommandWithProcessGroup(ctx context.Context, cmd *osexec.Cmd) error {
 		}
 		select {
 		case <-done:
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(1 * time.Second):
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr

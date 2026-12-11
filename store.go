@@ -153,6 +153,9 @@ func (m *MemoryStore) AppendMessages(_ context.Context, sessionID, actorID strin
 
 	now := time.Now().UTC()
 	s, ok := m.sessions[sessionID]
+	if ok && actorID != "" && s.ActorID != actorID {
+		return ErrForbidden
+	}
 	if !ok {
 		s = &Session{
 			ID:        sessionID,
@@ -537,6 +540,7 @@ func (s *SQLStore) InitSchema(ctx context.Context) error {
 	indexDDL := []string{
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%ssessions_actor_updated ON %ssessions (actor_id, updated_at)`, s.tablePrefix, s.tablePrefix),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%smessages_session_seq ON %smessages (session_id, seq, created_at)`, s.tablePrefix, s.tablePrefix),
+		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%scheckpoints_updated ON %scheckpoints (updated_at)`, s.tablePrefix, s.tablePrefix),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%saudit_logs_created ON %saudit_logs (created_at)`, s.tablePrefix, s.tablePrefix),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%saudit_logs_actor_created ON %saudit_logs (actor_id, created_at)`, s.tablePrefix, s.tablePrefix),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%saudit_logs_session ON %saudit_logs (session_id, created_at)`, s.tablePrefix, s.tablePrefix),
@@ -599,12 +603,12 @@ func (s *SQLStore) AppendMessages(ctx context.Context, sessionID, actorID string
 	now := time.Now().UTC()
 	derivedTitle := deriveSessionTitle(msgs)
 
-	var existingTitle string
+	var owner, existingTitle string
 	err = tx.QueryRowContext(
 		ctx,
-		s.rebind(fmt.Sprintf(`SELECT title FROM %ssessions WHERE id = ?`, s.tablePrefix)),
+		s.rebind(fmt.Sprintf(`SELECT actor_id, title FROM %ssessions WHERE id = ?`, s.tablePrefix)),
 		sessionID,
-	).Scan(&existingTitle)
+	).Scan(&owner, &existingTitle)
 	if errors.Is(err, sql.ErrNoRows) {
 		if _, err := tx.ExecContext(
 			ctx,
@@ -616,6 +620,9 @@ func (s *SQLStore) AppendMessages(ctx context.Context, sessionID, actorID string
 	} else if err != nil {
 		return err
 	} else {
+		if actorID != "" && owner != actorID {
+			return ErrForbidden
+		}
 		newTitle := existingTitle
 		if newTitle == "" {
 			newTitle = derivedTitle
@@ -630,11 +637,13 @@ func (s *SQLStore) AppendMessages(ctx context.Context, sessionID, actorID string
 	}
 
 	var maxSeq int
-	_ = tx.QueryRowContext(
+	if err := tx.QueryRowContext(
 		ctx,
 		s.rebind(fmt.Sprintf(`SELECT COALESCE(MAX(seq), 0) FROM %smessages WHERE session_id = ?`, s.tablePrefix)),
 		sessionID,
-	).Scan(&maxSeq)
+	).Scan(&maxSeq); err != nil {
+		return err
+	}
 
 	insertMsg := s.rebind(fmt.Sprintf(`INSERT INTO %smessages (id, session_id, seq, role, content, reasoning, tool_call_id, tool_name, tool_args, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, s.tablePrefix))
 	for i, msg := range msgs {
@@ -761,8 +770,9 @@ func (s *SQLStore) UpdateSessionMeta(ctx context.Context, sessionID, actorID, mo
 }
 
 func (s *SQLStore) ListSessions(ctx context.Context, actorID string) ([]*Session, error) {
+	const defaultListSessionsLimit = 500
 	query := fmt.Sprintf(
-		`SELECT s.id, s.actor_id, CASE WHEN s.title <> '' THEN s.title ELSE COALESCE((SELECT m.content FROM %smessages m WHERE m.session_id = s.id AND m.role = 'user' ORDER BY m.seq ASC, m.created_at ASC LIMIT 1), '') END, s.model, s.total_tokens, s.created_at, s.updated_at FROM %ssessions s`,
+		`SELECT s.id, s.actor_id, CASE WHEN s.title <> '' THEN s.title ELSE COALESCE((SELECT SUBSTR(m.content, 1, 200) FROM %smessages m WHERE m.session_id = s.id AND m.role = 'user' ORDER BY m.seq ASC, m.created_at ASC LIMIT 1), '') END, s.model, s.total_tokens, s.created_at, s.updated_at FROM %ssessions s`,
 		s.tablePrefix, s.tablePrefix,
 	)
 	var args []any
@@ -770,7 +780,7 @@ func (s *SQLStore) ListSessions(ctx context.Context, actorID string) ([]*Session
 		query += ` WHERE s.actor_id = ?`
 		args = append(args, actorID)
 	}
-	query += ` ORDER BY s.updated_at DESC`
+	query += fmt.Sprintf(` ORDER BY s.updated_at DESC LIMIT %d`, defaultListSessionsLimit)
 
 	rows, err := s.db.QueryContext(ctx, s.rebind(query), args...)
 	if err != nil {

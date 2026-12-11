@@ -30,7 +30,7 @@ func ReadImageTool(opts FSOptions) ToolSpec {
 		Schema: ObjectSchema(map[string]SchemaProp{
 			"path": {Type: "string", Description: "Relative image path inside the workspace (e.g. docs/arch.png)"},
 		}, "path"),
-		Handler: func(_ context.Context, args json.RawMessage) (*ToolOutput, error) {
+		Handler: func(ctx context.Context, args json.RawMessage) (*ToolOutput, error) {
 			var in struct {
 				Path string `json:"path"`
 			}
@@ -40,7 +40,7 @@ func ReadImageTool(opts FSOptions) ToolSpec {
 			if strings.TrimSpace(in.Path) == "" {
 				return nil, errors.New("path is required")
 			}
-			abs, rel, err := ResolveSafePath(opts.RootDir, in.Path)
+			abs, rel, err := resolveActorSafePath(ctx, opts, in.Path)
 			if err != nil {
 				return nil, err
 			}
@@ -50,6 +50,9 @@ func ReadImageTool(opts FSOptions) ToolSpec {
 			}
 			if info.IsDir() {
 				return nil, fmt.Errorf("path %q is a directory", rel)
+			}
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("path %q is not a regular file", rel)
 			}
 			if info.Size() > int64(opts.MaxImageBytes) {
 				return nil, fmt.Errorf("image %q is %d bytes (exceeds limit %d bytes)", rel, info.Size(), opts.MaxImageBytes)

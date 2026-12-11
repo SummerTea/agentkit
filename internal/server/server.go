@@ -262,13 +262,18 @@ type Handler struct {
 	quotaMu       sync.Mutex
 	quotas        map[string]*actorQuotaState
 	lastPruneUnix atomic.Int64
+
+	resumingMu sync.Mutex
+	resuming   map[string]struct{}
+	gzipCache  sync.Map // relPath -> []byte compressed bytes for immutable embedded assets
 }
 
 // New constructs an isolated HTTP Handler for an Agent.
 func New(deps Dependencies) (*Handler, error) {
 	h := &Handler{
-		deps:   deps,
-		quotas: make(map[string]*actorQuotaState),
+		deps:     deps,
+		quotas:   make(map[string]*actorQuotaState),
+		resuming: make(map[string]struct{}),
 	}
 	if !deps.UI.DisableUI && deps.UIFS != nil {
 		sub, err := fs.Sub(deps.UIFS, "ui/dist")
@@ -402,7 +407,7 @@ func (h *Handler) handleConfig(w http.ResponseWriter, r *http.Request) {
 			authenticated = true
 		}
 	}
-	authorized := authenticated || h.deps.ResolveActor == nil
+	authorized := authenticated
 
 	var pageCtx map[string]any
 	if rawCtx := strings.TrimSpace(r.URL.Query().Get("context")); rawCtx != "" {
@@ -646,42 +651,37 @@ func needsTrailingSlashRedirect(r *http.Request) (string, bool) {
 	return "", false
 }
 
+// authenticate verifies caller identity without writing unauthenticated rejections directly
+// to the audit store (avoiding 1:1 DB write amplification from scans; log 401/403 at the host gateway).
 func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (ActorInfo, bool) {
 	if h.deps.ResolveActor == nil {
-		h.emitAudit(r.Context(), AuditEntry{
-			Action: "auth",
-			Status: "denied",
-			Err:    "ActorResolver is nil (fail-closed)",
-		})
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthenticated: actor resolver not configured"})
 		return ActorInfo{}, false
 	}
 	actor, err := h.deps.ResolveActor(r.Context(), r)
 	if err != nil && errors.Is(err, ErrForbidden) {
-		h.emitAudit(r.Context(), AuditEntry{
-			Actor:  actor,
-			Action: "auth",
-			Status: "forbidden",
-			Err:    err.Error(),
-		})
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return ActorInfo{}, false
 	}
 	if err != nil || strings.TrimSpace(actor.ID) == "" {
-		errMsg := "empty actor id"
-		if err != nil {
-			errMsg = err.Error()
-		}
-		h.emitAudit(r.Context(), AuditEntry{
-			Actor:  actor,
-			Action: "auth",
-			Status: "denied",
-			Err:    errMsg,
-		})
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthenticated"})
 		return ActorInfo{}, false
 	}
 	return actor, true
+}
+
+func (h *Handler) tryClaimResume(checkpointID string) (func(), bool) {
+	h.resumingMu.Lock()
+	defer h.resumingMu.Unlock()
+	if _, busy := h.resuming[checkpointID]; busy {
+		return nil, false
+	}
+	h.resuming[checkpointID] = struct{}{}
+	return func() {
+		h.resumingMu.Lock()
+		delete(h.resuming, checkpointID)
+		h.resumingMu.Unlock()
+	}, true
 }
 
 func (h *Handler) acquireRunQuota(actorID string) (release func(), reason string, allowed bool) {
@@ -1517,6 +1517,24 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "messages must not be empty"})
 		return
 	}
+	if input.ID != "" && h.deps.GetSession != nil {
+		existing, found, err := h.deps.GetSession(r.Context(), input.ID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load session"})
+			return
+		}
+		if found && existing.ActorID != "" && existing.ActorID != actor.ID {
+			h.emitAudit(r.Context(), AuditEntry{
+				SessionID: input.ID,
+				Actor:     actor,
+				Action:    "session.chat",
+				Status:    "denied",
+				Err:       "cross-actor session access",
+			})
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
+	}
 
 	turnAttachments, attStatus, attErr := h.prepareTurnAttachments(r.Context(), actor, &input)
 	if attErr != nil {
@@ -1623,6 +1641,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	var res *engine.RunResult
 	var runErr error
 	var lastUsage datastream.ContextUsage
+	var pendingFinish *datastream.FinishChunk
 	runCtx := withActorRunContext(r.Context(), actor, input.ID, input.PageContext)
 	res, runErr = eng.RunStream(runCtx, engine.RunRequest{
 		AgentName:       h.deps.AgentName,
@@ -1636,17 +1655,23 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		EmitToolMeta:    true,
 	}, func(ch datastream.Chunk) error {
 		if fin, ok := ch.(datastream.FinishChunk); ok {
-			lastUsage = h.computeRunUsage(sysPrompt, runMessages, res)
-			if err := sw.WriteChunk(datastream.DataChunk{
-				Type: "data-usage",
-				Data: lastUsage,
-			}); err != nil {
-				return err
-			}
-			return sw.WriteChunk(fin)
+			cp := fin
+			pendingFinish = &cp
+			return nil
 		}
 		return sw.WriteChunk(ch)
 	})
+	if runErr == nil && pendingFinish != nil {
+		lastUsage = h.computeRunUsage(sysPrompt, runMessages, res)
+		if err := sw.WriteChunk(datastream.DataChunk{
+			Type: "data-usage",
+			Data: lastUsage,
+		}); err != nil {
+			runErr = err
+		} else if err := sw.WriteChunk(*pendingFinish); err != nil {
+			runErr = err
+		}
+	}
 
 	if runErr != nil {
 		status := "error"
@@ -1757,6 +1782,12 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "checkpoint store not configured"})
 		return
 	}
+	releaseResume, claimed := h.tryClaimResume(input.CheckpointID)
+	if !claimed {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "checkpoint resume already in progress"})
+		return
+	}
+	defer releaseResume()
 	meta, found := h.loadCheckpointMeta(r.Context(), input.CheckpointID)
 	if !found || meta == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "checkpoint not found or already resolved"})
@@ -1827,6 +1858,7 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 
 	var res *engine.RunResult
 	var lastUsage datastream.ContextUsage
+	var pendingFinish *datastream.FinishChunk
 	resumeCtx := withActorRunContext(r.Context(), actor, sessionID, meta.PageContext)
 	res, runErr := eng.ResumeStream(resumeCtx, engine.ResumeRunRequest{
 		AgentName:       h.deps.AgentName,
@@ -1841,17 +1873,23 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 		EmitToolMeta:    true,
 	}, func(ch datastream.Chunk) error {
 		if fin, ok := ch.(datastream.FinishChunk); ok {
-			lastUsage = h.computeRunUsage(sysPrompt, nil, res)
-			if err := sw.WriteChunk(datastream.DataChunk{
-				Type: "data-usage",
-				Data: lastUsage,
-			}); err != nil {
-				return err
-			}
-			return sw.WriteChunk(fin)
+			cp := fin
+			pendingFinish = &cp
+			return nil
 		}
 		return sw.WriteChunk(ch)
 	})
+	if runErr == nil && pendingFinish != nil {
+		lastUsage = h.computeRunUsage(sysPrompt, nil, res)
+		if err := sw.WriteChunk(datastream.DataChunk{
+			Type: "data-usage",
+			Data: lastUsage,
+		}); err != nil {
+			runErr = err
+		} else if err := sw.WriteChunk(*pendingFinish); err != nil {
+			runErr = err
+		}
+	}
 
 	if runErr != nil {
 		status := "error"
@@ -2432,7 +2470,7 @@ func (h *Handler) serveUI(w http.ResponseWriter, r *http.Request, cleanPath stri
 				if ct != "" {
 					w.Header().Set("Content-Type", ct)
 				}
-				serveBytesWithOptionalGzip(w, r, data)
+				h.serveCachedAssetBytes(w, r, relPath, data)
 				return
 			}
 		}
@@ -2441,6 +2479,35 @@ func (h *Handler) serveUI(w http.ResponseWriter, r *http.Request, cleanPath stri
 	r2 := r.Clone(r.Context())
 	r2.URL.Path = "/" + relPath
 	h.fileServer.ServeHTTP(w, r2)
+}
+
+func (h *Handler) serveCachedAssetBytes(w http.ResponseWriter, r *http.Request, cacheKey string, data []byte) {
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") && len(data) > 512 {
+		var compressed []byte
+		if cached, ok := h.gzipCache.Load(cacheKey); ok {
+			compressed = cached.([]byte)
+		} else {
+			var buf bytes.Buffer
+			gz := gzip.NewWriter(&buf)
+			_, _ = gz.Write(data)
+			_ = gz.Close()
+			actual, _ := h.gzipCache.LoadOrStore(cacheKey, buf.Bytes())
+			compressed = actual.([]byte)
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Set("Content-Length", strconv.Itoa(len(compressed)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(compressed)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func serveBytesWithOptionalGzip(w http.ResponseWriter, r *http.Request, data []byte) {

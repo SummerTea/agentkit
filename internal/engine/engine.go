@@ -193,6 +193,9 @@ func initSubChatModel(ctx context.Context, baseOpts LLMOptions, sub *LLMOptions,
 	if resolved.HTTPTimeout <= 0 {
 		resolved.HTTPTimeout = baseOpts.HTTPTimeout
 	}
+	if resolved.HTTPClient == nil {
+		resolved.HTTPClient = baseOpts.HTTPClient
+	}
 	if len(resolved.Headers) == 0 && len(baseOpts.Headers) > 0 {
 		resolved.Headers = baseOpts.Headers
 	}
@@ -379,7 +382,9 @@ func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(datast
 		runOpts = append(runOpts, adk.WithCheckPointID(cpID))
 	}
 
-	iter := runner.Run(ctx, inputMsgs, runOpts...)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	iter := runner.Run(runCtx, inputMsgs, runOpts...)
 	return e.runIterator(iter, cpID, guard, sidecar, req.EmitToolMeta, emit)
 }
 
@@ -436,7 +441,9 @@ func (e *Engine) ResumeStream(ctx context.Context, req ResumeRunRequest, emit fu
 		targets[id] = decision
 	}
 
-	iter, err := runner.ResumeWithParams(ctx, cpID, &adk.ResumeParams{Targets: targets})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	iter, err := runner.ResumeWithParams(runCtx, cpID, &adk.ResumeParams{Targets: targets})
 	if err != nil {
 		return nil, fmt.Errorf("engine: resume checkpoint %s: %w", cpID, err)
 	}
@@ -643,15 +650,16 @@ func handleMessageVariant(
 			return nil
 		}
 		content := extractToolMessageText(msg)
-		if redact != nil {
-			content = redact(content)
-		}
 		toolCallID := msg.ToolCallID
 		if toolCallID == "" {
 			toolCallID = "call_" + uuid.NewString()
 		}
 
 		redactedArgs, durMs, hasDur, images, autoInfo := sidecar.take(toolCallID)
+		// guardedTool / guardedEnhancedTool already ran sanitizeTextOutput when recording sidecar metrics.
+		if !hasDur && redact != nil {
+			content = redact(content)
+		}
 		if hasDur {
 			if result.ToolDurations == nil {
 				result.ToolDurations = make(map[string]int64)
@@ -875,15 +883,26 @@ func handleMessageVariant(
 				}); err != nil {
 					return err
 				}
+				if active.argsBuf.Len() > 0 {
+					if err := emit(datastream.ToolInputDeltaChunk{
+						Type:           "tool-input-delta",
+						ToolCallID:     active.id,
+						InputTextDelta: active.argsBuf.String(),
+					}); err != nil {
+						return err
+					}
+				}
 			}
-			if tc.Function.Arguments != "" && active.started {
+			if tc.Function.Arguments != "" {
 				active.argsBuf.WriteString(tc.Function.Arguments)
-				if err := emit(datastream.ToolInputDeltaChunk{
-					Type:           "tool-input-delta",
-					ToolCallID:     active.id,
-					InputTextDelta: tc.Function.Arguments,
-				}); err != nil {
-					return err
+				if active.started {
+					if err := emit(datastream.ToolInputDeltaChunk{
+						Type:           "tool-input-delta",
+						ToolCallID:     active.id,
+						InputTextDelta: tc.Function.Arguments,
+					}); err != nil {
+						return err
+					}
 				}
 			}
 		}
