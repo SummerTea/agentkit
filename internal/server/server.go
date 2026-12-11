@@ -1649,6 +1649,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	var res *engine.RunResult
 	var runErr error
+	var streamWriteErr error
 	var lastUsage datastream.ContextUsage
 	var pendingFinish *datastream.FinishChunk
 	runCtx := withActorRunContext(r.Context(), actor, input.ID, input.PageContext)
@@ -1668,19 +1669,24 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			pendingFinish = &cp
 			return nil
 		}
-		return sw.WriteChunk(ch)
+		if err := sw.WriteChunk(ch); err != nil {
+			streamWriteErr = err
+			return err
+		}
+		return nil
 	})
 	if runErr == nil && pendingFinish != nil {
 		lastUsage = h.computeRunUsage(sysPrompt, runMessages, res)
 		if err := sw.WriteChunk(datastream.DataChunk{
 			Type: "data-usage",
 			Data: lastUsage,
-		}); err != nil {
-			runErr = err
-		} else if err := sw.WriteChunk(*pendingFinish); err != nil {
-			runErr = err
+		}); err == nil {
+			_ = sw.WriteChunk(*pendingFinish)
 		}
 	}
+
+	saveCtx, saveCancel := detachedSaveContext(r.Context())
+	defer saveCancel()
 
 	if runErr != nil {
 		status := "error"
@@ -1691,13 +1697,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			errors.Is(runErr, engine.ErrToolReadOnlyViolation) {
 			status = "denied"
 		}
-		auditCtx := r.Context()
-		if errors.Is(runErr, context.Canceled) {
-			var auditCancel context.CancelFunc
-			auditCtx, auditCancel = context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
-			defer auditCancel()
-		}
-		h.emitAudit(auditCtx, AuditEntry{
+		h.emitAudit(saveCtx, AuditEntry{
 			SessionID: input.ID,
 			RunID:     runID,
 			Actor:     actor,
@@ -1707,16 +1707,26 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			Duration:  time.Since(start),
 			Err:       runErr.Error(),
 		})
-		if errors.Is(runErr, context.Canceled) {
-			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
-			defer cancel()
+		if res != nil && res.Interrupted != nil {
+			h.savePendingInterrupt(saveCtx, checkpointMeta{
+				CheckpointID: res.Interrupted.CheckpointID,
+				SessionID:    input.ID,
+				ActorID:      actor.ID,
+				ApprovalMode: guard.ApprovalMode,
+				UserIntent:   userIntent,
+				PageContext:  input.PageContext,
+				Pending:      res.Interrupted,
+				CreatedAt:    time.Now().UTC(),
+			})
+		}
+		if errors.Is(runErr, context.Canceled) || (streamWriteErr != nil && errors.Is(runErr, streamWriteErr)) {
 			h.persistRunMessages(saveCtx, input, turnAttachments, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, res)
 		}
 		return
 	}
 
 	if res != nil && res.Interrupted != nil {
-		h.savePendingInterrupt(r.Context(), checkpointMeta{
+		h.savePendingInterrupt(saveCtx, checkpointMeta{
 			CheckpointID: res.Interrupted.CheckpointID,
 			SessionID:    input.ID,
 			ActorID:      actor.ID,
@@ -1726,7 +1736,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			Pending:      res.Interrupted,
 			CreatedAt:    time.Now().UTC(),
 		})
-		h.emitAudit(r.Context(), AuditEntry{
+		h.emitAudit(saveCtx, AuditEntry{
 			SessionID: input.ID,
 			RunID:     runID,
 			Actor:     actor,
@@ -1735,11 +1745,11 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			Status:    "interrupted",
 			Duration:  time.Since(start),
 		})
-		h.persistRunMessages(r.Context(), input, turnAttachments, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, res)
+		h.persistRunMessages(saveCtx, input, turnAttachments, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, res)
 		return
 	}
 
-	h.emitAudit(r.Context(), AuditEntry{
+	h.emitAudit(saveCtx, AuditEntry{
 		SessionID:        input.ID,
 		RunID:            runID,
 		Actor:            actor,
@@ -1751,7 +1761,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		Status:           "ok",
 		Duration:         time.Since(start),
 	})
-	h.persistRunMessages(r.Context(), input, turnAttachments, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, res)
+	h.persistRunMessages(saveCtx, input, turnAttachments, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, res)
 }
 
 func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
@@ -1866,6 +1876,8 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = sw.WriteDone() }()
 
 	var res *engine.RunResult
+	var streamWriteErr error
+	var resumeProgressed bool
 	var lastUsage datastream.ContextUsage
 	var pendingFinish *datastream.FinishChunk
 	resumeCtx := withActorRunContext(r.Context(), actor, sessionID, meta.PageContext)
@@ -1881,37 +1893,39 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 		CheckpointStore: h.deps.Checkpoint,
 		EmitToolMeta:    true,
 	}, func(ch datastream.Chunk) error {
-		if fin, ok := ch.(datastream.FinishChunk); ok {
-			cp := fin
-			pendingFinish = &cp
+		switch ch.(type) {
+		case datastream.StartStepChunk, datastream.ToolOutputAvailableChunk, datastream.TextDeltaChunk, datastream.ReasoningDeltaChunk:
+			resumeProgressed = true
+		case datastream.FinishChunk:
+			fin := ch.(datastream.FinishChunk)
+			pendingFinish = &fin
 			return nil
 		}
-		return sw.WriteChunk(ch)
+		if err := sw.WriteChunk(ch); err != nil {
+			streamWriteErr = err
+			return err
+		}
+		return nil
 	})
 	if runErr == nil && pendingFinish != nil {
 		lastUsage = h.computeRunUsage(sysPrompt, nil, res)
 		if err := sw.WriteChunk(datastream.DataChunk{
 			Type: "data-usage",
 			Data: lastUsage,
-		}); err != nil {
-			runErr = err
-		} else if err := sw.WriteChunk(*pendingFinish); err != nil {
-			runErr = err
+		}); err == nil {
+			_ = sw.WriteChunk(*pendingFinish)
 		}
 	}
+
+	saveCtx, saveCancel := detachedSaveContext(r.Context())
+	defer saveCancel()
 
 	if runErr != nil {
 		status := "error"
 		if errors.Is(runErr, context.Canceled) {
 			status = "canceled"
 		}
-		auditCtx := r.Context()
-		if errors.Is(runErr, context.Canceled) {
-			var auditCancel context.CancelFunc
-			auditCtx, auditCancel = context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
-			defer auditCancel()
-		}
-		h.emitAudit(auditCtx, AuditEntry{
+		h.emitAudit(saveCtx, AuditEntry{
 			SessionID: sessionID,
 			RunID:     runID,
 			Actor:     actor,
@@ -1921,7 +1935,26 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 			Duration:  time.Since(start),
 			Err:       runErr.Error(),
 		})
-		if res == nil {
+		if res != nil && res.Interrupted != nil {
+			if res.Interrupted.CheckpointID != input.CheckpointID {
+				h.clearPendingInterrupt(saveCtx, sessionID, input.CheckpointID)
+			}
+			h.savePendingInterrupt(saveCtx, checkpointMeta{
+				CheckpointID: res.Interrupted.CheckpointID,
+				SessionID:    sessionID,
+				ActorID:      actor.ID,
+				ApprovalMode: guard.ApprovalMode,
+				UserIntent:   meta.UserIntent,
+				PageContext:  meta.PageContext,
+				Pending:      res.Interrupted,
+				CreatedAt:    time.Now().UTC(),
+			})
+			h.persistProducedMessages(saveCtx, sessionID, actor.ID, modelName, lastUsage.TotalTokens, res)
+		} else if hasProducedProgress(res) || resumeProgressed {
+			h.clearPendingInterrupt(saveCtx, sessionID, input.CheckpointID)
+			h.persistProducedMessages(saveCtx, sessionID, actor.ID, modelName, lastUsage.TotalTokens, res)
+		}
+		if res == nil && streamWriteErr == nil {
 			_ = sw.WriteChunk(datastream.ErrorChunk{
 				Type:      "error",
 				ErrorText: runErr.Error(),
@@ -1930,9 +1963,11 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.clearPendingInterrupt(r.Context(), sessionID, input.CheckpointID)
 	if res != nil && res.Interrupted != nil {
-		h.savePendingInterrupt(r.Context(), checkpointMeta{
+		if res.Interrupted.CheckpointID != input.CheckpointID {
+			h.clearPendingInterrupt(saveCtx, sessionID, input.CheckpointID)
+		}
+		h.savePendingInterrupt(saveCtx, checkpointMeta{
 			CheckpointID: res.Interrupted.CheckpointID,
 			SessionID:    sessionID,
 			ActorID:      actor.ID,
@@ -1942,7 +1977,7 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 			Pending:      res.Interrupted,
 			CreatedAt:    time.Now().UTC(),
 		})
-		h.emitAudit(r.Context(), AuditEntry{
+		h.emitAudit(saveCtx, AuditEntry{
 			SessionID: sessionID,
 			RunID:     runID,
 			Actor:     actor,
@@ -1951,11 +1986,12 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 			Status:    "interrupted",
 			Duration:  time.Since(start),
 		})
-		h.persistProducedMessages(r.Context(), sessionID, actor.ID, modelName, lastUsage.TotalTokens, res)
+		h.persistProducedMessages(saveCtx, sessionID, actor.ID, modelName, lastUsage.TotalTokens, res)
 		return
 	}
 
-	h.emitAudit(r.Context(), AuditEntry{
+	h.clearPendingInterrupt(saveCtx, sessionID, input.CheckpointID)
+	h.emitAudit(saveCtx, AuditEntry{
 		SessionID:        sessionID,
 		RunID:            runID,
 		Actor:            actor,
@@ -1967,7 +2003,15 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 		Status:           "ok",
 		Duration:         time.Since(start),
 	})
-	h.persistProducedMessages(r.Context(), sessionID, actor.ID, modelName, lastUsage.TotalTokens, res)
+	h.persistProducedMessages(saveCtx, sessionID, actor.ID, modelName, lastUsage.TotalTokens, res)
+}
+
+func detachedSaveContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+}
+
+func hasProducedProgress(res *engine.RunResult) bool {
+	return res != nil && (len(res.Produced) > 0 || len(res.ToolDurations) > 0)
 }
 
 func (h *Handler) prepareRunGuardrails(ctx context.Context, actor ActorInfo, sessionID, runID, modelName, modeOverride string) engine.GuardrailOptions {

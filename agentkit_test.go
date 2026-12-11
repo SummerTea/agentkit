@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -2322,4 +2324,219 @@ func TestProductUXAllNineScenarios(t *testing.T) {
 	if w9Err.Code != http.StatusOK || !strings.Contains(w9Err.Body.String(), "上游模型网关暂时不可用（HTTP 502）") || strings.Contains(w9Err.Body.String(), "[NodeRunError]") {
 		t.Fatalf("S9 formatted 502 error failed: %d %s", w9Err.Code, w9Err.Body.String())
 	}
+}
+
+type failOnSubstringResponseWriter struct {
+	*httptest.ResponseRecorder
+	match    string
+	onFail   func()
+	broken   bool
+	writeErr error
+}
+
+func (w *failOnSubstringResponseWriter) Write(p []byte) (int, error) {
+	if w.broken || (w.match != "" && strings.Contains(string(p), w.match)) {
+		if !w.broken {
+			w.broken = true
+			if w.onFail != nil {
+				w.onFail()
+			}
+		}
+		return 0, w.writeErr
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestSSEWriteErrorClearsResumeCheckpointAndPersists(t *testing.T) {
+	newTestAgent := func(turns []*schema.Message, onExec func()) *Agent {
+		t.Helper()
+		a, err := newWithEngine(Config{
+			Name:         "ops-disconnect",
+			ApprovalMode: ApprovalModeStrict,
+			ActorResolver: func(_ context.Context, _ *http.Request) (Actor, error) {
+				return Actor{ID: "alice", Name: "Alice"}, nil
+			},
+		}, engine.NewWithModel(&scriptedHTTPMockModel{turns: turns}))
+		if err != nil {
+			t.Fatalf("newWithEngine failed: %v", err)
+		}
+		a.RegisterTools(&FuncTool{
+			ToolName:     "restart_service",
+			ToolDesc:     "Restart target microservice",
+			IsReadOnly:   false,
+			NeedsConfirm: true,
+			Handler: func(_ context.Context, _ json.RawMessage) (string, error) {
+				if onExec != nil {
+					onExec()
+				}
+				return `{"restarted":true,"ticket":"CHG-42"}`, nil
+			},
+		})
+		return a
+	}
+
+	idx0 := 0
+	toolCallTurn := func(callID string) *schema.Message {
+		return &schema.Message{
+			Role: schema.Assistant,
+			ToolCalls: []schema.ToolCall{{
+				Index:    &idx0,
+				ID:       callID,
+				Type:     "function",
+				Function: schema.FunctionCall{Name: "restart_service", Arguments: `{"env":"prod"}`},
+			}},
+		}
+	}
+
+	t.Run("resume_tail_write_error", func(t *testing.T) {
+		var execCount atomic.Int32
+		a := newTestAgent([]*schema.Message{
+			toolCallTurn("call_tail"),
+			schema.AssistantMessage("RESTART_TAIL_DONE", nil),
+		}, func() { execCount.Add(1) })
+
+		rec1 := httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/api/chat",
+			strings.NewReader(`{"id":"s-tail","messages":[{"id":"u1","role":"user","parts":[{"type":"text","text":"restart prod"}]}]}`)))
+		intr := parseDataInterruptFromSSE(t, rec1.Body.String())
+
+		resumeBody, _ := json.Marshal(map[string]any{
+			"sessionId":    "s-tail",
+			"checkpointId": intr.CheckpointID,
+			"decisions":    map[string]any{intr.Requests[0].InterruptID: map[string]any{"approved": true}},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		fw := &failOnSubstringResponseWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			match:            `"type":"data-usage"`,
+			onFail:           cancel,
+			writeErr:         errors.New("broken pipe"),
+		}
+		a.Handler().ServeHTTP(fw, httptest.NewRequest(http.MethodPost, "/api/chat/resume", strings.NewReader(string(resumeBody))).WithContext(ctx))
+
+		if got := execCount.Load(); got != 1 {
+			t.Fatalf("expected tool executed once, got %d", got)
+		}
+		recReplay := httptest.NewRecorder()
+		a.Handler().ServeHTTP(recReplay, httptest.NewRequest(http.MethodPost, "/api/chat/resume", strings.NewReader(string(resumeBody))))
+		if recReplay.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 on replay after tail disconnect, got %d (%s)", recReplay.Code, recReplay.Body.String())
+		}
+		if got := execCount.Load(); got != 1 {
+			t.Fatalf("approved tool replayed on retry: count=%d", got)
+		}
+
+		recSess := httptest.NewRecorder()
+		a.Handler().ServeHTTP(recSess, httptest.NewRequest(http.MethodGet, "/api/sessions/s-tail", nil))
+		body := recSess.Body.String()
+		if strings.Contains(body, `"pendingInterrupt"`) {
+			t.Fatalf("expected pendingInterrupt cleared, got %s", body)
+		}
+		if !strings.Contains(body, "CHG-42") || !strings.Contains(body, "RESTART_TAIL_DONE") {
+			t.Fatalf("expected tool and assistant messages persisted, got %s", body)
+		}
+	})
+
+	t.Run("resume_midstream_tool_output_write_error", func(t *testing.T) {
+		var execCount atomic.Int32
+		a := newTestAgent([]*schema.Message{
+			toolCallTurn("call_mid"),
+			schema.AssistantMessage("RESTART_MID_DONE", nil),
+		}, func() { execCount.Add(1) })
+
+		rec1 := httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/api/chat",
+			strings.NewReader(`{"id":"s-mid","messages":[{"id":"u1","role":"user","parts":[{"type":"text","text":"restart prod"}]}]}`)))
+		intr := parseDataInterruptFromSSE(t, rec1.Body.String())
+
+		resumeBody, _ := json.Marshal(map[string]any{
+			"sessionId":    "s-mid",
+			"checkpointId": intr.CheckpointID,
+			"decisions":    map[string]any{intr.Requests[0].InterruptID: map[string]any{"approved": true}},
+		})
+		fw := &failOnSubstringResponseWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			match:            `"type":"tool-output-available"`,
+			writeErr:         errors.New("broken pipe"),
+		}
+		a.Handler().ServeHTTP(fw, httptest.NewRequest(http.MethodPost, "/api/chat/resume", strings.NewReader(string(resumeBody))))
+
+		if got := execCount.Load(); got != 1 {
+			t.Fatalf("expected tool executed once, got %d", got)
+		}
+		recReplay := httptest.NewRecorder()
+		a.Handler().ServeHTTP(recReplay, httptest.NewRequest(http.MethodPost, "/api/chat/resume", strings.NewReader(string(resumeBody))))
+		if recReplay.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 on replay after mid-stream disconnect, got %d (%s)", recReplay.Code, recReplay.Body.String())
+		}
+
+		recSess := httptest.NewRecorder()
+		a.Handler().ServeHTTP(recSess, httptest.NewRequest(http.MethodGet, "/api/sessions/s-mid", nil))
+		body := recSess.Body.String()
+		if strings.Contains(body, `"pendingInterrupt"`) || !strings.Contains(body, "CHG-42") {
+			t.Fatalf("expected pendingInterrupt cleared and tool output persisted, got %s", body)
+		}
+	})
+
+	t.Run("resume_start_write_error_keeps_checkpoint", func(t *testing.T) {
+		var execCount atomic.Int32
+		a := newTestAgent([]*schema.Message{
+			toolCallTurn("call_start"),
+			schema.AssistantMessage("RETRY_OK", nil),
+		}, func() { execCount.Add(1) })
+
+		rec1 := httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/api/chat",
+			strings.NewReader(`{"id":"s-start","messages":[{"id":"u1","role":"user","parts":[{"type":"text","text":"restart prod"}]}]}`)))
+		intr := parseDataInterruptFromSSE(t, rec1.Body.String())
+
+		resumeBody, _ := json.Marshal(map[string]any{
+			"sessionId":    "s-start",
+			"checkpointId": intr.CheckpointID,
+			"decisions":    map[string]any{intr.Requests[0].InterruptID: map[string]any{"approved": true}},
+		})
+		fw := &failOnSubstringResponseWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			match:            `"type":"start"`,
+			writeErr:         errors.New("broken pipe"),
+		}
+		a.Handler().ServeHTTP(fw, httptest.NewRequest(http.MethodPost, "/api/chat/resume", strings.NewReader(string(resumeBody))))
+		if got := execCount.Load(); got != 0 {
+			t.Fatalf("expected tool not executed when start frame write fails, got %d", got)
+		}
+
+		recRetry := httptest.NewRecorder()
+		a.Handler().ServeHTTP(recRetry, httptest.NewRequest(http.MethodPost, "/api/chat/resume", strings.NewReader(string(resumeBody))))
+		if recRetry.Code != http.StatusOK || !strings.Contains(recRetry.Body.String(), "RETRY_OK") {
+			t.Fatalf("expected retry after pre-execution start failure to succeed, got %d (%s)", recRetry.Code, recRetry.Body.String())
+		}
+		if got := execCount.Load(); got != 1 {
+			t.Fatalf("expected tool executed once on retry, got %d", got)
+		}
+	})
+
+	t.Run("chat_tail_write_error_persists_turn", func(t *testing.T) {
+		a := newTestAgent([]*schema.Message{
+			schema.AssistantMessage("CHAT_TAIL_PERSISTED", nil),
+		}, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		fw := &failOnSubstringResponseWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			match:            `"type":"data-usage"`,
+			onFail:           cancel,
+			writeErr:         errors.New("broken pipe"),
+		}
+		a.Handler().ServeHTTP(fw, httptest.NewRequest(http.MethodPost, "/api/chat",
+			strings.NewReader(`{"id":"s-chat-tail","messages":[{"id":"u1","role":"user","parts":[{"type":"text","text":"hello"}]}]}`)).WithContext(ctx))
+
+		recSess := httptest.NewRecorder()
+		a.Handler().ServeHTTP(recSess, httptest.NewRequest(http.MethodGet, "/api/sessions/s-chat-tail", nil))
+		body := recSess.Body.String()
+		if !strings.Contains(body, "hello") || !strings.Contains(body, "CHAT_TAIL_PERSISTED") {
+			t.Fatalf("expected user and assistant messages persisted after tail write error, got %s", body)
+		}
+	})
 }

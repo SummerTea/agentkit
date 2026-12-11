@@ -732,6 +732,15 @@ func handleMessageVariantWithLimits(
 			}
 		}
 
+		result.Produced = append(result.Produced, RecordedMessage{
+			ID:         "msg_" + uuid.NewString(),
+			Role:       "tool",
+			Content:    content,
+			ToolCallID: toolCallID,
+			ToolName:   msg.ToolName,
+			ToolArgs:   redactedArgs,
+		})
+
 		if err := emit(datastream.ToolOutputAvailableChunk{
 			Type:       "tool-output-available",
 			ToolCallID: toolCallID,
@@ -759,15 +768,6 @@ func handleMessageVariantWithLimits(
 				return err
 			}
 		}
-
-		result.Produced = append(result.Produced, RecordedMessage{
-			ID:         "msg_" + uuid.NewString(),
-			Role:       "tool",
-			Content:    content,
-			ToolCallID: toolCallID,
-			ToolName:   msg.ToolName,
-			ToolArgs:   redactedArgs,
-		})
 		return nil
 	}
 
