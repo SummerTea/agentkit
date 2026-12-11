@@ -265,7 +265,12 @@ type Handler struct {
 
 	resumingMu sync.Mutex
 	resuming   map[string]struct{}
-	gzipCache  sync.Map // relPath -> []byte compressed bytes for immutable embedded assets
+	gzipCache     sync.Map // cacheKey -> []byte compressed bytes for immutable UI assets
+	customCSSOnce sync.Once
+	customCSSBody []byte
+	indexHTMLOnce sync.Once
+	indexHTMLBody []byte
+	indexHTMLErr  error
 }
 
 // New constructs an isolated HTTP Handler for an Agent.
@@ -502,6 +507,15 @@ func (h *Handler) hasCustomCSS() bool {
 }
 
 func (h *Handler) handleCustomCSS(w http.ResponseWriter, r *http.Request) {
+	h.customCSSOnce.Do(func() {
+		h.customCSSBody = h.renderCustomCSS()
+	})
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	h.serveCachedAssetBytes(w, r, "__custom.css__", h.customCSSBody)
+}
+
+func (h *Handler) renderCustomCSS() []byte {
 	var sb strings.Builder
 	t := h.deps.UI.Theme
 
@@ -544,12 +558,7 @@ func (h *Handler) handleCustomCSS(w http.ResponseWriter, r *http.Request) {
 		sb.WriteByte('\n')
 	}
 
-	w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = io.WriteString(w, sb.String())
-	}
+	return []byte(sb.String())
 }
 
 func writeCSSBlock(sb *strings.Builder, selector string, vars map[string]string) {
@@ -2445,30 +2454,16 @@ func (h *Handler) serveUI(w http.ResponseWriter, r *http.Request, cleanPath stri
 	}
 
 	if relPath == "index.html" {
-		data, err := fs.ReadFile(h.staticFS, "index.html")
-		if err != nil {
+		h.indexHTMLOnce.Do(func() {
+			h.indexHTMLBody, h.indexHTMLErr = h.renderIndexHTML()
+		})
+		if h.indexHTMLErr != nil {
 			http.NotFound(w, r)
 			return
 		}
-		htmlStr := string(data)
-		var links strings.Builder
-		if h.hasCustomCSS() {
-			links.WriteString(`    <link rel="stylesheet" href="./custom.css" />` + "\n")
-		}
-		if u := strings.TrimSpace(h.deps.CustomCSSURL); u != "" {
-			links.WriteString(`    <link rel="stylesheet" href="` + html.EscapeString(u) + `" />` + "\n")
-		}
-		if links.Len() > 0 {
-			if idx := strings.Index(htmlStr, "</head>"); idx >= 0 {
-				htmlStr = htmlStr[:idx] + links.String() + htmlStr[idx:]
-			} else {
-				htmlStr = links.String() + htmlStr
-			}
-		}
-
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
-		serveBytesWithOptionalGzip(w, r, []byte(htmlStr))
+		h.serveCachedAssetBytes(w, r, "__index.html__", h.indexHTMLBody)
 		return
 	}
 
@@ -2528,22 +2523,27 @@ func (h *Handler) serveCachedAssetBytes(w http.ResponseWriter, r *http.Request, 
 	_, _ = w.Write(data)
 }
 
-func serveBytesWithOptionalGzip(w http.ResponseWriter, r *http.Request, data []byte) {
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
+func (h *Handler) renderIndexHTML() ([]byte, error) {
+	data, err := fs.ReadFile(h.staticFS, "index.html")
+	if err != nil {
+		return nil, err
 	}
-	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") && len(data) > 512 {
-		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Add("Vary", "Accept-Encoding")
-		w.WriteHeader(http.StatusOK)
-		gz := gzip.NewWriter(w)
-		_, _ = gz.Write(data)
-		_ = gz.Close()
-		return
+	htmlStr := string(data)
+	var links strings.Builder
+	if h.hasCustomCSS() {
+		links.WriteString(`    <link rel="stylesheet" href="./custom.css" />` + "\n")
 	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	if u := strings.TrimSpace(h.deps.CustomCSSURL); u != "" {
+		links.WriteString(`    <link rel="stylesheet" href="` + html.EscapeString(u) + `" />` + "\n")
+	}
+	if links.Len() > 0 {
+		if idx := strings.Index(htmlStr, "</head>"); idx >= 0 {
+			htmlStr = htmlStr[:idx] + links.String() + htmlStr[idx:]
+		} else {
+			htmlStr = links.String() + htmlStr
+		}
+	}
+	return []byte(htmlStr), nil
 }
 
 func (h *Handler) emitAudit(ctx context.Context, entry AuditEntry) {

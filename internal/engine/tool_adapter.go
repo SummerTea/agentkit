@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -150,11 +151,104 @@ func (s *runToolSidecar) take(callID string) (redactedArgs string, durMs int64, 
 	return redactedArgs, durMs, hasDur, imgs, autoInfo
 }
 
+const maxCachedToolInfos = 256
+
+// toolInfoCache avoids re-unmarshaling identical tool JSON Schemas on every turn.
+// Cached schemas have their Required slices recursively pre-sorted before publishing
+// so eino-ext's OpenAI adapter performs zero in-place writes during sort.Strings.
+type toolInfoCache struct {
+	mu      sync.RWMutex
+	entries map[string]*schema.ToolInfo
+}
+
+func (c *toolInfoCache) getOrParse(name, desc string, raw json.RawMessage) (*schema.ToolInfo, error) {
+	var key string
+	if c != nil {
+		key = name + "\x00" + desc + "\x00" + string(raw)
+		c.mu.RLock()
+		if cached, ok := c.entries[key]; ok {
+			c.mu.RUnlock()
+			return cached, nil
+		}
+		c.mu.RUnlock()
+	}
+	info := &schema.ToolInfo{
+		Name: name,
+		Desc: desc,
+	}
+	if len(raw) > 0 && string(raw) != "null" {
+		var js jsonschema.Schema
+		if err := json.Unmarshal(raw, &js); err != nil {
+			return nil, fmt.Errorf("engine: invalid JSON schema for tool %q: %w", name, err)
+		}
+		presortSchemaRequired(&js)
+		info.ParamsOneOf = schema.NewParamsOneOfByJSONSchema(&js)
+	}
+	if c != nil {
+		c.mu.Lock()
+		if existing, ok := c.entries[key]; ok {
+			c.mu.Unlock()
+			return existing, nil
+		}
+		if c.entries == nil || len(c.entries) >= maxCachedToolInfos {
+			c.entries = make(map[string]*schema.ToolInfo, 16)
+		}
+		c.entries[key] = info
+		c.mu.Unlock()
+	}
+	return info, nil
+}
+
+func presortSchemaRequired(sc *jsonschema.Schema) {
+	if sc == nil {
+		return
+	}
+	if len(sc.Required) > 1 {
+		sort.Strings(sc.Required)
+	}
+	if sc.Properties != nil {
+		for pair := sc.Properties.Oldest(); pair != nil; pair = pair.Next() {
+			presortSchemaRequired(pair.Value)
+		}
+	}
+	for _, sub := range sc.PatternProperties {
+		presortSchemaRequired(sub)
+	}
+	presortSchemaRequired(sc.AdditionalProperties)
+	presortSchemaRequired(sc.PropertyNames)
+	presortSchemaRequired(sc.Items)
+	for _, sub := range sc.PrefixItems {
+		presortSchemaRequired(sub)
+	}
+	presortSchemaRequired(sc.Contains)
+	for _, sub := range sc.AnyOf {
+		presortSchemaRequired(sub)
+	}
+	for _, sub := range sc.OneOf {
+		presortSchemaRequired(sub)
+	}
+	for _, sub := range sc.AllOf {
+		presortSchemaRequired(sub)
+	}
+	presortSchemaRequired(sc.Not)
+	presortSchemaRequired(sc.If)
+	presortSchemaRequired(sc.Then)
+	presortSchemaRequired(sc.Else)
+	for _, sub := range sc.DependentSchemas {
+		presortSchemaRequired(sub)
+	}
+	for _, sub := range sc.Definitions {
+		presortSchemaRequired(sub)
+	}
+	presortSchemaRequired(sc.ContentSchema)
+}
+
 type guardedTool struct {
 	spec       ToolSpec
 	guard      GuardrailOptions
 	stepBudget *atomic.Int64
 	sidecar    *runToolSidecar
+	infoCache  *toolInfoCache
 }
 
 var _ tool.InvokableTool = (*guardedTool)(nil)
@@ -166,12 +260,13 @@ type guardedEnhancedTool struct {
 
 var _ tool.EnhancedInvokableTool = (*guardedEnhancedTool)(nil)
 
-func buildEinoTool(spec ToolSpec, guard GuardrailOptions, stepBudget *atomic.Int64, sidecar *runToolSidecar, supportsVision bool) tool.BaseTool {
+func buildEinoTool(spec ToolSpec, guard GuardrailOptions, stepBudget *atomic.Int64, sidecar *runToolSidecar, supportsVision bool, cache *toolInfoCache) tool.BaseTool {
 	gt := &guardedTool{
 		spec:       spec,
 		guard:      guard,
 		stepBudget: stepBudget,
 		sidecar:    sidecar,
+		infoCache:  cache,
 	}
 	if mt, ok := spec.(MultimodalToolSpec); ok && supportsVision {
 		return &guardedEnhancedTool{guardedTool: gt, multi: mt}
@@ -180,19 +275,7 @@ func buildEinoTool(spec ToolSpec, guard GuardrailOptions, stepBudget *atomic.Int
 }
 
 func (g *guardedTool) Info(_ context.Context) (*schema.ToolInfo, error) {
-	info := &schema.ToolInfo{
-		Name: g.spec.Name(),
-		Desc: g.spec.Description(),
-	}
-	raw := g.spec.ParametersSchema()
-	if len(raw) > 0 && string(raw) != "null" {
-		var js jsonschema.Schema
-		if err := json.Unmarshal(raw, &js); err != nil {
-			return nil, fmt.Errorf("engine: invalid JSON schema for tool %q: %w", g.spec.Name(), err)
-		}
-		info.ParamsOneOf = schema.NewParamsOneOfByJSONSchema(&js)
-	}
-	return info, nil
+	return g.infoCache.getOrParse(g.spec.Name(), g.spec.Description(), g.spec.ParametersSchema())
 }
 
 func (g *guardedTool) consumeStepBudget(ctx context.Context, start time.Time, redactedArgs string) error {
@@ -597,4 +680,45 @@ func TruncateUTF8(s string, maxBytes int) string {
 		limit--
 	}
 	return s[:limit] + truncationSuffix
+}
+
+// cappedBuilder accumulates UTF-8 text up to limit bytes without splitting a rune.
+type cappedBuilder struct {
+	buf       strings.Builder
+	limit     int
+	truncated bool
+}
+
+func (c *cappedBuilder) WriteString(s string) {
+	if c.truncated || s == "" {
+		return
+	}
+	if c.limit <= 0 {
+		c.buf.WriteString(s)
+		return
+	}
+	rem := c.limit - c.buf.Len()
+	if len(s) <= rem {
+		c.buf.WriteString(s)
+		return
+	}
+	cut := rem
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	if cut > 0 {
+		c.buf.WriteString(s[:cut])
+	}
+	c.truncated = true
+}
+
+func (c *cappedBuilder) Len() int {
+	return c.buf.Len()
+}
+
+func (c *cappedBuilder) String(withSuffix bool) string {
+	if !c.truncated || !withSuffix {
+		return c.buf.String()
+	}
+	return c.buf.String() + truncationSuffix
 }

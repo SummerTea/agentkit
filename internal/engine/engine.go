@@ -96,6 +96,11 @@ type RunResult struct {
 }
 
 // Engine encapsulates Eino ADK execution and AI SDK UI Message Stream v1 translation.
+const (
+	maxRecordedTextBytes     = 2 * 1024 * 1024
+	maxRecordedToolArgsBytes = 4 * 1024 * 1024
+)
+
 type Engine struct {
 	chatModel      model.ToolCallingChatModel
 	summaryModel   model.ToolCallingChatModel
@@ -103,6 +108,7 @@ type Engine struct {
 	judgeTimeout   time.Duration
 	supportsVision bool
 	modelName      string
+	toolInfos      toolInfoCache
 }
 
 type headerRoundTripper struct {
@@ -259,6 +265,9 @@ func (e *Engine) SupportsVision() bool {
 }
 
 // NewChatAgent constructs an Eino ADK ChatModelAgent and Runner.
+// Callers construct a fresh Runner per turn because eino@v0.9.23 captures and mutates
+// msgConf.cancelCtx unsynchronized inside buildMessageReActRunFunc's closure and
+// recompiles the ReAct graph on every invocation regardless.
 func NewChatAgent(ctx context.Context, name, description, instruction string, cm model.ToolCallingChatModel, tools []tool.BaseTool, maxIterations int, cpStore CheckpointStore) (*adk.Runner, error) {
 	if maxIterations <= 0 {
 		maxIterations = 8
@@ -318,6 +327,16 @@ func (e *Engine) Summarize(ctx context.Context, transcript string) (string, erro
 	return strings.TrimSpace(resp.Content), nil
 }
 
+func (e *Engine) buildRunTools(specs []ToolSpec, guard GuardrailOptions) ([]tool.BaseTool, *runToolSidecar) {
+	var stepBudget atomic.Int64
+	sidecar := newRunToolSidecar()
+	einoTools := make([]tool.BaseTool, 0, len(specs))
+	for _, ts := range specs {
+		einoTools = append(einoTools, buildEinoTool(ts, guard, &stepBudget, sidecar, e.supportsVision, &e.toolInfos))
+	}
+	return einoTools, sidecar
+}
+
 // RunStream executes the Eino ADK Runner and emits AI SDK UI Message Stream v1 chunks via emit.
 func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(datastream.Chunk) error) (*RunResult, error) {
 	if e == nil || e.chatModel == nil {
@@ -346,12 +365,7 @@ func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(datast
 		guard.JudgeApproval = e.JudgeApproval
 	}
 
-	var stepBudget atomic.Int64
-	sidecar := newRunToolSidecar()
-	einoTools := make([]tool.BaseTool, 0, len(req.Tools))
-	for _, ts := range req.Tools {
-		einoTools = append(einoTools, buildEinoTool(ts, guard, &stepBudget, sidecar, e.supportsVision))
-	}
+	einoTools, sidecar := e.buildRunTools(req.Tools, guard)
 
 	maxIter := guard.MaxSteps + 2
 	if guard.MaxSteps <= 0 {
@@ -410,12 +424,7 @@ func (e *Engine) ResumeStream(ctx context.Context, req ResumeRunRequest, emit fu
 		guard.JudgeApproval = e.JudgeApproval
 	}
 
-	var stepBudget atomic.Int64
-	sidecar := newRunToolSidecar()
-	einoTools := make([]tool.BaseTool, 0, len(req.Tools))
-	for _, ts := range req.Tools {
-		einoTools = append(einoTools, buildEinoTool(ts, guard, &stepBudget, sidecar, e.supportsVision))
-	}
+	einoTools, sidecar := e.buildRunTools(req.Tools, guard)
 
 	maxIter := guard.MaxSteps + 2
 	if guard.MaxSteps <= 0 {
@@ -636,6 +645,19 @@ func handleMessageVariant(
 	emit func(datastream.Chunk) error,
 	result *RunResult,
 ) error {
+	return handleMessageVariantWithLimits(mv, redact, sidecar, emitToolMeta, maxRecordedTextBytes, maxRecordedToolArgsBytes, emit, result)
+}
+
+func handleMessageVariantWithLimits(
+	mv *adk.MessageVariant,
+	redact func(string) string,
+	sidecar *runToolSidecar,
+	emitToolMeta bool,
+	textLimit int,
+	toolArgsLimit int,
+	emit func(datastream.Chunk) error,
+	result *RunResult,
+) error {
 	if mv == nil {
 		return nil
 	}
@@ -751,18 +773,18 @@ func handleMessageVariant(
 
 	// Assistant message (streaming or non-streaming).
 	reasoningPartID := "rsn_" + uuid.NewString()
-	var reasoningBuf strings.Builder
+	reasoningBuf := cappedBuilder{limit: textLimit}
 	reasoningStarted := false
 
 	textPartID := "txt_" + uuid.NewString()
-	var textBuf strings.Builder
+	textBuf := cappedBuilder{limit: textLimit}
 	textStarted := false
 
 	type activeToolCall struct {
 		id      string
 		name    string
 		started bool
-		argsBuf strings.Builder
+		argsBuf cappedBuilder
 	}
 	toolCallsByKey := make(map[string]*activeToolCall)
 	var toolCallOrder []string
@@ -857,7 +879,7 @@ func handleMessageVariant(
 				if tcID == "" {
 					tcID = "call_" + uuid.NewString()
 				}
-				active = &activeToolCall{id: tcID, name: tc.Function.Name}
+				active = &activeToolCall{id: tcID, name: tc.Function.Name, argsBuf: cappedBuilder{limit: toolArgsLimit}}
 				toolCallsByKey[key] = active
 				toolCallOrder = append(toolCallOrder, key)
 			} else {
@@ -887,7 +909,7 @@ func handleMessageVariant(
 					if err := emit(datastream.ToolInputDeltaChunk{
 						Type:           "tool-input-delta",
 						ToolCallID:     active.id,
-						InputTextDelta: active.argsBuf.String(),
+						InputTextDelta: active.argsBuf.String(false),
 					}); err != nil {
 						return err
 					}
@@ -921,8 +943,8 @@ func handleMessageVariant(
 					result.Produced = append(result.Produced, RecordedMessage{
 						ID:        "msg_" + uuid.NewString(),
 						Role:      "assistant",
-						Content:   textBuf.String(),
-						Reasoning: reasoningBuf.String(),
+						Content:   textBuf.String(true),
+						Reasoning: reasoningBuf.String(true),
 					})
 				}
 				return err
@@ -946,9 +968,11 @@ func handleMessageVariant(
 	for _, key := range toolCallOrder {
 		active := toolCallsByKey[key]
 		if active.started {
-			rawArgs := strings.TrimSpace(active.argsBuf.String())
+			rawArgs := strings.TrimSpace(active.argsBuf.String(false))
 			var parsedInput any = map[string]any{}
-			if rawArgs != "" {
+			if active.argsBuf.truncated {
+				parsedInput = map[string]any{"raw": rawArgs, "truncated": true}
+			} else if rawArgs != "" {
 				var v any
 				if err := json.Unmarshal([]byte(rawArgs), &v); err == nil {
 					parsedInput = v
@@ -971,8 +995,8 @@ func handleMessageVariant(
 		result.Produced = append(result.Produced, RecordedMessage{
 			ID:        "msg_" + uuid.NewString(),
 			Role:      "assistant",
-			Content:   textBuf.String(),
-			Reasoning: reasoningBuf.String(),
+			Content:   textBuf.String(true),
+			Reasoning: reasoningBuf.String(true),
 		})
 	}
 	return nil

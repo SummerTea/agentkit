@@ -2,10 +2,15 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/SummerTea/agentkit/internal/datastream"
 	"github.com/cloudwego/eino/adk"
@@ -144,4 +149,163 @@ func TestInitSubChatModelInheritsHTTPClient(t *testing.T) {
 	if err != nil || m == nil {
 		t.Fatalf("initSubChatModel failed: model=%v err=%v", m, err)
 	}
+}
+
+func TestToolInfoCacheReusesSchemaPresortsAndStaysBounded(t *testing.T) {
+	var cache toolInfoCache
+	reqFields := make([]string, 15)
+	props := make(map[string]map[string]string, 15)
+	for i := 0; i < 15; i++ {
+		name := fmt.Sprintf("field_%02d", 14-i)
+		reqFields[i] = name
+		props[name] = map[string]string{"type": "string"}
+	}
+	raw, err := json.Marshal(map[string]any{
+		"type":       "object",
+		"properties": props,
+		"required":   reqFields,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := cache.getOrParse("deploy", "deploy service", raw)
+	if err != nil {
+		t.Fatalf("first getOrParse: %v", err)
+	}
+	second, err := cache.getOrParse("deploy", "deploy service", raw)
+	if err != nil {
+		t.Fatalf("second getOrParse: %v", err)
+	}
+	if first != second {
+		t.Fatal("expected cached *schema.ToolInfo pointer reuse")
+	}
+	js, err := first.ParamsOneOf.ToJSONSchema()
+	if err != nil || !sort.StringsAreSorted(js.Required) {
+		t.Fatalf("expected required slice pre-sorted, err=%v required=%v", err, js.Required)
+	}
+
+	// Description change must miss cache and return fresh ToolInfo.
+	updated, err := cache.getOrParse("deploy", "deploy v2", raw)
+	if err != nil || updated == first {
+		t.Fatalf("expected cache miss on description change, err=%v same=%v", err, updated == first)
+	}
+
+	// Concurrent sort.Strings on pre-sorted 15-field schema mirrors eino-ext OpenAI toTools.
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			info, gerr := cache.getOrParse("deploy", "deploy service", raw)
+			if gerr != nil {
+				t.Errorf("concurrent getOrParse: %v", gerr)
+				return
+			}
+			sc, serr := info.ParamsOneOf.ToJSONSchema()
+			if serr != nil {
+				t.Errorf("ToJSONSchema: %v", serr)
+				return
+			}
+			sort.Strings(sc.Required)
+		}()
+	}
+	wg.Wait()
+
+	// Invalid schema must return an error and never be cached.
+	if _, err := cache.getOrParse("broken", "bad", json.RawMessage(`{invalid`)); err == nil {
+		t.Fatal("expected error for malformed JSON schema")
+	}
+
+	// Overflow clears cleanly instead of growing without bound.
+	for i := 0; i < maxCachedToolInfos+10; i++ {
+		if _, err := cache.getOrParse(fmt.Sprintf("tool_%d", i), "d", json.RawMessage(`{"type":"object"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache.mu.RLock()
+	entryCount := len(cache.entries)
+	cache.mu.RUnlock()
+	if entryCount > maxCachedToolInfos {
+		t.Fatalf("cache size %d exceeded maxCachedToolInfos %d", entryCount, maxCachedToolInfos)
+	}
+}
+
+func TestHandleMessageVariantCapsRecordedBuffersWithoutDroppingStream(t *testing.T) {
+	sr, sw := schema.Pipe[*schema.Message](8)
+	idx := 0
+	sw.Send(&schema.Message{Role: schema.Assistant, ReasoningContent: "思考过程超长内容"}, nil)
+	sw.Send(&schema.Message{Role: schema.Assistant, Content: "abcdef中文字段"}, nil)
+	sw.Send(&schema.Message{
+		Role: schema.Assistant,
+		ToolCalls: []schema.ToolCall{{
+			Index:    &idx,
+			ID:       "call-big",
+			Function: schema.FunctionCall{Name: "echo", Arguments: `{"text":"0123456789abcdef"}`},
+		}},
+	}, nil)
+	sw.Close()
+
+	mv := &adk.MessageVariant{
+		Role:          schema.Assistant,
+		IsStreaming:   true,
+		MessageStream: sr,
+	}
+	var streamedText strings.Builder
+	var toolInput map[string]any
+	emit := func(ch datastream.Chunk) error {
+		switch c := ch.(type) {
+		case datastream.TextDeltaChunk:
+			streamedText.WriteString(c.Delta)
+		case datastream.ToolInputAvailableChunk:
+			if m, ok := c.Input.(map[string]any); ok {
+				toolInput = m
+			}
+		}
+		return nil
+	}
+	res := &RunResult{}
+	if err := handleMessageVariantWithLimits(mv, nil, nil, false, 7, 10, emit, res); err != nil {
+		t.Fatalf("handleMessageVariantWithLimits: %v", err)
+	}
+	if streamedText.String() != "abcdef中文字段" {
+		t.Fatalf("expected full live SSE text delta, got %q", streamedText.String())
+	}
+	if len(res.Produced) != 1 {
+		t.Fatalf("expected 1 recorded message, got %d", len(res.Produced))
+	}
+	got := res.Produced[0]
+	if !utf8.ValidString(got.Content) || !strings.HasSuffix(got.Content, truncationSuffix) || got.Content != "abcdef"+truncationSuffix {
+		t.Fatalf("unexpected capped recorded content: %q", got.Content)
+	}
+	if !utf8.ValidString(got.Reasoning) || !strings.HasSuffix(got.Reasoning, truncationSuffix) {
+		t.Fatalf("unexpected capped recorded reasoning: %q", got.Reasoning)
+	}
+	if trunc, _ := toolInput["truncated"].(bool); !trunc {
+		t.Fatalf("expected oversized tool-input-available preview marked truncated, got %+v", toolInput)
+	}
+}
+
+func BenchmarkToolInfoGetOrParse(b *testing.B) {
+	raw := json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"query":{"type":"string"}},"required":["query","path"]}`)
+	b.Run("uncached", func(b *testing.B) {
+		var nilCache *toolInfoCache
+		for i := 0; i < b.N; i++ {
+			if _, err := nilCache.getOrParse("grep_search", "search files", raw); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("cached", func(b *testing.B) {
+		var cache toolInfoCache
+		if _, err := cache.getOrParse("grep_search", "search files", raw); err != nil {
+			b.Fatal(err)
+		}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := cache.getOrParse("grep_search", "search files", raw); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
