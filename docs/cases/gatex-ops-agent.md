@@ -53,6 +53,11 @@ GateX 统一采用 Viper 读取 `config.yaml` 下的 `gatex.ops_agent.*` 配置�
 | `llm.supports_reasoning` | `GATEX_OPS_AGENT_LLM_SUPPORTS_REASONING` | `false` | 开启思考模式时自动为未指定的 Effort 补齐 `"low"` |
 | `llm.reasoning_effort` | `GATEX_OPS_AGENT_LLM_REASONING_EFFORT` | 开启推理时默认 `"low"` | 主模型推理强度（`low` / `medium` / `high`） |
 | `llm.supports_vision` | `GATEX_OPS_AGENT_LLM_SUPPORTS_VISION` | `false` | 是否支持向模型发送 `image_url` 多模态图像块 |
+| `llm.supports_audio` | `GATEX_OPS_AGENT_LLM_SUPPORTS_AUDIO` | `false` | 是否支持向模型发送 `input_audio`（WAV/MP3）原生音频块 |
+| `llm.max_context_images` | `GATEX_OPS_AGENT_LLM_MAX_CONTEXT_IMAGES` | `3`（SDK 默认） | 上下文滑窗内保留的原生内联图片上限 |
+| `llm.max_inline_image_bytes` | `GATEX_OPS_AGENT_LLM_MAX_INLINE_IMAGE_BYTES` | `4 MiB`（SDK 默认） | 单张内联图片物化字节上限 |
+| `llm.max_context_audio` | `GATEX_OPS_AGENT_LLM_MAX_CONTEXT_AUDIO` | `2`（SDK 默认） | 上下文滑窗内保留的原生内联音频上限 |
+| `llm.max_inline_audio_bytes` | `GATEX_OPS_AGENT_LLM_MAX_INLINE_AUDIO_BYTES` | `8 MiB`（SDK 默认） | 单段内联音频物化字节上限 |
 | `llm.context_window` | `GATEX_OPS_AGENT_LLM_CONTEXT_WINDOW` | `128000` | 上下文窗口大小，配合 `0.85` 自动压缩阈值生效 |
 | `llm.http_timeout` | `GATEX_OPS_AGENT_LLM_HTTP_TIMEOUT` | `120s` | 支持 Go duration 字符串或整数秒 |
 | `llm.summary_model` | `GATEX_OPS_AGENT_LLM_SUMMARY_MODEL` | 复用主模型 | 上下文摘要压缩专用模型 |
@@ -60,6 +65,11 @@ GateX 统一采用 Viper 读取 `config.yaml` 下的 `gatex.ops_agent.*` 配置�
 | `llm.judge_model` | `GATEX_OPS_AGENT_LLM_JUDGE_MODEL` | 复用主模型 | `ApprovalModeAuto` 旁路风险评估模型 |
 | `llm.judge_reasoning_effort` | `GATEX_OPS_AGENT_LLM_JUDGE_REASONING_EFFORT` | 开启推理时默认 `"low"` | 裁判模型推理强度 |
 | `workspace_dir` | `GATEX_OPS_AGENT_WORKSPACE_DIR` | 空（回退进程 `os.Getwd()`） | 可选外部运维工作区目录，叠加现场 `AGENTS.md` 与作为文件/命令根目录 |
+| `uploads.enabled` | `GATEX_OPS_AGENT_UPLOADS_ENABLED` | `false` | 是否显式开启沙箱附件上传（`/api/uploads`），默认安全关闭 |
+| `uploads.dir` | `GATEX_OPS_AGENT_UPLOADS_DIR` | `.agentkit/uploads` | 工作区内相对上传目录 |
+| `uploads.max_file_bytes` | `GATEX_OPS_AGENT_UPLOADS_MAX_FILE_BYTES` | `20 MiB`（SDK 默认） | 单文件上传大小上限 |
+| `uploads.max_files_per_request` | `GATEX_OPS_AGENT_UPLOADS_MAX_FILES_PER_REQUEST` | `10`（SDK 默认） | 单次请求最大上传文件数 |
+| `uploads.allowed_extensions` | `GATEX_OPS_AGENT_UPLOADS_ALLOWED_EXTENSIONS` | 空（沿用 SDK 默认策略） | 允许上传的扩展名白名单（YAML 数组或逗号分隔环境变量） |
 | `table_prefix` | `GATEX_OPS_AGENT_TABLE_PREFIX` | `gatex_ops_agent_` | 仅允许 ASCII 字母、数字与下划线，与宿主业务表物理隔离 |
 | `approval_mode` | `GATEX_OPS_AGENT_APPROVAL_MODE` | `auto` | 默认审批模式：`auto` / `yolo` / `strict` |
 | `allow_approval_mode_override` | `GATEX_OPS_AGENT_ALLOW_APPROVAL_MODE_OVERRIDE` | `true` | 是否允许平台管理员在前端输入框按请求切换审批模式 |
@@ -238,6 +248,13 @@ builtins.Runtime = false // 关闭 5 个进程内 Go 运行时诊断工具
        Dir:             cfg.WorkspaceDir,      // 可选：现场挂载 /etc/gatex/ops-workspace/AGENTS.md
        AutoReload:      cfg.WorkspaceDir != "",
        SkillPromptMode: "auto",
+       Uploads: agentkit.WorkspaceUploadConfig{
+           Enabled:            agentkit.Bool(cfg.Uploads.Enabled), // 默认 false，需显式开启
+           Dir:                cfg.Uploads.Dir,
+           MaxFileBytes:       cfg.Uploads.MaxFileBytes,
+           MaxFilesPerRequest: cfg.Uploads.MaxFilesPerRequest,
+           AllowedExtensions:  cfg.Uploads.AllowedExtensions,
+       },
    }
    ```
    仓库内置的 `AGENTS.md` 严禁写入真实密码与内网地址；上线现场如需补充集群节点、日志路径或只读排障账号说明，只需配置 `GATEX_OPS_AGENT_WORKSPACE_DIR` 即可与内置层自动叠加。
@@ -310,11 +327,11 @@ widget = ak.mountInline(containerRef.value, {
 | **工具磁盘根目录（FS / Exec）** | 全局共享 | `Builtins.FS.RootDir` 与 `Builtins.Exec.WorkDir` 在启动时固定为同一个 `workDir` |
 | **会话与历史消息** | 按 `Actor.ID` 隔离 | 以 `gatex:user:<native_user_id>` 为主键，`/api/sessions*` 严格校验 `sess.ActorID == actor.ID` |
 | **HITL 审批检查点** | 按 `Actor.ID` 隔离 | `POST /api/chat/resume` 校验 `meta.ActorID == actor.ID`，禁止替他人审批 |
-| **上传附件 HTTP API** | 按 `Actor.ID` + 会话隔离 | 落盘于 `.agentkit/uploads/<actorDir>/<sessionDir>/...`，`/api/uploads/*` 读写删均校验归属 |
+| **上传附件 HTTP API** | 按 `Actor.ID` + 会话隔离 | 需显式配置 `uploads.enabled=true`（默认关闭返回 `501`），落盘于 `.agentkit/uploads/<actorDir>/<sessionDir>/...`，`/api/uploads/*` 读写删均校验归属 |
 | **并发与限流配额** | 按 `Actor.ID` 隔离 | 每位管理员独立计算 `MaxConcurrentRunsPerActor`（默认 4）与 `RateLimitPerMinute`（默认 30） |
 | **审计日志视图（`/api/logs`）** | 默认按 `Actor.ID`，支持全局 | 默认返回本人审计；因 `Actor.Roles` 含 `"admin"`，携带 `?scope=all` 时可查询全员运维审计 |
 
-> **安全边界提示**：在共享 `workDir` 上启用 `Builtins.FS` 或 `Builtins.Exec` 时，模型调用文件或命令工具操作的是同一份磁盘目录——磁盘层不会阻止工具读取 `.agentkit/uploads/` 下的其他用户上传子目录。这在 **GateX 仅限受信任的平台管理员共同运维同一套集群** 时完全符合预期；但如果未来要将 `agentkit` 开放给普通租户或跨团队隔离使用，则需按 `Actor.ID` / 租户隔离工作目录或使用独立沙箱容器。
+> **安全边界提示**：在共享 `workDir` 上启用 `Builtins.FS` 或 `Builtins.Exec` 时，`Builtins.FS` 与只读 `run_cmd` 均已强制校验 `UploadDir` 的按 `Actor.ID` 隔离（阻止跨操作者通过文件路径或符号链接读取 `.agentkit/uploads/` 下他人附件）；但经过审批放行的 `run_shell` 仍运行于共享 `workDir` 进程沙箱内。这在 **GateX 仅限受信任的平台管理员共同运维同一套集群** 时符合预期；若未来开放给普通租户或跨团队隔离使用，仍需按租户隔离工作目录或使用独立沙箱容器。
 
 ---
 
@@ -340,10 +357,17 @@ widget = ak.mountInline(containerRef.value, {
 GateX 与 AgentKit 形成了“宿主边界单测 + SDK 全栈场景回归”的双层验证体系：
 
 - **GateX 宿主单测（`backend/internal/gatex/opsagent/opsagent_test.go`）**：
-  - `TestLoadConfigEnvOverridesAndValidation`：验证 YAML 默认值、环境变量覆盖、`SupportsReasoning` 自动补全 `"low"` 以及非法 URL/表前缀/模式校验且报错不泄漏 `APIKey`。
-  - `TestActorResolverAndHTTPAuthorization`：验证未认证与 `gxs_` / 过期版本返回 `401`，非平台管理员/无激活 Scope 返回 `403`，合规管理员返回 14 个通用工具、0 个 Skill 与 8 个内置指令且不泄漏密钥。
-  - `TestBuiltinsFSAndHITLResume`：验证 `/api/commands/help|status`、`read_file` 在 `strict` 模式下直通执行、`write_file` 在 `strict` 模式下拦截并生成 `pendingInterrupt`、以及 `POST /api/chat/resume` 批准后落盘。
+  - `TestLoadConfigEnvOverridesAndValidation`：验证 YAML 默认值、环境变量覆盖（含 `llm.supports_audio`、媒体滑窗/字节上限、`uploads.*`）、`SupportsReasoning` 自动补全 `"low"` 以及非法 URL/表前缀/模式/负数上限校验且报错不泄漏 `APIKey`。
+  - `TestActorResolverAndHTTPAuthorization`：在宿主 `SecurityHeaders` 中间件下验证响应头覆盖为 `X-Frame-Options: SAMEORIGIN` 与包含 `frame-ancestors 'self'` / `media-src 'self' blob:` 的 CSP；未认证与 `gxs_` / 过期版本返回 `401`，非平台管理员/无激活 Scope 返回 `403`；合规管理员返回 14 个通用工具、0 个 Skill、8 个内置指令且默认 `uploads.enabled=false`（`/api/uploads` 返回 `501`）。
+  - `TestBuiltinsFSAndHITLResume`：验证 `/api/commands/help|status`、`read_file` 在 `strict` 模式下直通执行、`write_file` 在 `strict` 模式下拦截并生成 `pendingInterrupt`、`POST /api/chat/resume` 批准后落盘，以及恢复流发出 `start.messageId` 后立即重新生成（stale `409` / 匹配 `200`）。
+  - `TestServerManagedHistoryAndRegenerateContract`：验证严格服务端管理历史（拒绝客户端伪造多轮 `messages` 返回 `400`、跨轮自动拼接历史、`regenerate-message` 精确匹配最新 `messageId` 返回 `200` 且陈旧 `messageId` 返回 `409`）。
+  - `TestUploadsMultimodalAndActorIsolation`：验证纯 Bearer JWT 上传 PNG + WAV、`image_url` + `input_audio` 原生多模态透传、`attachments` 持久化、跨管理员 `GET/DELETE /api/uploads/*` 返回 `403` 以及 `Builtins.FS` `UploadDir` 隔离拦截跨管理员读取。
+  - `TestInterruptedTurnPersistenceAndSessionSerialization`：验证客户端流式中途取消落库 `[已停止生成]` 与 `run.error`（`status=canceled`）审计，以及并发同会话非取消操作命中 `409` / 跨操作者返回 `403`。
+  - `TestContextPathPrefixStripping`：验证 `/gatex/api/v1/gatex/ops-agent/*` 上下文路径前缀剥离与 CSP/鉴权行为。
   - `TestDisabledServiceAnswers503`：验证未启用时所有挂载子路径一致返回 `503` 与 `GATEX_OPS_AGENT_DISABLED`。
   - `TestActorResolverWithRealJWTAndUserServiceNormalization`：验证真实 `AuthService` 签发 JWT、普通用户 `403` 与改密后旧 JWT 自动失效 `401`。
+- **真库与嵌入式浏览器联调**：
+  - 真实 PostgreSQL（`v0.1.0` 无 `attachments_json` 建表 -> 启动 `opsagent` 自动迁移并兼容旧会话、多模态附件读写、HITL 检查点清理与中断审计落库）。
+  - 真实无头 Chrome + GateX `SecurityHeaders` + `/gatex` 上下文路径 + 纯 Bearer JWT 内嵌 iframe E2E（覆盖 CSP/无 Cookie 挂载、PNG/WAV 上传与重载后 `blob:` 渲染播放、流式中断落库、重生成 `messageId` 与 `409`、HITL 恢复后免刷新重试以及宿主桥 `resetSession`/`setToken` 切号隔离）。
 - **AgentKit SDK 全栈 UX 回归（`agentkit_test.go` `TestProductUXAllNineScenarios`）**：
   - 确定性覆盖并发只读 `run_cmd` 零裁判直通、FS 搜索与读取、Strict 审批批准与拒绝、`run_shell` 危险黑名单拦截、`ask_user` 交互表单、`/` 指令与上下文压缩、大文件上传与唯一审计落库、流式中途取消落库与上游 HTTP 502 文案脱敏格式化等 9 类完整产品链路。
