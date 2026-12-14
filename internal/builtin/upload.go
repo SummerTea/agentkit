@@ -1,6 +1,7 @@
 package builtin
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -26,6 +27,13 @@ const (
 	DefaultMaxUploadBytes int64 = 20 * 1024 * 1024
 	// DefaultMaxUploadFiles is the default maximum number of files per upload request.
 	DefaultMaxUploadFiles = 10
+
+	// AttachmentKindImage marks supported raster image attachments.
+	AttachmentKindImage = "image"
+	// AttachmentKindAudio marks audio attachments.
+	AttachmentKindAudio = "audio"
+	// AttachmentKindFile marks generic non-image, non-audio attachments.
+	AttachmentKindFile = "file"
 )
 
 var (
@@ -58,6 +66,7 @@ type UploadedFile struct {
 	Name       string    `json:"name"`
 	Path       string    `json:"path"`
 	MediaType  string    `json:"mediaType"`
+	Kind       string    `json:"kind,omitempty"`
 	SizeBytes  int64     `json:"sizeBytes"`
 	IsImage    bool      `json:"isImage"`
 	UploadedAt time.Time `json:"uploadedAt"`
@@ -293,6 +302,7 @@ func (s *UploadStore) Save(actorID, sessionID, originalName string, r io.Reader)
 		Name:       safeName,
 		Path:       cleanRel,
 		MediaType:  mediaType,
+		Kind:       ClassifyMediaKind(mediaType, isImage),
 		SizeBytes:  written,
 		IsImage:    isImage,
 		UploadedAt: now,
@@ -358,6 +368,7 @@ func (s *UploadStore) ResolveActorFile(actorID, relPath string) (string, Uploade
 		Name:       displayName,
 		Path:       cleanRel,
 		MediaType:  mediaType,
+		Kind:       ClassifyMediaKind(mediaType, isImage),
 		SizeBytes:  stat.Size(),
 		IsImage:    isImage,
 		UploadedAt: stat.ModTime().UTC(),
@@ -453,6 +464,7 @@ func (s *UploadStore) ListSession(actorID, sessionID string, limit int) ([]Uploa
 			Name:       displayName,
 			Path:       c.relPath,
 			MediaType:  mediaType,
+			Kind:       ClassifyMediaKind(mediaType, isImage),
 			SizeBytes:  c.sizeBytes,
 			IsImage:    isImage,
 			UploadedAt: c.uploadedAt,
@@ -507,21 +519,46 @@ func (s *UploadStore) DeleteSession(actorID, sessionID string) error {
 
 // ReadImageDataURL loads an actor-owned raster image attachment as a base64 data URL.
 func (s *UploadStore) ReadImageDataURL(actorID, relPath string, maxBytes int64) (string, string, error) {
+	return s.ReadMediaDataURL(actorID, relPath, AttachmentKindImage, maxBytes)
+}
+
+// ReadMediaDataURL loads an actor-owned attachment matching expectedKind ("image", "audio", or "" for any)
+// as a base64 data URL, bounded by maxBytes.
+func (s *UploadStore) ReadMediaDataURL(actorID, relPath, expectedKind string, maxBytes int64) (string, string, error) {
 	absPath, info, err := s.ResolveActorFile(actorID, relPath)
 	if err != nil {
 		return "", "", err
 	}
-	if !info.IsImage {
-		return "", "", fmt.Errorf("%w: %q is not a supported raster image", ErrUploadDisallowedType, info.Path)
+	if expectedKind != "" && info.Kind != expectedKind {
+		return "", "", fmt.Errorf("%w: %q is not a supported %s file", ErrUploadDisallowedType, info.Path, expectedKind)
 	}
 	if maxBytes > 0 && info.SizeBytes > maxBytes {
-		return "", "", fmt.Errorf("%w: image %q (%d bytes) exceeds limit %d", ErrUploadTooLarge, info.Path, info.SizeBytes, maxBytes)
+		return "", "", fmt.Errorf("%w: %s %q (%d bytes) exceeds limit %d", ErrUploadTooLarge, info.Kind, info.Path, info.SizeBytes, maxBytes)
 	}
-	dataURL, err := EncodeImageDataURL(absPath, info.MediaType, maxBytes)
+	dataURL, err := EncodeDataURL(absPath, info.MediaType, maxBytes)
 	if err != nil {
 		return "", "", err
 	}
 	return dataURL, info.MediaType, nil
+}
+
+// ReadActorFileBytes reads an actor-owned uploaded attachment bounded by maxBytes.
+func (s *UploadStore) ReadActorFileBytes(actorID, relPath string, maxBytes int64) ([]byte, UploadedFile, error) {
+	absPath, info, err := s.ResolveActorFile(actorID, relPath)
+	if err != nil {
+		return nil, UploadedFile{}, err
+	}
+	if maxBytes > 0 && info.SizeBytes > maxBytes {
+		return nil, UploadedFile{}, fmt.Errorf("%w: file %q (%d bytes) exceeds limit %d", ErrUploadTooLarge, info.Path, info.SizeBytes, maxBytes)
+	}
+	data, tooLarge, err := readFileUpTo(absPath, maxBytes)
+	if err != nil {
+		return nil, UploadedFile{}, err
+	}
+	if tooLarge {
+		return nil, UploadedFile{}, fmt.Errorf("%w: file %q exceeds limit %d", ErrUploadTooLarge, info.Path, maxBytes)
+	}
+	return data, info, nil
 }
 
 // InspectWorkspaceFile verifies that relPath resides safely inside rootDir (no symlinks/escapes)
@@ -566,6 +603,7 @@ func InspectWorkspaceFile(rootDir, relPath string) (string, UploadedFile, error)
 		Name:       name,
 		Path:       cleanRel,
 		MediaType:  mediaType,
+		Kind:       ClassifyMediaKind(mediaType, isImage),
 		SizeBytes:  stat.Size(),
 		IsImage:    isImage,
 		UploadedAt: stat.ModTime().UTC(),
@@ -594,21 +632,38 @@ func readFileUpTo(absPath string, maxBytes int64) ([]byte, bool, error) {
 
 // EncodeImageDataURL reads an image file up to maxBytes and returns a base64 data URL.
 func EncodeImageDataURL(absPath, mediaType string, maxBytes int64) (string, error) {
+	return EncodeDataURL(absPath, mediaType, maxBytes)
+}
+
+// EncodeDataURL reads a regular file up to maxBytes and returns a base64 data URL.
+func EncodeDataURL(absPath, mediaType string, maxBytes int64) (string, error) {
 	stat, err := os.Stat(absPath)
 	if err != nil {
 		return "", err
 	}
 	if maxBytes > 0 && stat.Size() > maxBytes {
-		return "", fmt.Errorf("%w: image (%d bytes) exceeds limit %d", ErrUploadTooLarge, stat.Size(), maxBytes)
+		return "", fmt.Errorf("%w: file (%d bytes) exceeds limit %d", ErrUploadTooLarge, stat.Size(), maxBytes)
 	}
 	data, tooLarge, err := readFileUpTo(absPath, maxBytes)
 	if err != nil {
 		return "", err
 	}
 	if tooLarge {
-		return "", fmt.Errorf("%w: image exceeds limit %d", ErrUploadTooLarge, maxBytes)
+		return "", fmt.Errorf("%w: file exceeds limit %d", ErrUploadTooLarge, maxBytes)
 	}
 	return "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
+}
+
+// ReadFileBytesBounded reads a regular file at absPath bounded by maxBytes.
+func ReadFileBytesBounded(absPath string, maxBytes int64) ([]byte, error) {
+	data, tooLarge, err := readFileUpTo(absPath, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	if tooLarge {
+		return nil, fmt.Errorf("%w: file exceeds limit %d", ErrUploadTooLarge, maxBytes)
+	}
+	return data, nil
 }
 
 func verifyNoSymlinksBelowRoot(absRoot, cleanRel string) error {
@@ -838,9 +893,126 @@ var binaryExtMimeMap = map[string]string{
 	".svg": "image/svg+xml",
 }
 
+var audioExtMimeMap = map[string]string{
+	".mp3":  "audio/mpeg",
+	".mpga": "audio/mpeg",
+	".wav":  "audio/wav",
+	".wave": "audio/wav",
+	".ogg":  "audio/ogg",
+	".oga":  "audio/ogg",
+	".opus": "audio/opus",
+	".m4a":  "audio/mp4",
+	".weba": "audio/webm",
+	".webm": "audio/webm",
+	".flac": "audio/flac",
+	".aac":  "audio/aac",
+}
+
+var inlineAudioMimeAllowlist = map[string]struct{}{
+	"audio/mpeg":     {},
+	"audio/mp3":      {},
+	"audio/mpeg3":    {},
+	"audio/x-mpeg-3": {},
+	"audio/wav":      {},
+	"audio/x-wav":    {},
+	"audio/wave":     {},
+	"audio/vnd.wav":  {},
+	"audio/vnd.wave": {},
+	"audio/x-pn-wav": {},
+	"audio/ogg":      {},
+	"audio/opus":     {},
+	"audio/mp4":      {},
+	"audio/x-m4a":    {},
+	"audio/webm":     {},
+	"audio/flac":     {},
+	"audio/x-flac":   {},
+	"audio/aac":      {},
+}
+
+// IsInlineAudioMime reports whether mediaType is safe to serve inline for browser <audio> playback.
+func IsInlineAudioMime(mediaType string) bool {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(mediaType, ";")[0]))
+	_, ok := inlineAudioMimeAllowlist[base]
+	return ok
+}
+
+// ClassifyMediaKind maps a detected media type to "image", "audio", or "file".
+func ClassifyMediaKind(mediaType string, isImage bool) string {
+	if isImage {
+		return AttachmentKindImage
+	}
+	base := strings.ToLower(strings.TrimSpace(strings.Split(mediaType, ";")[0]))
+	if strings.HasPrefix(base, "audio/") {
+		return AttachmentKindAudio
+	}
+	return AttachmentKindFile
+}
+
+// DetectInlineMediaMime sniffs supported raster image or audio magic bytes for non-empty payloads.
+func DetectInlineMediaMime(filename string, head []byte) (mediaType, kind string, ok bool) {
+	if len(head) == 0 {
+		return "", "", false
+	}
+	if len(head) > 512 {
+		head = head[:512]
+	}
+	if imgMime := detectImageMime(filename, head); imgMime != "" {
+		return imgMime, AttachmentKindImage, true
+	}
+	if audioMime := detectAudioMime(filename, head); audioMime != "" {
+		return audioMime, AttachmentKindAudio, true
+	}
+	return "", "", false
+}
+
+func detectAudioMime(filename string, head []byte) string {
+	ext := strings.ToLower(path.Ext(filename))
+	switch {
+	case len(head) >= 12 && string(head[0:4]) == "RIFF" && string(head[8:12]) == "WAVE":
+		return "audio/wav"
+	case len(head) >= 4 && string(head[0:4]) == "fLaC":
+		return "audio/flac"
+	case len(head) >= 4 && string(head[0:4]) == "OggS":
+		if ext == ".opus" {
+			return "audio/opus"
+		}
+		return "audio/ogg"
+	case len(head) >= 3 && string(head[0:3]) == "ID3":
+		return "audio/mpeg"
+	case len(head) >= 2 && head[0] == 0xFF && (head[1]&0xE0) == 0xE0 && head[1] != 0xFF:
+		if ext == ".aac" && (head[1]&0xF6) == 0xF0 {
+			return "audio/aac"
+		}
+		if (head[1]&0x06) != 0x00 && (ext == ".mp3" || ext == ".mpga" || ext == "") {
+			return "audio/mpeg"
+		}
+	case len(head) >= 8 && string(head[4:8]) == "ftyp" && ext == ".m4a":
+		return "audio/mp4"
+	case len(head) >= 4 && bytes.HasPrefix(head, []byte{0x1A, 0x45, 0xDF, 0xA3}) && (ext == ".weba" || ext == ".webm"):
+		return "audio/webm"
+	}
+	if len(head) == 0 {
+		if mt, ok := audioExtMimeMap[ext]; ok {
+			return mt
+		}
+		return ""
+	}
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(head), ";")[0]))
+	if strings.HasPrefix(ct, "audio/") {
+		if ct == "audio/wave" || ct == "audio/x-wav" {
+			return "audio/wav"
+		}
+		return ct
+	}
+	return ""
+}
+
 func detectUploadedFileMime(filename string, head []byte) (string, bool) {
 	if imgMime := detectImageMime(filename, head); imgMime != "" {
 		return imgMime, true
+	}
+	if audioMime := detectAudioMime(filename, head); audioMime != "" {
+		return audioMime, false
 	}
 	ext := strings.ToLower(path.Ext(filename))
 	if mt, ok := binaryExtMimeMap[ext]; ok {
@@ -851,6 +1023,10 @@ func detectUploadedFileMime(filename string, head []byte) (string, bool) {
 	}
 	if ext != "" {
 		if mt := mime.TypeByExtension(ext); mt != "" {
+			base := strings.ToLower(strings.TrimSpace(strings.Split(mt, ";")[0]))
+			if len(head) > 0 && (strings.HasPrefix(base, "image/") || strings.HasPrefix(base, "audio/")) {
+				return "application/octet-stream", false
+			}
 			return mt, false
 		}
 	}

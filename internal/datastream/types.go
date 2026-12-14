@@ -20,16 +20,24 @@ type WorkspaceAttachment struct {
 	Name       string    `json:"name,omitempty"`
 	Path       string    `json:"path"`
 	MediaType  string    `json:"mediaType,omitempty"`
+	Kind       string    `json:"kind,omitempty"`
 	SizeBytes  int64     `json:"sizeBytes,omitempty"`
+	DurationMs int64     `json:"durationMs,omitempty"`
+	Transcript string    `json:"transcript,omitempty"`
 	IsImage    bool      `json:"isImage,omitempty"`
 	URL        string    `json:"url,omitempty"`
 	UploadedAt time.Time `json:"uploadedAt,omitempty"`
 }
 
-// ChatRequest represents the JSON body sent by AI SDK useChat / DefaultChatTransport to POST /api/chat.
+// ChatRequest represents the single-turn JSON body sent to POST /api/chat.
+// Conversation history is strictly server-managed via SessionStore; callers may supply
+// either Message or a single-element Messages slice with role "user" (or omit both when
+// Trigger is "regenerate-message").
 type ChatRequest struct {
 	ID           string                `json:"id"`
-	Messages     []UIMessage           `json:"messages"`
+	MessageID    string                `json:"messageId,omitempty"`
+	Message      *UIMessage            `json:"message,omitempty"`
+	Messages     []UIMessage           `json:"messages,omitempty"`
 	PageContext  map[string]any        `json:"pageContext,omitempty"`
 	Attachments  []WorkspaceAttachment `json:"attachments,omitempty"`
 	Trigger      string                `json:"trigger,omitempty"`
@@ -122,7 +130,7 @@ func (m UIMessage) FileParts() []UIMessagePart {
 	}
 	var out []UIMessagePart
 	for _, p := range m.Parts {
-		if p.Type == "file" && p.URL != "" {
+		if (p.Type == "file" || p.Type == "image") && strings.TrimSpace(p.URL) != "" {
 			out = append(out, p)
 		}
 	}

@@ -48,10 +48,11 @@ type ActorInfo struct {
 type SessionMessage struct {
 	ID         string    `json:"id"`
 	Seq        int       `json:"seq,omitempty"`
-	Role       string    `json:"role"`
-	Content    string    `json:"content"`
-	Reasoning  string    `json:"reasoning,omitempty"`
-	ToolCallID string    `json:"toolCallId,omitempty"`
+	Role        string              `json:"role"`
+	Content     string              `json:"content"`
+	Reasoning   string              `json:"reasoning,omitempty"`
+	Attachments []SessionAttachment `json:"attachments,omitempty"`
+	ToolCallID  string              `json:"toolCallId,omitempty"`
 	ToolName   string    `json:"toolName,omitempty"`
 	ToolArgs   string    `json:"toolArgs,omitempty"`
 	CreatedAt  time.Time `json:"createdAt"`
@@ -184,6 +185,7 @@ type UIConfigPayload struct {
 	DisableUI                 bool                `json:"disableUI"`
 	Model                     string              `json:"model,omitempty"`
 	SupportsVision            bool                `json:"supportsVision,omitempty"`
+	SupportsAudio             bool                `json:"supportsAudio,omitempty"`
 	Theme                     ThemePayload        `json:"theme,omitempty"`
 	WelcomePage               WelcomePayload      `json:"welcomePage,omitempty"`
 	HasCustomCSS              bool                `json:"hasCustomCSS,omitempty"`
@@ -223,6 +225,8 @@ type Dependencies struct {
 	UIFS                      fs.FS
 	GetEngine                 func() *engine.Engine
 	GetLLMInfo                func() (model string, supportsVision bool, contextWindow int, autoCompactThreshold float64)
+	GetMediaPolicy            func() MediaPolicy
+	TranscribeAudio           func(ctx context.Context, actor ActorInfo, sessionID string, att SessionAttachment, data []byte) (string, error)
 	MaxConcurrentRunsPerActor int
 	RateLimitPerMinute        int
 
@@ -434,6 +438,7 @@ func (h *Handler) handleConfig(w http.ResponseWriter, r *http.Request) {
 	cfg.AutoCompactThreshold = autoCompactThreshold
 	cfg.Model = modelName
 	cfg.SupportsVision = supportsVision
+	cfg.SupportsAudio = h.mediaPolicy(supportsVision).SupportsAudio
 	cfg.HasCustomCSS = h.hasCustomCSS()
 	cfg.HasAuditLogs = h.deps.HasAuditLogs
 	if cfg.ApprovalMode == "" {
@@ -929,6 +934,7 @@ func (h *Handler) handleGetSession(w http.ResponseWriter, r *http.Request, sessi
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return
 	}
+	populateSessionAttachmentURLs(sess.Messages)
 	sysPrompt, _ := h.deps.BuildPrompt(r.Context(), actor, nil)
 	usage := h.estimateStoredUsage(sysPrompt, sess.Messages)
 	sess.ContextUsage = &usage
@@ -1005,6 +1011,7 @@ func (h *Handler) handleCompactSession(w http.ResponseWriter, r *http.Request, s
 		})
 	}
 
+	populateSessionAttachmentURLs(compacted)
 	afterUsage := h.estimateStoredUsage(sysPrompt, compacted)
 	sess.Messages = compacted
 	sess.ContextUsage = &afterUsage
@@ -1054,11 +1061,16 @@ func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request, se
 }
 
 func toWorkspaceAttachment(f builtin.UploadedFile) datastream.WorkspaceAttachment {
+	kind := f.Kind
+	if kind == "" {
+		kind = builtin.ClassifyMediaKind(f.MediaType, f.IsImage)
+	}
 	return datastream.WorkspaceAttachment{
 		ID:         f.ID,
 		Name:       f.Name,
 		Path:       f.Path,
 		MediaType:  f.MediaType,
+		Kind:       kind,
 		SizeBytes:  f.SizeBytes,
 		IsImage:    f.IsImage,
 		URL:        datastream.FormatAttachmentURL(f.Path),
@@ -1202,7 +1214,7 @@ func (h *Handler) handleGetUpload(w http.ResponseWriter, r *http.Request, relPat
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 
-	if info.IsImage {
+	if info.IsImage || builtin.IsInlineAudioMime(info.MediaType) {
 		w.Header().Set("Content-Type", info.MediaType)
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": info.Name}))
 	} else {
@@ -1239,12 +1251,33 @@ func (h *Handler) handleDeleteUpload(w http.ResponseWriter, r *http.Request, rel
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h *Handler) prepareTurnAttachments(ctx context.Context, actor ActorInfo, input *datastream.ChatRequest) ([]datastream.WorkspaceAttachment, int, error) {
-	if input == nil {
-		return nil, http.StatusOK, nil
+func normalizeBaseMIME(raw string) string {
+	return strings.ToLower(strings.TrimSpace(strings.Split(raw, ";")[0]))
+}
+
+func (h *Handler) prepareTurnAttachments(ctx context.Context, actor ActorInfo, sessionID string, rawAtts []datastream.WorkspaceAttachment, userMsg datastream.UIMessage, policy MediaPolicy) ([]datastream.WorkspaceAttachment, []datastream.UIMessagePart, int, error) {
+	policy = policy.Normalize()
+	maxFiles := builtin.DefaultMaxUploadFiles
+	if h.deps.Uploads != nil && h.deps.Uploads.MaxFilesPerRequest() > 0 {
+		maxFiles = h.deps.Uploads.MaxFilesPerRequest()
 	}
+	fileParts := userMsg.FileParts()
+	if len(rawAtts) > maxFiles || len(fileParts) > maxFiles {
+		return nil, nil, http.StatusBadRequest, fmt.Errorf("too many attachments in a single request (max %d)", maxFiles)
+	}
+
 	seen := make(map[string]struct{})
 	var out []datastream.WorkspaceAttachment
+	var inlineOnly []datastream.UIMessagePart
+	var newlySaved []string
+	rollbackSaved := func() {
+		if h.deps.Uploads == nil {
+			return
+		}
+		for _, p := range newlySaved {
+			_ = h.deps.Uploads.DeleteActorFile(actor.ID, p)
+		}
+	}
 
 	mapChatAttErr := func(err error) int {
 		switch {
@@ -1257,193 +1290,145 @@ func (h *Handler) prepareTurnAttachments(ctx context.Context, actor ActorInfo, i
 		}
 	}
 
-	if len(input.Attachments) > 0 {
+	if len(rawAtts) > 0 {
 		if h.deps.Uploads == nil {
-			return nil, http.StatusBadRequest, errors.New("workspace uploads are not enabled")
+			return nil, nil, http.StatusBadRequest, errors.New("workspace uploads are not enabled")
 		}
-		for _, att := range input.Attachments {
-			relPath := strings.TrimSpace(att.Path)
-			if relPath == "" && att.URL != "" {
-				if parsed, ok := datastream.ParseAttachmentURL(att.URL); ok {
+		for _, att := range rawAtts {
+			relPath := strings.TrimSpace(strings.ReplaceAll(att.Path, "\\", "/"))
+			if att.URL != "" {
+				parsed, ok := datastream.ParseAttachmentURL(att.URL)
+				if !ok {
+					return nil, nil, http.StatusBadRequest, errors.New("external or unsupported attachment url; upload attachments via /api/uploads")
+				}
+				if relPath == "" {
 					relPath = parsed
+				} else if path.Clean(strings.TrimLeft(relPath, "/")) != path.Clean(strings.TrimLeft(parsed, "/")) {
+					return nil, nil, http.StatusBadRequest, errors.New("attachment path does not match attachment url")
 				}
 			}
 			if relPath == "" {
-				return nil, http.StatusBadRequest, errors.New("attachment path is required")
+				return nil, nil, http.StatusBadRequest, errors.New("attachment path is required")
 			}
 			_, info, err := h.deps.Uploads.ResolveActorFile(actor.ID, relPath)
 			if err != nil {
-				return nil, mapChatAttErr(err), err
+				return nil, nil, mapChatAttErr(err), err
 			}
 			if _, dup := seen[info.Path]; !dup {
 				seen[info.Path] = struct{}{}
-				out = append(out, toWorkspaceAttachment(info))
+				wa := toWorkspaceAttachment(info)
+				if att.DurationMs > 0 {
+					wa.DurationMs = att.DurationMs
+				}
+				out = append(out, wa)
 			}
 		}
 	}
 
-	lastUserIdx := -1
-	for i := len(input.Messages) - 1; i >= 0; i-- {
-		if strings.EqualFold(strings.TrimSpace(input.Messages[i].Role), "user") {
-			lastUserIdx = i
-			break
+	for _, fp := range fileParts {
+		rawURL := strings.TrimSpace(fp.URL)
+		if rawURL == "" {
+			continue
 		}
-	}
-	if lastUserIdx < 0 {
-		return out, http.StatusOK, nil
-	}
-
-	for _, fp := range input.Messages[lastUserIdx].FileParts() {
-		if parsedPath, ok := datastream.ParseAttachmentURL(fp.URL); ok {
+		if parsedPath, ok := datastream.ParseAttachmentURL(rawURL); ok {
 			if h.deps.Uploads == nil {
-				return nil, http.StatusBadRequest, errors.New("workspace uploads are not enabled")
+				rollbackSaved()
+				return nil, nil, http.StatusBadRequest, errors.New("workspace uploads are not enabled")
 			}
 			_, info, err := h.deps.Uploads.ResolveActorFile(actor.ID, parsedPath)
 			if err != nil {
-				return nil, mapChatAttErr(err), err
+				rollbackSaved()
+				return nil, nil, mapChatAttErr(err), err
 			}
 			if _, dup := seen[info.Path]; !dup {
+				if len(out)+len(inlineOnly) >= maxFiles {
+					rollbackSaved()
+					return nil, nil, http.StatusBadRequest, fmt.Errorf("too many attachments in a single request (max %d)", maxFiles)
+				}
 				seen[info.Path] = struct{}{}
 				out = append(out, toWorkspaceAttachment(info))
 			}
 			continue
 		}
 
-		if strings.HasPrefix(fp.URL, "data:") && h.deps.Uploads != nil {
-			raw, mimeType, ok := decodeBase64DataURL(fp.URL, fp.MediaType)
-			if !ok {
+		if strings.HasPrefix(rawURL, "data:") {
+			raw, headerMime, ok := decodeBase64DataURL(rawURL, "")
+			if !ok || len(raw) == 0 {
+				rollbackSaved()
+				return nil, nil, http.StatusBadRequest, errors.New("invalid base64 data URL attachment")
+			}
+			declMime := normalizeBaseMIME(fp.MediaType)
+			hdrMime := normalizeBaseMIME(headerMime)
+			if declMime != "" && hdrMime != "" && declMime != hdrMime {
+				rollbackSaved()
+				return nil, nil, http.StatusBadRequest, errors.New("data URL media type mismatch")
+			}
+			mimeType := hdrMime
+			if mimeType == "" {
+				mimeType = declMime
+			}
+			if h.deps.Uploads == nil {
+				if len(out)+len(inlineOnly) >= maxFiles {
+					return nil, nil, http.StatusBadRequest, fmt.Errorf("too many attachments in a single request (max %d)", maxFiles)
+				}
+				sniffedMime, kind, supported := builtin.DetectInlineMediaMime(fp.Filename, raw)
+				if !supported {
+					return nil, nil, http.StatusBadRequest, errors.New("unsupported inline attachment content; only valid image or audio payloads are accepted")
+				}
+				if mimeType != "" && builtin.ClassifyMediaKind(mimeType, strings.HasPrefix(mimeType, "image/")) != kind {
+					return nil, nil, http.StatusBadRequest, errors.New("inline attachment content does not match declared media type")
+				}
+				maxBytes := policy.MaxInlineImageBytes
+				if kind == builtin.AttachmentKindAudio {
+					maxBytes = policy.MaxInlineAudioBytes
+				}
+				if int64(len(raw)) > maxBytes {
+					return nil, nil, http.StatusRequestEntityTooLarge, fmt.Errorf("inline %s attachment exceeds limit (%d bytes)", kind, maxBytes)
+				}
+				normPart := fp
+				normPart.Type = "file"
+				normPart.MediaType = sniffedMime
+				inlineOnly = append(inlineOnly, normPart)
 				continue
+			}
+			if len(out)+len(inlineOnly) >= maxFiles {
+				rollbackSaved()
+				return nil, nil, http.StatusBadRequest, fmt.Errorf("too many attachments in a single request (max %d)", maxFiles)
 			}
 			fname := strings.TrimSpace(fp.Filename)
 			if fname == "" {
 				fname = "attachment" + defaultExtForMime(mimeType)
 			}
-			uf, err := h.deps.Uploads.Save(actor.ID, input.ID, fname, bytes.NewReader(raw))
+			uf, err := h.deps.Uploads.Save(actor.ID, sessionID, fname, bytes.NewReader(raw))
 			if err != nil {
-				return nil, mapChatAttErr(err), err
+				rollbackSaved()
+				return nil, nil, mapChatAttErr(err), err
 			}
+			newlySaved = append(newlySaved, uf.Path)
 			att := toWorkspaceAttachment(uf)
 			if _, dup := seen[att.Path]; !dup {
 				seen[att.Path] = struct{}{}
 				out = append(out, att)
 			}
 			h.emitAudit(ctx, AuditEntry{
-				SessionID: input.ID,
+				SessionID: sessionID,
 				Actor:     actor,
 				Action:    "workspace.upload",
 				ToolName:  att.Name,
 				ToolArgs:  att.Path,
 				Status:    "ok",
 			})
-		}
-	}
-
-	return out, http.StatusOK, nil
-}
-
-func (h *Handler) prepareVisionMessages(actorID string, msgs []datastream.UIMessage, turnAtts []datastream.WorkspaceAttachment) []datastream.UIMessage {
-	const (
-		maxVisionImages     = 3
-		maxVisionImageBytes = 4 * 1024 * 1024
-	)
-	out := append([]datastream.UIMessage(nil), msgs...)
-	clonedParts := make(map[int]bool)
-
-	type uploadRef struct {
-		msgIdx  int
-		partIdx int
-		relPath string
-	}
-	var refs []uploadRef
-	lastUserIdx := -1
-	for i := range out {
-		if strings.EqualFold(strings.TrimSpace(out[i].Role), "user") {
-			lastUserIdx = i
-		}
-		for j, p := range out[i].Parts {
-			if p.Type != "file" {
-				continue
-			}
-			if relPath, ok := datastream.ParseAttachmentURL(p.URL); ok {
-				refs = append(refs, uploadRef{msgIdx: i, partIdx: j, relPath: relPath})
-			}
-		}
-	}
-
-	if len(refs) > maxVisionImages {
-		refs = refs[len(refs)-maxVisionImages:]
-	}
-
-	seenOnLastUser := make(map[string]struct{})
-	lastUserImgCount := 0
-	if lastUserIdx >= 0 {
-		for _, p := range out[lastUserIdx].Parts {
-			if p.Type == "file" && strings.HasPrefix(strings.ToLower(p.MediaType), "image/") && strings.HasPrefix(p.URL, "data:") {
-				lastUserImgCount++
-			}
-		}
-	}
-
-	for _, ref := range refs {
-		dataURL, _, err := h.deps.Uploads.ReadImageDataURL(actorID, ref.relPath, maxVisionImageBytes)
-		if err != nil {
 			continue
 		}
-		if !clonedParts[ref.msgIdx] {
-			parts := make([]datastream.UIMessagePart, len(out[ref.msgIdx].Parts))
-			copy(parts, out[ref.msgIdx].Parts)
-			out[ref.msgIdx].Parts = parts
-			clonedParts[ref.msgIdx] = true
-		}
-		out[ref.msgIdx].Parts[ref.partIdx].URL = dataURL
-		if ref.msgIdx == lastUserIdx {
-			seenOnLastUser[ref.relPath] = struct{}{}
-			lastUserImgCount++
-		}
+
+		rollbackSaved()
+		return nil, nil, http.StatusBadRequest, errors.New("external or unsupported attachment url; upload attachments via /api/uploads")
 	}
 
-	if lastUserIdx >= 0 && len(turnAtts) > 0 && lastUserImgCount < maxVisionImages {
-		for _, att := range turnAtts {
-			if lastUserImgCount >= maxVisionImages {
-				break
-			}
-			if !att.IsImage || att.SizeBytes > maxVisionImageBytes {
-				continue
-			}
-			if _, ok := seenOnLastUser[att.Path]; ok {
-				continue
-			}
-			dataURL, _, err := h.deps.Uploads.ReadImageDataURL(actorID, att.Path, maxVisionImageBytes)
-			if err != nil {
-				continue
-			}
-			if !clonedParts[lastUserIdx] {
-				if len(out[lastUserIdx].Parts) > 0 {
-					parts := make([]datastream.UIMessagePart, len(out[lastUserIdx].Parts))
-					copy(parts, out[lastUserIdx].Parts)
-					out[lastUserIdx].Parts = parts
-				} else {
-					var parts []datastream.UIMessagePart
-					if txt := out[lastUserIdx].TextContent(); txt != "" {
-						parts = append(parts, datastream.UIMessagePart{Type: "text", Text: txt})
-					}
-					out[lastUserIdx].Parts = parts
-					out[lastUserIdx].Content = nil
-				}
-				clonedParts[lastUserIdx] = true
-			}
-			out[lastUserIdx].Parts = append(out[lastUserIdx].Parts, datastream.UIMessagePart{
-				Type:      "file",
-				MediaType: att.MediaType,
-				Filename:  att.Name,
-				URL:       dataURL,
-			})
-			seenOnLastUser[att.Path] = struct{}{}
-			lastUserImgCount++
-		}
-	}
-	return out
+	return out, inlineOnly, http.StatusOK, nil
 }
+
+// prepareVisionMessages has been superseded by MaterializeSessionMessages.
 
 func decodeBase64DataURL(rawURL, fallbackMime string) ([]byte, string, bool) {
 	if !strings.HasPrefix(rawURL, "data:") {
@@ -1485,6 +1470,20 @@ func defaultExtForMime(mimeType string) string {
 		return ".json"
 	case "application/pdf":
 		return ".pdf"
+	case "audio/mpeg", "audio/mp3", "audio/mpeg3", "audio/x-mpeg-3":
+		return ".mp3"
+	case "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wav", "audio/vnd.wave", "audio/x-pn-wav":
+		return ".wav"
+	case "audio/ogg", "audio/opus":
+		return ".ogg"
+	case "audio/mp4", "audio/x-m4a":
+		return ".m4a"
+	case "audio/webm":
+		return ".webm"
+	case "audio/flac", "audio/x-flac":
+		return ".flac"
+	case "audio/aac":
+		return ".aac"
 	default:
 		return ".bin"
 	}
@@ -1516,39 +1515,108 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
-	r.Body = http.MaxBytesReader(w, r.Body, 12<<20) // 12MB to support multimodal base64 image uploads
+	if h.deps.GetSession == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "server-managed session store is not configured"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 12<<20) // 12MB to support multimodal inline uploads
 	var input datastream.ChatRequest
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid chat request body"})
 		return
 	}
-	if len(input.Messages) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "messages must not be empty"})
+	input.ID = strings.TrimSpace(input.ID)
+	userMsg, isRegenerate, parseErr := parseStrictChatTurn(input)
+	if parseErr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": parseErr.Error()})
 		return
 	}
-	if input.ID != "" && h.deps.GetSession != nil {
+	var priorHistory []SessionMessage
+	if input.ID != "" {
 		existing, found, err := h.deps.GetSession(r.Context(), input.ID)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load session"})
 			return
 		}
-		if found && existing.ActorID != "" && existing.ActorID != actor.ID {
-			h.emitAudit(r.Context(), AuditEntry{
-				SessionID: input.ID,
-				Actor:     actor,
-				Action:    "session.chat",
-				Status:    "denied",
-				Err:       "cross-actor session access",
-			})
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-			return
+		if found && existing != nil {
+			if existing.ActorID != "" && existing.ActorID != actor.ID {
+				h.emitAudit(r.Context(), AuditEntry{
+					SessionID: input.ID,
+					Actor:     actor,
+					Action:    "session.chat",
+					Status:    "denied",
+					Err:       "cross-actor session access",
+				})
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+				return
+			}
+			priorHistory = cloneSessionMessages(existing.Messages)
 		}
+	} else {
+		input.ID = "sess-" + nextServerRunID()
 	}
 
-	turnAttachments, attStatus, attErr := h.prepareTurnAttachments(r.Context(), actor, &input)
-	if attErr != nil {
-		writeJSON(w, attStatus, map[string]string{"error": attErr.Error()})
-		return
+	modelName, supportsVision, contextWindow, autoCompactThreshold := h.llmInfo()
+	mediaPol := h.mediaPolicy(supportsVision)
+
+	var currentUserStored SessionMessage
+	var turnAttachments []datastream.WorkspaceAttachment
+	var inlineOnlyParts []datastream.UIMessagePart
+	var userTextForRun string
+	if isRegenerate {
+		if h.deps.ReplaceSession == nil {
+			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "session regeneration is not supported by store"})
+			return
+		}
+		lastUserIdx := -1
+		for i := len(priorHistory) - 1; i >= 0; i-- {
+			if strings.EqualFold(strings.TrimSpace(priorHistory[i].Role), "user") {
+				lastUserIdx = i
+				break
+			}
+		}
+		if lastUserIdx < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no previous user message to regenerate"})
+			return
+		}
+		if targetID := strings.TrimSpace(input.MessageID); targetID != "" {
+			lastAssistantID := ""
+			for i := len(priorHistory) - 1; i > lastUserIdx; i-- {
+				if strings.EqualFold(strings.TrimSpace(priorHistory[i].Role), "assistant") && strings.TrimSpace(priorHistory[i].ID) != "" {
+					lastAssistantID = strings.TrimSpace(priorHistory[i].ID)
+					break
+				}
+			}
+			lastUserID := strings.TrimSpace(priorHistory[lastUserIdx].ID)
+			if targetID != lastAssistantID && targetID != lastUserID {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "only the latest assistant turn can be regenerated"})
+				return
+			}
+		}
+		currentUserStored = cloneSessionMessage(priorHistory[lastUserIdx])
+		priorHistory = cloneSessionMessages(priorHistory[:lastUserIdx])
+		turnAttachments = sessionAttachmentsToWorkspace(currentUserStored.Attachments)
+		userTextForRun = currentUserStored.Content
+	} else {
+		var attStatus int
+		var attErr error
+		turnAttachments, inlineOnlyParts, attStatus, attErr = h.prepareTurnAttachments(r.Context(), actor, input.ID, input.Attachments, userMsg, mediaPol)
+		if attErr != nil {
+			writeJSON(w, attStatus, map[string]string{"error": attErr.Error()})
+			return
+		}
+		userTextForRun = userMsg.TextContent()
+		storedContent := userTextForRun
+		if storedContent == "" && len(turnAttachments) == 0 && len(inlineOnlyParts) > 0 {
+			storedContent = formatInlineOnlyPlaceholder(inlineOnlyParts)
+		}
+		currentUserStored = SessionMessage{
+			ID:          userMsg.ID,
+			Role:        "user",
+			Content:     storedContent,
+			Attachments: workspaceAttachmentsToSession(turnAttachments),
+			CreatedAt:   time.Now().UTC(),
+		}
 	}
 
 	sysPrompt, err := h.deps.BuildPrompt(r.Context(), actor, input.PageContext)
@@ -1563,7 +1631,13 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	modelName, supportsVision, contextWindow, autoCompactThreshold := h.llmInfo()
+	if isRegenerate {
+		truncated := append(cloneSessionMessages(priorHistory), currentUserStored)
+		if err := h.deps.ReplaceSession(r.Context(), input.ID, actor.ID, truncated...); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to truncate session for regeneration"})
+			return
+		}
+	}
 
 	runID := nextServerRunID()
 	start := time.Now()
@@ -1582,13 +1656,15 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	h.clearPendingInterrupt(r.Context(), input.ID, "")
 	guard := h.prepareRunGuardrails(r.Context(), actor, input.ID, runID, modelName, input.ApprovalMode)
 
-	// Automatic context compaction when estimated usage exceeds AutoCompactThreshold (default 85%).
-	runMessages := input.Messages
-	if autoCompactThreshold > 0 && len(runMessages) > 4 {
-		est := h.estimateInputUsage(sysPrompt, runMessages)
+	// Automatic context compaction runs strictly against server-managed session history.
+	if autoCompactThreshold > 0 && len(priorHistory)+1 > 4 {
+		estSlice := append(cloneSessionMessages(priorHistory), currentUserStored)
+		est := h.estimateStoredUsage(sysPrompt, estSlice)
 		if float64(est.TotalTokens)/float64(contextWindow) >= autoCompactThreshold {
-			if compactedInput, beforeTok, afterTok, did := h.compactInputMessages(r.Context(), runMessages, guard.Redact); did {
-				runMessages = compactedInput
+			if compactedPrior, did, cerr := h.compactStoredMessagesWithTail(r.Context(), priorHistory, 3, actor, input.ID, "### 上下文已自动压缩摘要\n\n"); cerr == nil && did {
+				afterSlice := append(cloneSessionMessages(compactedPrior), currentUserStored)
+				afterTok := h.estimateStoredUsage(sysPrompt, afterSlice).TotalTokens
+				priorHistory = compactedPrior
 				h.emitAudit(r.Context(), AuditEntry{
 					SessionID: input.ID,
 					RunID:     runID,
@@ -1596,25 +1672,20 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 					Action:    "session.auto_compact",
 					Model:     modelName,
 					Status:    "ok",
-					Err:       fmt.Sprintf("%d->%d", beforeTok, afterTok),
+					Err:       fmt.Sprintf("%d->%d", est.TotalTokens, afterTok),
 				})
 				_ = sw.WriteChunk(datastream.DataChunk{
 					Type: "data-compacted",
 					Data: map[string]any{
-						"beforeTokens": beforeTok,
+						"beforeTokens": est.TotalTokens,
 						"afterTokens":  afterTok,
 						"auto":         true,
 					},
 				})
 				if h.deps.ReplaceSession != nil && input.ID != "" {
-					var toReplace []SessionMessage
-					for _, m := range runMessages[:len(runMessages)-1] {
-						toReplace = append(toReplace, SessionMessage{
-							ID:        m.ID,
-							Role:      m.Role,
-							Content:   m.TextContent(),
-							CreatedAt: time.Now().UTC(),
-						})
+					toReplace := priorHistory
+					if isRegenerate {
+						toReplace = append(cloneSessionMessages(priorHistory), currentUserStored)
 					}
 					if len(toReplace) > 0 {
 						_ = h.deps.ReplaceSession(r.Context(), input.ID, actor.ID, toReplace...)
@@ -1624,13 +1695,45 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	userIntent := ""
-	for i := len(runMessages) - 1; i >= 0; i-- {
-		if strings.EqualFold(runMessages[i].Role, "user") {
-			userIntent = runMessages[i].TextContent()
-			break
+	currentUserForRun := cloneSessionMessage(currentUserStored)
+	currentUserForRun.Content = userTextForRun
+	combined := append(cloneSessionMessages(priorHistory), currentUserForRun)
+	runMessages, updatedCombined, dirtyIndices := MaterializeSessionMessages(
+		r.Context(),
+		combined,
+		inlineOnlyParts,
+		mediaPol,
+		h.actorAttachmentResolver(actor.ID),
+		h.actorAudioTranscriber(actor, input.ID),
+		guard.Redact,
+	)
+	priorDirty := false
+	for idx := range dirtyIndices {
+		if idx < len(priorHistory) {
+			priorDirty = true
+			priorHistory[idx] = updatedCombined[idx]
+		} else if idx == len(priorHistory) {
+			currentUserStored.Attachments = updatedCombined[idx].Attachments
+			if isRegenerate {
+				priorDirty = true
+			}
 		}
 	}
+	if priorDirty && h.deps.ReplaceSession != nil && input.ID != "" {
+		toReplace := priorHistory
+		if isRegenerate {
+			toReplace = append(cloneSessionMessages(priorHistory), currentUserStored)
+		}
+		_ = h.deps.ReplaceSession(r.Context(), input.ID, actor.ID, toReplace...)
+	}
+	turnAttachments = sessionAttachmentsToWorkspace(currentUserStored.Attachments)
+
+	var userToPersist *SessionMessage
+	if !isRegenerate {
+		cp := cloneSessionMessage(currentUserStored)
+		userToPersist = &cp
+	}
+	userIntent := userTextForRun
 
 	var sessionAttachments []datastream.WorkspaceAttachment
 	if h.deps.Uploads != nil && strings.TrimSpace(input.ID) != "" {
@@ -1641,10 +1744,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if supportsVision && h.deps.Uploads != nil {
-		runMessages = h.prepareVisionMessages(actor.ID, runMessages, turnAttachments)
-	}
-	turnCtx := datastream.FormatTurnContext(h.now(), turnAttachments, sessionAttachments, supportsVision)
+	turnCtx := datastream.FormatTurnContextWithCapabilities(h.now(), turnAttachments, sessionAttachments, supportsVision, mediaPol.SupportsAudio)
 	runMessages = datastream.InjectUserTurnContext(runMessages, turnCtx)
 
 	var res *engine.RunResult
@@ -1720,7 +1820,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		if errors.Is(runErr, context.Canceled) || (streamWriteErr != nil && errors.Is(runErr, streamWriteErr)) {
-			h.persistRunMessages(saveCtx, input, turnAttachments, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, res)
+			h.persistTurnMessages(saveCtx, input.ID, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, userToPersist, res)
 		}
 		return
 	}
@@ -1745,7 +1845,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			Status:    "interrupted",
 			Duration:  time.Since(start),
 		})
-		h.persistRunMessages(saveCtx, input, turnAttachments, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, res)
+		h.persistTurnMessages(saveCtx, input.ID, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, userToPersist, res)
 		return
 	}
 
@@ -1761,7 +1861,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		Status:           "ok",
 		Duration:         time.Since(start),
 	})
-	h.persistRunMessages(saveCtx, input, turnAttachments, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, res)
+	h.persistTurnMessages(saveCtx, input.ID, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, userToPersist, res)
 }
 
 func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
@@ -2194,51 +2294,23 @@ func (h *Handler) pruneCheckpointsIfDue(ctx context.Context) {
 	_, _ = pruner.PruneCheckpoints(ctx, cutoff)
 }
 
-func (h *Handler) persistRunMessages(ctx context.Context, input datastream.ChatRequest, turnAttachments []datastream.WorkspaceAttachment, actorID, modelName string, totalTokens int, redact func(string) string, res *engine.RunResult) {
-	if h.deps.AppendSession == nil || input.ID == "" {
+func (h *Handler) persistTurnMessages(ctx context.Context, sessionID, actorID, modelName string, totalTokens int, redact func(string) string, userMsg *SessionMessage, res *engine.RunResult) {
+	if h.deps.AppendSession == nil || sessionID == "" {
 		return
 	}
 	var toStore []SessionMessage
-	if len(input.Messages) > 0 {
-		last := input.Messages[len(input.Messages)-1]
-		if strings.EqualFold(last.Role, "user") {
-			userText := last.TextContent()
-			if len(turnAttachments) > 0 {
-				if userText == "" {
-					userText = formatPersistedAttachmentSummary(turnAttachments, true)
-				} else {
-					userText += "\n\n" + formatPersistedAttachmentSummary(turnAttachments, false)
-				}
-			} else if userText == "" && len(last.FileParts()) > 0 {
-				userText = fmt.Sprintf("[附带 %d 张图片]", len(last.FileParts()))
-			}
-			if redact != nil {
-				userText = redact(userText)
-			}
-			toStore = append(toStore, SessionMessage{
-				ID:        last.ID,
-				Role:      "user",
-				Content:   userText,
-				CreatedAt: time.Now().UTC(),
-			})
+	if userMsg != nil {
+		stored := cloneSessionMessage(*userMsg)
+		stored.Role = "user"
+		if redact != nil {
+			stored.Content = redact(stored.Content)
 		}
-	}
-	h.appendAndMeta(ctx, input.ID, actorID, modelName, totalTokens, toStore, res)
-}
-
-func formatPersistedAttachmentSummary(atts []datastream.WorkspaceAttachment, standalone bool) string {
-	names := make([]string, 0, len(atts))
-	for _, a := range atts {
-		if a.Name != "" {
-			names = append(names, a.Name)
-		} else if a.Path != "" {
-			names = append(names, path.Base(a.Path))
+		if stored.CreatedAt.IsZero() {
+			stored.CreatedAt = time.Now().UTC()
 		}
+		toStore = append(toStore, stored)
 	}
-	if standalone {
-		return fmt.Sprintf("[附带 %d 个附件: %s]", len(atts), strings.Join(names, ", "))
-	}
-	return fmt.Sprintf("[附件: %s]", strings.Join(names, ", "))
+	h.appendAndMeta(ctx, sessionID, actorID, modelName, totalTokens, toStore, res)
 }
 
 func (h *Handler) persistProducedMessages(ctx context.Context, sessionID, actorID, modelName string, totalTokens int, res *engine.RunResult) {
@@ -2306,21 +2378,7 @@ func (h *Handler) countTokens(s string) int {
 func (h *Handler) estimateStoredUsage(sysPrompt string, msgs []SessionMessage) datastream.ContextUsage {
 	total := h.countTokens(sysPrompt)
 	for _, m := range msgs {
-		total += h.countTokens(m.Content) + 6
-	}
-	maxTok := h.maxContextTokens()
-	return datastream.ContextUsage{
-		TotalTokens:      total,
-		MaxContextTokens: maxTok,
-		Percent:          roundPct(total, maxTok),
-		Source:           "estimated",
-	}
-}
-
-func (h *Handler) estimateInputUsage(sysPrompt string, msgs []datastream.UIMessage) datastream.ContextUsage {
-	total := h.countTokens(sysPrompt)
-	for _, m := range msgs {
-		total += h.countTokens(m.TextContent()) + 6
+		total += h.countTokens(formatStoredMessageForSummary(m)) + 6
 	}
 	maxTok := h.maxContextTokens()
 	return datastream.ContextUsage{
@@ -2369,7 +2427,13 @@ func roundPct(used, max int) float64 {
 }
 
 func (h *Handler) compactStoredMessages(ctx context.Context, msgs []SessionMessage, actor ActorInfo, sessionID string) ([]SessionMessage, bool, error) {
-	const keepTail = 4
+	return h.compactStoredMessagesWithTail(ctx, msgs, 4, actor, sessionID, "### 上下文已压缩摘要\n\n")
+}
+
+func (h *Handler) compactStoredMessagesWithTail(ctx context.Context, msgs []SessionMessage, keepTail int, actor ActorInfo, sessionID, heading string) ([]SessionMessage, bool, error) {
+	if keepTail < 1 {
+		keepTail = 1
+	}
 	if len(msgs) <= keepTail {
 		return msgs, false, nil
 	}
@@ -2378,20 +2442,24 @@ func (h *Handler) compactStoredMessages(ctx context.Context, msgs []SessionMessa
 	for splitIdx > 1 && strings.EqualFold(msgs[splitIdx].Role, "tool") {
 		splitIdx--
 	}
-	older := msgs[:splitIdx]
-	recent := msgs[splitIdx:]
+	older := cloneSessionMessages(msgs[:splitIdx])
+	recent := cloneSessionMessages(msgs[splitIdx:])
+
+	var redact func(string) string
+	if h.deps.Guardrails != nil {
+		redact = h.deps.Guardrails(actor, sessionID, "compact").Redact
+	}
+	pol := h.mediaPolicy(false)
+	older, _ = ensureAudioTranscripts(ctx, older, h.actorAttachmentResolver(actor.ID), h.actorAudioTranscriber(actor, sessionID), redact, pol.MaxTranscribeAudioBytes)
 
 	var transcript strings.Builder
 	for _, m := range older {
-		transcript.WriteString(fmt.Sprintf("[%s]: %s\n", m.Role, m.Content))
+		transcript.WriteString(fmt.Sprintf("[%s]: %s\n", m.Role, formatStoredMessageForSummary(m)))
 	}
 
 	summary := h.summarizeWithFallback(ctx, transcript.String())
-	if h.deps.Guardrails != nil {
-		g := h.deps.Guardrails(actor, sessionID, "compact")
-		if g.Redact != nil {
-			summary = g.Redact(summary)
-		}
+	if redact != nil {
+		summary = redact(summary)
 	}
 
 	now := time.Now().UTC()
@@ -2399,46 +2467,11 @@ func (h *Handler) compactStoredMessages(ctx context.Context, msgs []SessionMessa
 	out = append(out, SessionMessage{
 		ID:        fmt.Sprintf("compact-%d", now.UnixNano()),
 		Role:      "assistant",
-		Content:   "### 上下文已压缩摘要\n\n" + summary,
+		Content:   heading + summary,
 		CreatedAt: now,
 	})
 	out = append(out, recent...)
 	return out, true, nil
-}
-
-func (h *Handler) compactInputMessages(ctx context.Context, msgs []datastream.UIMessage, redact func(string) string) ([]datastream.UIMessage, int, int, bool) {
-	const keepTail = 4
-	if len(msgs) <= keepTail {
-		return msgs, 0, 0, false
-	}
-	beforeTok := h.estimateInputUsage("", msgs).TotalTokens
-
-	splitIdx := len(msgs) - keepTail
-	for splitIdx > 1 && strings.EqualFold(msgs[splitIdx].Role, "tool") {
-		splitIdx--
-	}
-	older := msgs[:splitIdx]
-	recent := msgs[splitIdx:]
-
-	var transcript strings.Builder
-	for _, m := range older {
-		transcript.WriteString(fmt.Sprintf("[%s]: %s\n", m.Role, m.TextContent()))
-	}
-	summary := h.summarizeWithFallback(ctx, transcript.String())
-	if redact != nil {
-		summary = redact(summary)
-	}
-
-	text := "### 上下文已自动压缩摘要\n\n" + summary
-	out := make([]datastream.UIMessage, 0, len(recent)+1)
-	out = append(out, datastream.UIMessage{
-		ID:    fmt.Sprintf("autocompact-%d", time.Now().UnixNano()),
-		Role:  "assistant",
-		Parts: []datastream.UIMessagePart{{Type: "text", Text: text}},
-	})
-	out = append(out, recent...)
-	afterTok := h.estimateInputUsage("", out).TotalTokens
-	return out, beforeTok, afterTok, true
 }
 
 const maxSummarizeTranscriptRunes = 48000
@@ -2606,4 +2639,687 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+const (
+	defaultMaxContextImages        = 3
+	defaultMaxInlineImageBytes     = int64(4 << 20)
+	defaultMaxContextAudio               = 2
+	defaultMaxInlineAudioBytes           = int64(8 << 20)
+	defaultMaxTranscribeAudioBytes       = int64(20 << 20)
+	defaultMaxTranscriptionsPerTurn      = 4
+	defaultMaxTranscriptionsPerCompaction = 8
+
+	triggerSubmitMessage     = "submit-message"
+	triggerRegenerateMessage = "regenerate-message"
+)
+
+// SessionAttachment mirrors agentkit.StoredAttachment with an optional API playback URL.
+type SessionAttachment struct {
+	ID         string `json:"id,omitempty"`
+	Path       string `json:"path"`
+	Name       string `json:"name,omitempty"`
+	MediaType  string `json:"mediaType,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	SizeBytes  int64  `json:"sizeBytes,omitempty"`
+	DurationMs int64  `json:"durationMs,omitempty"`
+	Transcript string `json:"transcript,omitempty"`
+	URL        string `json:"url,omitempty"`
+}
+
+// MediaPolicy controls multimodal context window sizing and inline byte limits.
+type MediaPolicy struct {
+	SupportsVision          bool
+	SupportsAudio           bool
+	MaxContextImages        int
+	MaxInlineImageBytes     int64
+	MaxContextAudio         int
+	MaxInlineAudioBytes     int64
+	MaxTranscribeAudioBytes int64
+}
+
+// Normalize fills zero or negative budgets with safe defaults.
+func (p MediaPolicy) Normalize() MediaPolicy {
+	if p.MaxContextImages <= 0 {
+		p.MaxContextImages = defaultMaxContextImages
+	}
+	if p.MaxInlineImageBytes <= 0 {
+		p.MaxInlineImageBytes = defaultMaxInlineImageBytes
+	}
+	if p.MaxContextAudio <= 0 {
+		p.MaxContextAudio = defaultMaxContextAudio
+	}
+	if p.MaxInlineAudioBytes <= 0 {
+		p.MaxInlineAudioBytes = defaultMaxInlineAudioBytes
+	}
+	if p.MaxTranscribeAudioBytes <= 0 {
+		p.MaxTranscribeAudioBytes = defaultMaxTranscribeAudioBytes
+	}
+	return p
+}
+
+// AttachmentResolver resolves a stored relative path into a verified local filesystem path and metadata.
+type AttachmentResolver func(relPath string) (absPath string, info builtin.UploadedFile, err error)
+
+// AudioTranscribeFunc transcribes bounded audio bytes into plain text.
+type AudioTranscribeFunc func(ctx context.Context, att SessionAttachment, data []byte) (string, error)
+
+func (h *Handler) mediaPolicy(supportsVision bool) MediaPolicy {
+	var pol MediaPolicy
+	if h.deps.GetMediaPolicy != nil {
+		pol = h.deps.GetMediaPolicy()
+	}
+	if supportsVision {
+		pol.SupportsVision = true
+	}
+	if !pol.SupportsAudio {
+		if eng := h.currentEngine(); eng != nil && eng.SupportsAudio() {
+			pol.SupportsAudio = true
+		}
+	}
+	return pol.Normalize()
+}
+
+func parseStrictChatTurn(input datastream.ChatRequest) (datastream.UIMessage, bool, error) {
+	trigger := strings.TrimSpace(input.Trigger)
+	switch trigger {
+	case triggerRegenerateMessage:
+		if strings.TrimSpace(input.ID) == "" {
+			return datastream.UIMessage{}, false, errors.New("session id is required for regenerate-message")
+		}
+		if input.Message != nil || len(input.Messages) > 0 || len(input.Attachments) > 0 {
+			return datastream.UIMessage{}, false, errors.New("regenerate-message does not accept client messages or attachments")
+		}
+		return datastream.UIMessage{}, true, nil
+	case "", triggerSubmitMessage:
+	default:
+		return datastream.UIMessage{}, false, fmt.Errorf("unsupported trigger %q", trigger)
+	}
+
+	if input.Message != nil && len(input.Messages) > 0 {
+		return datastream.UIMessage{}, false, errors.New("specify either message or messages, not both")
+	}
+
+	var msg datastream.UIMessage
+	switch {
+	case input.Message != nil:
+		msg = *input.Message
+	case len(input.Messages) == 1:
+		msg = input.Messages[0]
+	case len(input.Messages) > 1:
+		return datastream.UIMessage{}, false, errors.New("conversation history is server-managed; send only the latest user message")
+	default:
+		return datastream.UIMessage{}, false, errors.New("a single user message is required")
+	}
+
+	if !strings.EqualFold(strings.TrimSpace(msg.Role), "user") {
+		return datastream.UIMessage{}, false, errors.New("only a single message with role \"user\" is accepted")
+	}
+	if strings.TrimSpace(msg.TextContent()) == "" && len(msg.FileParts()) == 0 && len(input.Attachments) == 0 {
+		return datastream.UIMessage{}, false, errors.New("user message content or attachment is required")
+	}
+	msg.Role = "user"
+	if strings.TrimSpace(msg.ID) == "" {
+		msg.ID = "u-" + nextServerRunID()
+	}
+	return msg, false, nil
+}
+
+func cloneSessionMessage(msg SessionMessage) SessionMessage {
+	if len(msg.Attachments) > 0 {
+		msg.Attachments = append([]SessionAttachment(nil), msg.Attachments...)
+	}
+	return msg
+}
+
+func cloneSessionMessages(msgs []SessionMessage) []SessionMessage {
+	if len(msgs) == 0 {
+		return nil
+	}
+	out := make([]SessionMessage, len(msgs))
+	for i, m := range msgs {
+		out[i] = cloneSessionMessage(m)
+	}
+	return out
+}
+
+func populateSessionAttachmentURLs(msgs []SessionMessage) {
+	for i := range msgs {
+		for j := range msgs[i].Attachments {
+			att := &msgs[i].Attachments[j]
+			if strings.TrimSpace(att.Name) == "" && strings.TrimSpace(att.Path) != "" {
+				att.Name = path.Base(att.Path)
+			}
+			if strings.TrimSpace(att.Kind) == "" {
+				att.Kind = attachmentKindOf(*att)
+			}
+			if strings.TrimSpace(att.URL) == "" && strings.TrimSpace(att.Path) != "" {
+				att.URL = datastream.FormatAttachmentURL(att.Path)
+			}
+		}
+	}
+}
+
+// WorkspaceAttachmentsToSession converts workspace attachments to lightweight persisted references.
+func WorkspaceAttachmentsToSession(in []datastream.WorkspaceAttachment) []SessionAttachment {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]SessionAttachment, len(in))
+	for i, a := range in {
+		kind := strings.TrimSpace(a.Kind)
+		if kind == "" {
+			kind = builtin.ClassifyMediaKind(a.MediaType, a.IsImage)
+		}
+		out[i] = SessionAttachment{
+			ID:         a.ID,
+			Path:       a.Path,
+			Name:       a.Name,
+			MediaType:  a.MediaType,
+			Kind:       kind,
+			SizeBytes:  a.SizeBytes,
+			DurationMs: a.DurationMs,
+			Transcript: a.Transcript,
+		}
+	}
+	return out
+}
+
+func workspaceAttachmentsToSession(in []datastream.WorkspaceAttachment) []SessionAttachment {
+	return WorkspaceAttachmentsToSession(in)
+}
+
+// SessionAttachmentsToWorkspace adapts persisted session attachments for turn-context rendering.
+func SessionAttachmentsToWorkspace(in []SessionAttachment) []datastream.WorkspaceAttachment {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]datastream.WorkspaceAttachment, len(in))
+	for i, a := range in {
+		kind := attachmentKindOf(a)
+		url := strings.TrimSpace(a.URL)
+		if url == "" && strings.TrimSpace(a.Path) != "" {
+			url = datastream.FormatAttachmentURL(a.Path)
+		}
+		out[i] = datastream.WorkspaceAttachment{
+			ID:         a.ID,
+			Name:       attachmentDisplayName(a),
+			Path:       a.Path,
+			MediaType:  a.MediaType,
+			Kind:       kind,
+			SizeBytes:  a.SizeBytes,
+			DurationMs: a.DurationMs,
+			Transcript: a.Transcript,
+			IsImage:    kind == builtin.AttachmentKindImage,
+			URL:        url,
+		}
+	}
+	return out
+}
+
+func sessionAttachmentsToWorkspace(in []SessionAttachment) []datastream.WorkspaceAttachment {
+	return SessionAttachmentsToWorkspace(in)
+}
+
+func attachmentDisplayName(att SessionAttachment) string {
+	if name := strings.TrimSpace(att.Name); name != "" {
+		return name
+	}
+	if p := strings.TrimSpace(att.Path); p != "" {
+		base := path.Base(strings.ReplaceAll(p, "\\", "/"))
+		if base != "." && base != "/" && base != "" {
+			return base
+		}
+	}
+	return "attachment"
+}
+
+func attachmentKindOf(att SessionAttachment) string {
+	switch strings.ToLower(strings.TrimSpace(att.Kind)) {
+	case builtin.AttachmentKindImage:
+		return builtin.AttachmentKindImage
+	case builtin.AttachmentKindAudio:
+		return builtin.AttachmentKindAudio
+	case builtin.AttachmentKindFile:
+		return builtin.AttachmentKindFile
+	default:
+		mt := strings.ToLower(strings.TrimSpace(att.MediaType))
+		return builtin.ClassifyMediaKind(mt, strings.HasPrefix(mt, "image/"))
+	}
+}
+
+func isAttachmentDeletedErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, builtin.ErrUploadNotFound)
+}
+
+func formatStoredMessageForSummary(m SessionMessage) string {
+	var parts []string
+	if text := strings.TrimSpace(m.Content); text != "" {
+		parts = append(parts, text)
+	}
+	for _, att := range m.Attachments {
+		name := attachmentDisplayName(att)
+		switch attachmentKindOf(att) {
+		case builtin.AttachmentKindImage:
+			parts = append(parts, fmt.Sprintf("[图片附件: %s]", name))
+		case builtin.AttachmentKindAudio:
+			if tr := strings.TrimSpace(att.Transcript); tr != "" {
+				parts = append(parts, fmt.Sprintf("[音频附件: %s | 转写: %s]", name, tr))
+			} else {
+				parts = append(parts, fmt.Sprintf("[音频附件: %s]", name))
+			}
+		default:
+			parts = append(parts, fmt.Sprintf("[附件: %s]", name))
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func transcribeAttachmentCached(
+	ctx context.Context,
+	att SessionAttachment,
+	resolver AttachmentResolver,
+	transcribe AudioTranscribeFunc,
+	redact func(string) string,
+	maxBytes int64,
+) (transcript string, updated bool, deleted bool, forbidden bool, err error) {
+	if tr := strings.TrimSpace(att.Transcript); tr != "" {
+		return tr, false, false, false, nil
+	}
+	if resolver == nil || strings.TrimSpace(att.Path) == "" {
+		return "", false, false, false, nil
+	}
+	absPath, info, rerr := resolver(att.Path)
+	if rerr != nil {
+		return "", false, isAttachmentDeletedErr(rerr), errors.Is(rerr, builtin.ErrUploadForbidden), rerr
+	}
+	if transcribe == nil {
+		return "", false, false, false, nil
+	}
+	data, readErr := builtin.ReadFileBytesBounded(absPath, maxBytes)
+	if readErr != nil {
+		return "", false, isAttachmentDeletedErr(readErr), false, readErr
+	}
+	reqAtt := att
+	if strings.TrimSpace(reqAtt.Name) == "" {
+		reqAtt.Name = info.Name
+	}
+	if strings.TrimSpace(reqAtt.MediaType) == "" {
+		reqAtt.MediaType = info.MediaType
+	}
+	if strings.TrimSpace(reqAtt.Kind) == "" {
+		reqAtt.Kind = info.Kind
+	}
+	if reqAtt.SizeBytes == 0 {
+		reqAtt.SizeBytes = info.SizeBytes
+	}
+	rawText, terr := transcribe(ctx, reqAtt, data)
+	if terr != nil {
+		return "", false, false, false, terr
+	}
+	text := strings.TrimSpace(rawText)
+	if text == "" {
+		return "", false, false, false, nil
+	}
+	if redact != nil {
+		text = strings.TrimSpace(redact(text))
+	}
+	return text, text != "", false, false, nil
+}
+
+func ensureAudioTranscripts(
+	ctx context.Context,
+	msgs []SessionMessage,
+	resolver AttachmentResolver,
+	transcribe AudioTranscribeFunc,
+	redact func(string) string,
+	maxBytes int64,
+) ([]SessionMessage, map[int]struct{}) {
+	out := cloneSessionMessages(msgs)
+	dirty := make(map[int]struct{})
+	if transcribe == nil || resolver == nil {
+		return out, dirty
+	}
+	attempts := 0
+	countedTranscribe := func(ctx context.Context, att SessionAttachment, data []byte) (string, error) {
+		attempts++
+		return transcribe(ctx, att, data)
+	}
+	for i := range out {
+		if !strings.EqualFold(strings.TrimSpace(out[i].Role), "user") {
+			continue
+		}
+		for j := range out[i].Attachments {
+			att := out[i].Attachments[j]
+			if attachmentKindOf(att) != builtin.AttachmentKindAudio || strings.TrimSpace(att.Transcript) != "" {
+				continue
+			}
+			if attempts >= defaultMaxTranscriptionsPerCompaction {
+				return out, dirty
+			}
+			tr, changed, _, _, err := transcribeAttachmentCached(ctx, att, resolver, countedTranscribe, redact, maxBytes)
+			if err == nil && changed && tr != "" {
+				out[i].Attachments[j].Transcript = tr
+				dirty[i] = struct{}{}
+			}
+		}
+	}
+	return out, dirty
+}
+
+// MaterializeSessionMessages transforms server-managed session messages into model input messages.
+// It scans backward from the newest turn to fill image and audio sliding-window budgets, preferring
+// native audio pass-through when enabled and falling back to cached or freshly computed transcripts.
+func MaterializeSessionMessages(
+	ctx context.Context,
+	msgs []SessionMessage,
+	latestInlineParts []datastream.UIMessagePart,
+	policy MediaPolicy,
+	resolver AttachmentResolver,
+	transcribe AudioTranscribeFunc,
+	redact func(string) string,
+) ([]datastream.UIMessage, []SessionMessage, map[int]struct{}) {
+	policy = policy.Normalize()
+	updated := cloneSessionMessages(msgs)
+	dirty := make(map[int]struct{})
+
+	remainingImages := 0
+	if policy.SupportsVision {
+		remainingImages = policy.MaxContextImages
+	}
+	remainingAudio := 0
+	if policy.SupportsAudio {
+		remainingAudio = policy.MaxContextAudio
+	}
+	transcribeAttempts := 0
+	var countedTranscribe AudioTranscribeFunc
+	if transcribe != nil {
+		countedTranscribe = func(ctx context.Context, att SessionAttachment, data []byte) (string, error) {
+			transcribeAttempts++
+			return transcribe(ctx, att, data)
+		}
+	}
+
+	var reversedOut []datastream.UIMessage
+	lastIdx := len(updated) - 1
+	for i := lastIdx; i >= 0; i-- {
+		m := updated[i]
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "assistant" {
+			if m.Content == "" {
+				continue
+			}
+			raw, _ := json.Marshal(m.Content)
+			reversedOut = append(reversedOut, datastream.UIMessage{
+				ID:      m.ID,
+				Role:    "assistant",
+				Content: raw,
+			})
+			continue
+		}
+		if role != "user" {
+			continue
+		}
+
+		var revMedia []datastream.UIMessagePart
+		var revNotes []string
+
+		if i == lastIdx && len(latestInlineParts) > 0 {
+			for j := len(latestInlineParts) - 1; j >= 0; j-- {
+				p := latestInlineParts[j]
+				mt := strings.ToLower(strings.TrimSpace(p.MediaType))
+				name := strings.TrimSpace(p.Filename)
+				if name == "" {
+					name = "inline-attachment"
+				}
+				switch {
+				case strings.HasPrefix(mt, "image/"):
+					if remainingImages > 0 {
+						revMedia = append(revMedia, p)
+						remainingImages--
+					} else if !policy.SupportsVision {
+						revNotes = append(revNotes, fmt.Sprintf("[图片附件: %s（当前模型未启用视觉多模态）]", name))
+					} else {
+						revNotes = append(revNotes, fmt.Sprintf("[图片附件: %s（已超出多模态上下文窗口）]", name))
+					}
+				case strings.HasPrefix(mt, "audio/"):
+					if remainingAudio > 0 && engine.IsNativeOpenAIAudioMIME(mt) {
+						revMedia = append(revMedia, p)
+						remainingAudio--
+					} else if !policy.SupportsAudio {
+						revNotes = append(revNotes, fmt.Sprintf("[音频附件: %s（当前模型未启用原生音频直传）]", name))
+					} else if !engine.IsNativeOpenAIAudioMIME(mt) {
+						revNotes = append(revNotes, fmt.Sprintf("[音频附件: %s（格式 %s 暂不支持原生音频直传）]", name, mt))
+					} else {
+						revNotes = append(revNotes, fmt.Sprintf("[音频附件: %s（已超出音频上下文窗口）]", name))
+					}
+				}
+			}
+		}
+
+		for j := len(m.Attachments) - 1; j >= 0; j-- {
+			att := m.Attachments[j]
+			name := attachmentDisplayName(att)
+			kind := attachmentKindOf(att)
+			relPath := strings.TrimSpace(att.Path)
+
+			switch kind {
+			case builtin.AttachmentKindImage:
+				if resolver != nil && relPath != "" {
+					absPath, info, rerr := resolver(relPath)
+					if rerr != nil {
+						revNotes = append(revNotes, formatMissingAttachmentNote(name, "", rerr))
+						continue
+					}
+					if remainingImages > 0 {
+						mt := strings.TrimSpace(info.MediaType)
+						if mt == "" {
+							mt = att.MediaType
+						}
+						dataURL, encErr := builtin.EncodeDataURL(absPath, mt, policy.MaxInlineImageBytes)
+						if encErr == nil {
+							revMedia = append(revMedia, datastream.UIMessagePart{
+								Type:      "file",
+								MediaType: mt,
+								Filename:  name,
+								URL:       dataURL,
+							})
+							remainingImages--
+							continue
+						}
+						if isAttachmentDeletedErr(encErr) {
+							revNotes = append(revNotes, fmt.Sprintf("[附件已删除: %s]", name))
+						} else {
+							revNotes = append(revNotes, fmt.Sprintf("[图片附件: %s（超出内联大小限制，路径: %s）]", name, relPath))
+						}
+						continue
+					}
+				}
+				if !policy.SupportsVision {
+					revNotes = append(revNotes, fmt.Sprintf("[图片附件: %s（当前模型未启用视觉多模态，路径: %s）]", name, relPath))
+				} else {
+					revNotes = append(revNotes, fmt.Sprintf("[历史图片附件: %s（已超出多模态上下文窗口，路径: %s）]", name, relPath))
+				}
+
+			case builtin.AttachmentKindAudio:
+				cachedTr := strings.TrimSpace(att.Transcript)
+				effectiveMT := strings.TrimSpace(att.MediaType)
+				var absPath string
+				var info builtin.UploadedFile
+				var resolveErr error
+				resolved := false
+				if resolver != nil && relPath != "" {
+					absPath, info, resolveErr = resolver(relPath)
+					resolved = true
+					if resolveErr == nil && strings.TrimSpace(info.MediaType) != "" {
+						effectiveMT = strings.TrimSpace(info.MediaType)
+					}
+				}
+				if resolved && resolveErr != nil {
+					revNotes = append(revNotes, formatMissingAttachmentNote(name, cachedTr, resolveErr))
+					continue
+				}
+				if resolved && remainingAudio > 0 && engine.IsNativeOpenAIAudioMIME(effectiveMT) {
+					dataURL, encErr := builtin.EncodeDataURL(absPath, effectiveMT, policy.MaxInlineAudioBytes)
+					if encErr == nil {
+						revMedia = append(revMedia, datastream.UIMessagePart{
+							Type:      "file",
+							MediaType: effectiveMT,
+							Filename:  name,
+							URL:       dataURL,
+						})
+						remainingAudio--
+						continue
+					}
+					if isAttachmentDeletedErr(encErr) {
+						revNotes = append(revNotes, formatMissingAttachmentNote(name, cachedTr, encErr))
+						continue
+					}
+				}
+				if cachedTr != "" {
+					revNotes = append(revNotes, fmt.Sprintf("[音频附件转写 (%s): %s]", name, cachedTr))
+					continue
+				}
+				asrFn := countedTranscribe
+				asrCapped := false
+				if asrFn != nil && transcribeAttempts >= defaultMaxTranscriptionsPerTurn {
+					asrFn = nil
+					asrCapped = true
+				}
+				tr, changed, deleted, forbidden, _ := transcribeAttachmentCached(ctx, att, resolver, asrFn, redact, policy.MaxTranscribeAudioBytes)
+				if tr != "" {
+					if changed {
+						updated[i].Attachments[j].Transcript = tr
+						dirty[i] = struct{}{}
+					}
+					revNotes = append(revNotes, fmt.Sprintf("[音频附件转写 (%s): %s]", name, tr))
+					continue
+				}
+				if deleted {
+					revNotes = append(revNotes, fmt.Sprintf("[附件已删除: %s]", name))
+					continue
+				}
+				if forbidden {
+					revNotes = append(revNotes, fmt.Sprintf("[附件不可访问: %s]", name))
+					continue
+				}
+				switch {
+				case asrCapped:
+					revNotes = append(revNotes, fmt.Sprintf("[音频附件: %s（已超出单轮自动转写上限，路径: %s）]", name, relPath))
+				case !policy.SupportsAudio:
+					revNotes = append(revNotes, fmt.Sprintf("[音频附件: %s（当前模型未启用原生音频直传，且未生成转写，路径: %s）]", name, relPath))
+				case remainingAudio == 0:
+					revNotes = append(revNotes, fmt.Sprintf("[历史音频附件: %s（已超出音频上下文窗口，且未生成转写，路径: %s）]", name, relPath))
+				case !engine.IsNativeOpenAIAudioMIME(effectiveMT):
+					revNotes = append(revNotes, fmt.Sprintf("[音频附件: %s（格式 %s 暂不支持原生音频直传，且未生成转写，路径: %s）]", name, effectiveMT, relPath))
+				default:
+					revNotes = append(revNotes, fmt.Sprintf("[音频附件: %s（超出内联大小限制或读取失败，且未生成转写，路径: %s）]", name, relPath))
+				}
+
+			default:
+				if resolver != nil && relPath != "" {
+					if _, _, rerr := resolver(relPath); rerr != nil {
+						revNotes = append(revNotes, formatMissingAttachmentNote(name, "", rerr))
+						continue
+					}
+				}
+				if i < lastIdx {
+					revNotes = append(revNotes, fmt.Sprintf("[历史附件: %s（路径: %s）]", name, relPath))
+				}
+			}
+		}
+
+		reverseSlice(revMedia)
+		reverseSlice(revNotes)
+
+		text := m.Content
+		if len(revNotes) > 0 {
+			joined := strings.Join(revNotes, "\n")
+			if strings.TrimSpace(text) == "" {
+				text = joined
+			} else {
+				text += "\n\n" + joined
+			}
+		}
+		if len(revMedia) > 0 {
+			parts := make([]datastream.UIMessagePart, 0, len(revMedia)+1)
+			if text != "" {
+				parts = append(parts, datastream.UIMessagePart{Type: "text", Text: text})
+			}
+			parts = append(parts, revMedia...)
+			reversedOut = append(reversedOut, datastream.UIMessage{
+				ID:    m.ID,
+				Role:  "user",
+				Parts: parts,
+			})
+		} else {
+			raw, _ := json.Marshal(text)
+			reversedOut = append(reversedOut, datastream.UIMessage{
+				ID:      m.ID,
+				Role:    "user",
+				Content: raw,
+			})
+		}
+	}
+
+	reverseSlice(reversedOut)
+	return reversedOut, updated, dirty
+}
+
+func formatMissingAttachmentNote(name, cachedTranscript string, err error) string {
+	prefix := "附件不可用"
+	switch {
+	case isAttachmentDeletedErr(err):
+		prefix = "附件已删除"
+	case errors.Is(err, builtin.ErrUploadForbidden):
+		prefix = "附件不可访问"
+	}
+	if cachedTranscript != "" {
+		return fmt.Sprintf("[%s: %s | 缓存转写: %s]", prefix, name, cachedTranscript)
+	}
+	return fmt.Sprintf("[%s: %s]", prefix, name)
+}
+
+func reverseSlice[T any](s []T) {
+	for i, j := 0, len(s)-1; i < j; i, j = i+1, j-1 {
+		s[i], s[j] = s[j], s[i]
+	}
+}
+
+func formatInlineOnlyPlaceholder(parts []datastream.UIMessagePart) string {
+	names := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if n := strings.TrimSpace(p.Filename); n != "" {
+			names = append(names, n)
+			continue
+		}
+		mt := strings.ToLower(strings.TrimSpace(p.MediaType))
+		switch {
+		case strings.HasPrefix(mt, "image/"):
+			names = append(names, "image")
+		case strings.HasPrefix(mt, "audio/"):
+			names = append(names, "audio")
+		default:
+			names = append(names, "attachment")
+		}
+	}
+	return fmt.Sprintf("[内联附件（未持久化文件）: %s]", strings.Join(names, ", "))
+}
+
+func (h *Handler) actorAttachmentResolver(actorID string) AttachmentResolver {
+	if h.deps.Uploads == nil {
+		return nil
+	}
+	return func(relPath string) (string, builtin.UploadedFile, error) {
+		return h.deps.Uploads.ResolveActorFile(actorID, relPath)
+	}
+}
+
+func (h *Handler) actorAudioTranscriber(actor ActorInfo, sessionID string) AudioTranscribeFunc {
+	if h.deps.TranscribeAudio == nil {
+		return nil
+	}
+	return func(ctx context.Context, att SessionAttachment, data []byte) (string, error) {
+		return h.deps.TranscribeAudio(ctx, actor, sessionID, att, data)
+	}
 }

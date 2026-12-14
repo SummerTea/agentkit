@@ -86,6 +86,12 @@ func ParseAttachmentURL(rawURL string) (string, bool) {
 // FormatTurnContext builds the per-turn system time and workspace attachment context block
 // appended transiently to the submitted user message.
 func FormatTurnContext(now time.Time, turnAttachments, sessionAttachments []WorkspaceAttachment, supportsVision bool) string {
+	return FormatTurnContextWithCapabilities(now, turnAttachments, sessionAttachments, supportsVision, false)
+}
+
+// FormatTurnContextWithCapabilities builds the per-turn system time and workspace attachment
+// context block taking both vision and native audio model capabilities into account.
+func FormatTurnContextWithCapabilities(now time.Time, turnAttachments, sessionAttachments []WorkspaceAttachment, supportsVision, supportsAudio bool) string {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -104,7 +110,7 @@ func FormatTurnContext(now time.Time, turnAttachments, sessionAttachments []Work
 			}
 			turnSeen[att.Path] = struct{}{}
 			sb.WriteByte('\n')
-			sb.WriteString(formatAttachmentLine(att, true, supportsVision))
+			sb.WriteString(formatAttachmentLine(att, true, supportsVision, supportsAudio))
 		}
 	}
 
@@ -130,14 +136,14 @@ func FormatTurnContext(now time.Time, turnAttachments, sessionAttachments []Work
 		sb.WriteString("\n\n[Workspace Attachments (Earlier in Session)]")
 		for _, att := range earlier {
 			sb.WriteByte('\n')
-			sb.WriteString(formatAttachmentLine(att, false, supportsVision))
+			sb.WriteString(formatAttachmentLine(att, false, supportsVision, supportsAudio))
 		}
 	}
 
 	return sb.String()
 }
 
-func formatAttachmentLine(att WorkspaceAttachment, isThisTurn, supportsVision bool) string {
+func formatAttachmentLine(att WorkspaceAttachment, isThisTurn, supportsVision, supportsAudio bool) string {
 	name := att.Name
 	if name == "" {
 		name = path.Base(att.Path)
@@ -147,13 +153,26 @@ func formatAttachmentLine(att WorkspaceAttachment, isThisTurn, supportsVision bo
 		mt = "application/octet-stream"
 	}
 	line := fmt.Sprintf("- %s -> workspace path: `%s` (%s, %s)", name, att.Path, mt, formatHumanBytes(att.SizeBytes))
-	if att.IsImage {
+	kind := strings.ToLower(strings.TrimSpace(att.Kind))
+	isAudio := kind == "audio" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(mt)), "audio/")
+	switch {
+	case att.IsImage || kind == "image":
 		if isThisTurn && supportsVision {
 			line += "; image attached in vision input & saved in workspace"
 		} else if isThisTurn {
 			line += "; image saved in workspace — vision disabled, use read_image if available"
 		} else {
 			line += "; image saved in workspace — use read_image if needed"
+		}
+	case isAudio:
+		if isThisTurn && supportsAudio {
+			line += "; audio attached when native format is supported & saved in workspace"
+		} else if strings.TrimSpace(att.Transcript) != "" {
+			line += "; audio saved in workspace (transcript included in conversation)"
+		} else if isThisTurn {
+			line += "; audio saved in workspace — native audio input disabled"
+		} else {
+			line += "; audio saved in workspace"
 		}
 	}
 	return line

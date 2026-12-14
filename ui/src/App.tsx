@@ -99,6 +99,8 @@ const DEFAULT_CONFIG: UIConfig = {
 
 const ACTIVE_SESSION_STORAGE_KEY = "agentkit:activeSessionId";
 const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+const MAX_INLINE_AUDIO_BYTES = 8 * 1024 * 1024;
+const INLINE_AUDIO_MIME_TYPES = new Set(["audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp3"]);
 const AuthTokenContext = createContext<string | null>(null);
 
 interface PendingAttachment {
@@ -198,19 +200,21 @@ const MarkdownTextPart: TextMessagePartComponent = ({ text }) => {
   return <Markdown content={text} />;
 };
 
-const UserImagePart: ImageMessagePartComponent = ({ image, filename }) => {
+function useAuthMediaSrc(src?: string): { displaySrc: string | null; failed: boolean } {
   const authToken = useContext(AuthTokenContext);
   const [blobSrc, setBlobSrc] = useState<string | null>(null);
-  const needsAuthFetch = Boolean(image && isUploadApiURL(image) && authToken);
+  const [failed, setFailed] = useState(false);
+  const needsAuthFetch = Boolean(src && isUploadApiURL(src) && authToken);
 
   useEffect(() => {
-    if (!needsAuthFetch || !image || !authToken) {
+    setFailed(false);
+    if (!needsAuthFetch || !src || !authToken) {
       setBlobSrc(null);
       return;
     }
     let active = true;
     let objectUrl: string | null = null;
-    fetch(image, {
+    fetch(src, {
       credentials: "same-origin",
       headers: { Authorization: `Bearer ${authToken}` },
     })
@@ -221,19 +225,41 @@ const UserImagePart: ImageMessagePartComponent = ({ image, filename }) => {
         setBlobSrc(objectUrl);
       })
       .catch(() => {
-        if (active) setBlobSrc(null);
+        if (active) {
+          setBlobSrc(null);
+          setFailed(true);
+        }
       });
     return () => {
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [authToken, image, needsAuthFetch]);
+  }, [authToken, needsAuthFetch, src]);
+
+  return { displaySrc: needsAuthFetch ? blobSrc : (src ?? null), failed };
+}
+
+const UserImagePart: ImageMessagePartComponent = ({ image, filename }) => {
+  const { displaySrc, failed } = useAuthMediaSrc(image);
+  const [imgErr, setImgErr] = useState(false);
+
+  useEffect(() => {
+    setImgErr(false);
+  }, [image, displaySrc]);
 
   const openZoom = useCallback((src: string, cap?: string) => {
     window.dispatchEvent(new CustomEvent("ak:zoom-image", { detail: { src, caption: cap } }));
   }, []);
 
-  const displaySrc = needsAuthFetch ? blobSrc : image;
+  const label = filename || (image ? decodeWorkspaceUploadPath(image)?.split("/").pop() : undefined) || "图片附件";
+  if (failed || imgErr) {
+    return (
+      <span className="ak-file-pill ak-user-audio-missing" title={label}>
+        <FileIcon size={12} />
+        <span>{label}（不可显示或已删除）</span>
+      </span>
+    );
+  }
   if (!displaySrc) return null;
   return (
     <button
@@ -241,10 +267,56 @@ const UserImagePart: ImageMessagePartComponent = ({ image, filename }) => {
       className="ak-user-img-btn"
       onClick={() => openZoom(displaySrc, filename || "附件图片")}
     >
-      <img src={displaySrc} alt={filename || "attachment"} className="ak-user-img-thumb" />
+      <img
+        src={displaySrc}
+        alt={filename || "attachment"}
+        className="ak-user-img-thumb"
+        onError={() => setImgErr(true)}
+      />
     </button>
   );
 };
+
+function UserAudioPart({ src, filename }: { src: string; filename?: string }) {
+  const { displaySrc, failed } = useAuthMediaSrc(src);
+  const [mediaErr, setMediaErr] = useState(false);
+
+  useEffect(() => {
+    setMediaErr(false);
+  }, [src, displaySrc]);
+
+  const label = filename || decodeWorkspaceUploadPath(src)?.split("/").pop() || "音频附件";
+  if (failed || mediaErr) {
+    return (
+      <span className="ak-file-pill ak-user-audio-missing" title={label}>
+        <FileIcon size={12} />
+        <span>{label}（不可播放或已删除）</span>
+      </span>
+    );
+  }
+  if (!displaySrc) {
+    return (
+      <span className="ak-file-pill" title={label}>
+        <FileIcon size={12} />
+        <span>加载音频：{label}</span>
+      </span>
+    );
+  }
+  return (
+    <div className="ak-user-audio-wrap">
+      <span className="ak-user-audio-name" title={label}>
+        {label}
+      </span>
+      <audio
+        controls
+        preload="metadata"
+        src={displaySrc}
+        className="ak-user-audio"
+        onError={() => setMediaErr(true)}
+      />
+    </div>
+  );
+}
 
 const UserFilePart: FileMessagePartComponent = ({ data, mimeType, filename }) => {
   if (!data) return null;
@@ -255,6 +327,9 @@ const UserFilePart: FileMessagePartComponent = ({ data, mimeType, filename }) =>
       : data;
   if (mimeType?.startsWith("image/")) {
     return <UserImagePart type="image" image={src} filename={filename} status={{ type: "complete" }} />;
+  }
+  if (mimeType?.startsWith("audio/")) {
+    return <UserAudioPart src={src} filename={filename} />;
   }
   const wsPath = decodeWorkspaceUploadPath(src);
   return (
@@ -305,10 +380,12 @@ function AssistantMessage() {
             <CopyIcon size={13} />
             <span>复制</span>
           </ActionBarPrimitive.Copy>
-          <ActionBarPrimitive.Reload className="ak-action-btn" title="重新生成">
-            <RotateCcwIcon size={13} />
-            <span>重试</span>
-          </ActionBarPrimitive.Reload>
+          <MessagePrimitive.If last>
+            <ActionBarPrimitive.Reload className="ak-action-btn" title="重新生成">
+              <RotateCcwIcon size={13} />
+              <span>重试</span>
+            </ActionBarPrimitive.Reload>
+          </MessagePrimitive.If>
         </ActionBarPrimitive.Root>
       </div>
     </MessagePrimitive.Root>
@@ -460,6 +537,30 @@ export function App() {
     }
   }, [handleAuthFailure, tokenRef]);
 
+  const compactedSessionIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (compactedSessionIdRef.current && compactedSessionIdRef.current !== activeSessionId) {
+      compactedSessionIdRef.current = null;
+    }
+  }, [activeSessionId]);
+
+  const syncCompactedSession = useCallback(
+    async (targetSessionId: string) => {
+      if (!targetSessionId || compactedSessionIdRef.current !== targetSessionId) return;
+      compactedSessionIdRef.current = null;
+      try {
+        const detail = await fetchSessionDetail(targetSessionId, tokenRef.current);
+        if (activeSessionIdRef.current !== targetSessionId) return;
+        chatRef.current.setMessages(hydrateToUIMessages(detail.messages));
+        setContextUsage(detail.contextUsage ?? null);
+      } catch {
+        // Ignore transient refresh failure; user can still reload the session from sidebar.
+      }
+    },
+    [tokenRef],
+  );
+
   const transport = useMemo(
     () =>
       new DefaultChatTransport({
@@ -487,6 +588,26 @@ export function App() {
           }
           return extra;
         },
+        prepareSendMessagesRequest: ({ id, messages, body, trigger, messageId }) => {
+          const baseBody: Record<string, unknown> = { ...(body ?? {}), id, trigger };
+          if (trigger === "regenerate-message") {
+            delete baseBody.attachments;
+            delete baseBody.message;
+            delete baseBody.messages;
+            if (messageId) {
+              baseBody.messageId = messageId;
+            }
+            return { body: baseBody };
+          }
+          const latestUser = [...messages].reverse().find((m) => m.role === "user");
+          const latest = latestUser ?? messages[messages.length - 1];
+          return {
+            body: {
+              ...baseBody,
+              messages: latest ? [latest] : [],
+            },
+          };
+        },
       }),
     [contextRef, handleAuthFailure, tokenRef],
   );
@@ -498,6 +619,7 @@ export function App() {
       if (part.type === "data-usage" && part.data && typeof part.data === "object") {
         setContextUsage(part.data as ContextUsage);
       } else if (part.type === "data-compacted" && part.data && typeof part.data === "object") {
+        compactedSessionIdRef.current = activeSessionIdRef.current;
         const d = part.data as { beforeTokens?: number; afterTokens?: number };
         showNotice(
           `已触发自动压缩（>85%）：${formatTokens(d.beforeTokens ?? 0)} → ${formatTokens(d.afterTokens ?? 0)} tokens`,
@@ -517,9 +639,13 @@ export function App() {
       }
     },
     onFinish: () => {
+      void syncCompactedSession(activeSessionIdRef.current);
       void refreshSessions();
     },
     onError: (err) => {
+      if (compactedSessionIdRef.current === activeSessionIdRef.current) {
+        compactedSessionIdRef.current = null;
+      }
       setErrorMessage(err.message || "请求失败");
     },
   });
@@ -552,6 +678,7 @@ export function App() {
           suggestions: Array.isArray(cfg.suggestions) ? cfg.suggestions : [],
           model: cfg.model,
           supportsVision: cfg.supportsVision,
+          supportsAudio: cfg.supportsAudio,
           theme: cfg.theme,
           welcomePage: cfg.welcomePage,
           hasCustomCSS: cfg.hasCustomCSS,
@@ -916,9 +1043,10 @@ export function App() {
         }
       }
       if (filesToSend.length > 0) {
-        const fallbackText = uiConfig.uploads?.enabled
-          ? "请结合附带附件进行分析"
-          : "请结合附带图片进行分析";
+        const fallbackText =
+          uiConfig.uploads?.enabled || uiConfig.supportsAudio
+            ? "请结合附带附件进行分析"
+            : "请结合附带图片进行分析";
         await chat.sendMessage(
           {
             text: text || fallbackText,
@@ -1059,6 +1187,7 @@ export function App() {
               return;
             }
             if (ch.type === "data-compacted" && ch.data && typeof ch.data === "object") {
+              compactedSessionIdRef.current = targetSessionId;
               const d = ch.data as { beforeTokens?: number; afterTokens?: number };
               showNotice(
                 `已触发自动压缩（>85%）：${formatTokens(d.beforeTokens ?? 0)} → ${formatTokens(d.afterTokens ?? 0)} tokens`,
@@ -1238,9 +1367,13 @@ export function App() {
         );
         if (!isStaleRun()) {
           setPendingInterrupt(nextInterrupt);
+          void syncCompactedSession(targetSessionId);
           void refreshSessions();
         }
       } catch (err) {
+        if (compactedSessionIdRef.current === targetSessionId) {
+          compactedSessionIdRef.current = null;
+        }
         if (err instanceof APIError && (err.status === 401 || err.status === 403)) {
           handleAuthFailure(err.status, "resume");
         }
@@ -1257,7 +1390,7 @@ export function App() {
         setResuming(false);
       }
     },
-    [activeSessionId, handleAuthFailure, pendingInterrupt, refreshSessions, resuming, showNotice, tokenRef],
+    [activeSessionId, handleAuthFailure, pendingInterrupt, refreshSessions, resuming, showNotice, syncCompactedSession, tokenRef],
   );
 
   const handleAttachFiles = useCallback(
@@ -1350,12 +1483,20 @@ export function App() {
       }
 
       for (const f of files) {
-        if (!f.type.startsWith("image/")) {
-          showNotice(`仅支持图片附件（已忽略 ${f.name}）`);
+        const mime = (f.type || "").toLowerCase();
+        const isImg = mime.startsWith("image/");
+        const isAud = Boolean(uiConfig.supportsAudio) && INLINE_AUDIO_MIME_TYPES.has(mime);
+        if (!isImg && !isAud) {
+          showNotice(
+            uiConfig.supportsAudio
+              ? `仅支持图片或 WAV/MP3 音频附件（已忽略 ${f.name}）`
+              : `仅支持图片附件（已忽略 ${f.name}）`,
+          );
           continue;
         }
-        if (f.size > MAX_ATTACHMENT_BYTES) {
-          showNotice(`图片 ${f.name} 超过 4MB 上限`);
+        const limit = isAud ? MAX_INLINE_AUDIO_BYTES : MAX_ATTACHMENT_BYTES;
+        if (f.size > limit) {
+          showNotice(`${isAud ? "音频" : "图片"} ${f.name} 超过 ${isAud ? "8MB" : "4MB"} 上限`);
           continue;
         }
         const reader = new FileReader();
@@ -1365,12 +1506,12 @@ export function App() {
           setPendingAttachments((prev) => [
             ...prev.slice(0, 3),
             {
-              localId: newId("img"),
-              name: f.name || "pasted-image.png",
+              localId: newId(isAud ? "aud" : "img"),
+              name: f.name || (isAud ? "audio.wav" : "pasted-image.png"),
               mediaType: f.type,
               sizeBytes: f.size,
-              isImage: true,
-              previewUrl: url,
+              isImage: isImg,
+              previewUrl: isImg ? url : undefined,
               inlineDataUrl: url,
             },
           ]);
@@ -1378,7 +1519,7 @@ export function App() {
         reader.readAsDataURL(f);
       }
     },
-    [activeSessionId, handleAuthFailure, showNotice, tokenRef, uiConfig.uploads],
+    [activeSessionId, handleAuthFailure, showNotice, tokenRef, uiConfig.supportsAudio, uiConfig.uploads],
   );
 
   const handleRemoveAttachment = useCallback(
@@ -1570,7 +1711,9 @@ export function App() {
     ? (uiConfig.uploads?.allowedExtensions?.length
         ? uiConfig.uploads.allowedExtensions.join(",")
         : undefined)
-    : "image/png,image/jpeg,image/gif,image/webp";
+    : uiConfig.supportsAudio
+      ? "image/png,image/jpeg,image/gif,image/webp,audio/wav,audio/x-wav,audio/mpeg,audio/mp3"
+      : "image/png,image/jpeg,image/gif,image/webp";
 
   return (
     <AuthTokenContext.Provider value={token}>

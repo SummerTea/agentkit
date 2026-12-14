@@ -181,6 +181,9 @@ func TestServerUploadRoutesSecurityAndTurnTimeInjection(t *testing.T) {
 		Now:       func() time.Time { return curTime },
 		GetEngine: func() *engine.Engine { return eng },
 		GetTools:  func(context.Context, ActorInfo) []engine.ToolSpec { return nil },
+		GetSession: func(_ context.Context, _ string) (*SessionSummary, bool, error) {
+			return nil, false, nil
+		},
 		ResolveActor: func(_ context.Context, r *http.Request) (ActorInfo, error) {
 			switch r.Header.Get("X-Actor") {
 			case "alice":
@@ -332,6 +335,22 @@ func TestServerUploadRoutesSecurityAndTurnTimeInjection(t *testing.T) {
 	h.ServeHTTP(recChat, reqChat)
 	if recChat.Code != http.StatusOK || len(mockModel.seenUserMsgs) != 1 || !strings.Contains(mockModel.seenUserMsgs[0], "2026-12-08T15:30:00+08:00") {
 		t.Fatalf("expected server Now timestamp injected into chat turn, code=%d seen=%v", recChat.Code, mockModel.seenUserMsgs)
+	}
+
+	// 6. Handler without GetSession fails closed with 501.
+	hNoStore, err := New(Dependencies{
+		UI:           UIConfigPayload{DisableUI: true},
+		GetEngine:    func() *engine.Engine { return eng },
+		ResolveActor: func(_ context.Context, _ *http.Request) (ActorInfo, error) { return ActorInfo{ID: "alice"}, nil },
+		BuildPrompt:  func(_ context.Context, _ ActorInfo, _ map[string]any) (string, error) { return "sys", nil },
+	})
+	if err != nil {
+		t.Fatalf("server.New no-store failed: %v", err)
+	}
+	recNoStore := httptest.NewRecorder()
+	hNoStore.ServeHTTP(recNoStore, httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader(chatBody)))
+	if recNoStore.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 when GetSession is nil, got %d %s", recNoStore.Code, recNoStore.Body.String())
 	}
 }
 

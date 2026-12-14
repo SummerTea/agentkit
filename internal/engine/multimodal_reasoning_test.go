@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -216,12 +217,99 @@ func TestEngineMultimodalVisionAndTextOnlyFallback(t *testing.T) {
 			},
 		},
 	}
-	noVisionSchema := toSchemaMessages(uploadMsg, false)
+	noVisionSchema := toSchemaMessages(uploadMsg, false, false)
 	if strings.Contains(noVisionSchema[0].Content, "当前模型未开启 SupportsVision") {
 		t.Fatalf("expected workspace upload URL to omit redundant vision disabled note, got %q", noVisionSchema[0].Content)
 	}
-	visionSchema := toSchemaMessages(uploadMsg, true)
+	visionSchema := toSchemaMessages(uploadMsg, true, false)
 	if len(visionSchema[0].UserInputMultiContent) != 1 || visionSchema[0].UserInputMultiContent[0].Type != schema.ChatMessagePartTypeText {
 		t.Fatalf("expected relative URL to be skipped from UserInputMultiContent, got %+v", visionSchema[0].UserInputMultiContent)
+	}
+}
+
+func TestAudioPassThroughAndNormalization(t *testing.T) {
+	payload := base64.StdEncoding.EncodeToString([]byte("RIFFmockwave"))
+	wavPart := buildInputAudioPart("audio/x-wav", "data:audio/x-wav;base64,"+payload)
+	if wavPart == nil || wavPart.MIMEType != "audio/wav" {
+		t.Fatalf("expected audio/x-wav to normalize to audio/wav, got %+v", wavPart)
+	}
+	mp3Part := buildInputAudioPart("audio/mpeg", "data:audio/mpeg;base64,"+payload)
+	if mp3Part == nil || mp3Part.MIMEType != "audio/mpeg3" {
+		t.Fatalf("expected audio/mpeg to normalize to audio/mpeg3, got %+v", mp3Part)
+	}
+	if oggPart := buildInputAudioPart("audio/ogg", "data:audio/ogg;base64,"+payload); oggPart != nil {
+		t.Fatalf("expected unsupported audio/ogg to return nil, got %+v", oggPart)
+	}
+	if nonDataImg := buildInputImagePart("image/png", "ftp://invalid/pic.png"); nonDataImg != nil {
+		t.Fatalf("expected non-data image URL to return nil, got %+v", nonDataImg)
+	}
+
+	audioMsg := []datastream.UIMessage{
+		{
+			ID:   "u-aud",
+			Role: "user",
+			Parts: []datastream.UIMessagePart{
+				{Type: "text", Text: "listen"},
+				{Type: "file", MediaType: "audio/mpeg", Filename: "clip.mp3", URL: "data:audio/mpeg;base64," + payload},
+			},
+		},
+	}
+	enabled := toSchemaMessages(audioMsg, false, true)
+	if len(enabled) != 1 || len(enabled[0].UserInputMultiContent) != 2 || enabled[0].UserInputMultiContent[1].Type != schema.ChatMessagePartTypeAudioURL {
+		t.Fatalf("expected audio part when supportsAudio=true, got %+v", enabled)
+	}
+	disabled := toSchemaMessages(audioMsg, false, false)
+	if len(disabled) != 1 || len(disabled[0].UserInputMultiContent) != 0 {
+		t.Fatalf("expected no audio multi-content when supportsAudio=false, got %+v", disabled)
+	}
+}
+
+func TestEmptyMediaTypeDataURLAndStreamAssistantID(t *testing.T) {
+	payload := base64.StdEncoding.EncodeToString([]byte("RIFFmockwave"))
+	msgs := []datastream.UIMessage{
+		{
+			ID:   "u-empty-mt",
+			Role: "user",
+			Parts: []datastream.UIMessagePart{
+				{Type: "image", URL: "data:image/png;base64," + payload},
+				{Type: "file", URL: "data:audio/mpeg;base64," + payload},
+			},
+		},
+	}
+	got := toSchemaMessages(msgs, true, true)
+	if len(got) != 1 || len(got[0].UserInputMultiContent) != 2 {
+		t.Fatalf("expected 2 multi-content parts when MediaType is empty, got %+v", got)
+	}
+	if got[0].UserInputMultiContent[0].Type != schema.ChatMessagePartTypeImageURL {
+		t.Fatalf("expected image part first, got %+v", got[0].UserInputMultiContent[0])
+	}
+	audioPart := got[0].UserInputMultiContent[1]
+	if audioPart.Type != schema.ChatMessagePartTypeAudioURL || audioPart.Audio == nil || audioPart.Audio.MIMEType != "audio/mpeg3" {
+		t.Fatalf("expected audio/mpeg3 part second, got %+v", audioPart)
+	}
+
+	mock := &mockChatModel{
+		turns: [][]*schema.Message{
+			{{Role: schema.Assistant, Content: "synced id"}},
+		},
+	}
+	eng := NewWithModel(mock)
+	var startMsgID string
+	res, err := eng.RunStream(context.Background(), RunRequest{
+		AgentName:    "id-sync",
+		SystemPrompt: "test",
+		ThreadID:     "t-id-sync",
+		Messages:     []datastream.UIMessage{{ID: "u1", Role: "user", Parts: []datastream.UIMessagePart{{Type: "text", Text: "hi"}}}},
+	}, func(ch datastream.Chunk) error {
+		if sc, ok := ch.(datastream.StartChunk); ok {
+			startMsgID = sc.MessageID
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("RunStream failed: %v", err)
+	}
+	if startMsgID == "" || len(res.Produced) == 0 || res.Produced[len(res.Produced)-1].ID != startMsgID {
+		t.Fatalf("expected last produced assistant ID %q, got %+v", startMsgID, res.Produced)
 	}
 }

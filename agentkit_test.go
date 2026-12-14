@@ -1224,12 +1224,10 @@ func TestWorkspaceUploadsContextAndVisionEndToEnd(t *testing.T) {
 		t.Fatalf("expected 400 for traversal chat attachment, got %d %s", recTravChat.Code, recTravChat.Body.String())
 	}
 
-	// 5. Turn 2 without re-attaching receives [Workspace Attachments (Earlier in Session)].
+	// 5. Turn 2 sends only the latest user message and receives [Workspace Attachments (Earlier in Session)].
 	turn2Body, _ := json.Marshal(map[string]any{
 		"id": "sess-up-e2e",
 		"messages": []map[string]any{
-			{"id": "u1", "role": "user", "parts": []map[string]string{{"type": "text", "text": "inspect attached files"}}},
-			{"id": "a1", "role": "assistant", "parts": []map[string]string{{"type": "text", "text": "inspected-ok"}}},
 			{"id": "u2", "role": "user", "parts": []map[string]string{{"type": "text", "text": "summarize findings"}}},
 		},
 	})
@@ -1342,7 +1340,7 @@ func TestPerTurnSystemTimeContextAndPromptStability(t *testing.T) {
 	timeMu.Lock()
 	curTime = curTime.Add(10 * time.Minute)
 	timeMu.Unlock()
-	chat2 := `{"id":"sess-time","messages":[{"id":"u1","role":"user","parts":[{"type":"text","text":"check latency"}]},{"id":"a1","role":"assistant","parts":[{"type":"text","text":"inspected-ok"}]},{"id":"u2","role":"user","parts":[{"type":"text","text":"check again"}]}]}`
+	chat2 := `{"id":"sess-time","messages":[{"id":"u2","role":"user","parts":[{"type":"text","text":"check again"}]}]}`
 	rec2 := httptest.NewRecorder()
 	a.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(chat2)))
 	if rec2.Code != http.StatusOK {
@@ -2124,7 +2122,6 @@ func TestProductUXAllNineScenarios(t *testing.T) {
 	w2b := doJSON(http.MethodPost, "/api/chat", map[string]any{
 		"id": "ux-2", "approvalMode": "auto",
 		"messages": []map[string]any{
-			{"id": "u2", "role": "user", "parts": []map[string]any{{"type": "text", "text": "scenario2_fs_search"}}},
 			{"id": "u2b", "role": "user", "parts": []map[string]any{{"type": "text", "text": "scenario2_extra"}}},
 		},
 	})
@@ -2539,4 +2536,694 @@ func TestSSEWriteErrorClearsResumeCheckpointAndPersists(t *testing.T) {
 			t.Fatalf("expected user and assistant messages persisted after tail write error, got %s", body)
 		}
 	})
+}
+
+func TestServerManagedHistoryAndMultimodalMedia(t *testing.T) {
+	dir := t.TempDir()
+	mem := NewMemoryStore()
+	mock := &inspectingMockModel{}
+
+	var asrCalls atomic.Int32
+	var asrMu sync.Mutex
+	asrByName := map[string]int{}
+	transcriber := AudioTranscriberFunc(func(_ context.Context, in AudioTranscriptionInput) (string, error) {
+		asrCalls.Add(1)
+		asrMu.Lock()
+		asrByName[in.Attachment.Name]++
+		asrMu.Unlock()
+		return "transcript:" + in.Attachment.Name, nil
+	})
+
+	a, err := newWithEngine(Config{
+		Name: "mm-strict",
+		Workspace: WorkspaceConfig{
+			Dir:     dir,
+			Uploads: WorkspaceUploadConfig{Enabled: Bool(true)},
+		},
+		SessionStore:     mem,
+		CheckpointStore:  mem,
+		AuditStore:       mem,
+		AudioTranscriber: transcriber,
+		LLM: LLMConfig{
+			Model:            "omni-test",
+			SupportsVision:   true,
+			SupportsAudio:    true,
+			MaxContextImages: 1,
+			MaxContextAudio:  1,
+		},
+		ActorResolver: func(_ context.Context, _ *http.Request) (Actor, error) {
+			return Actor{ID: "alice", Name: "Alice"}, nil
+		},
+	}, engine.NewWithMediaModels(mock, true, true))
+	if err != nil {
+		t.Fatalf("newWithEngine: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+
+	// /api/config exposes supportsAudio.
+	recCfg := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recCfg, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	if recCfg.Code != http.StatusOK || !strings.Contains(recCfg.Body.String(), `"supportsAudio":true`) {
+		t.Fatalf("expected supportsAudio=true in /api/config, got %d %s", recCfg.Code, recCfg.Body.String())
+	}
+
+	uploadFile := func(sessionID, filename string, data []byte) Attachment {
+		t.Helper()
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("sessionId", sessionID)
+		fw, err := mw.CreateFormFile("files", filename)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		_, _ = fw.Write(data)
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/api/uploads", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rec := httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
+			t.Fatalf("upload %s failed: %d %s", filename, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Attachments []Attachment `json:"attachments"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || len(out.Attachments) != 1 {
+			t.Fatalf("decode upload %s response: err=%v body=%s", filename, err, rec.Body.String())
+		}
+		return out.Attachments[0]
+	}
+
+	postChat := func(body any) *httptest.ResponseRecorder {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		rec := httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader(raw)))
+		return rec
+	}
+
+	countMultiKind := func(msgs []*schema.Message, kind schema.ChatMessagePartType) int {
+		n := 0
+		for _, m := range msgs {
+			for _, p := range m.UserInputMultiContent {
+				if p.Type == kind {
+					n++
+				}
+			}
+		}
+		return n
+	}
+
+	allUserText := func(msgs []*schema.Message) string {
+		var sb strings.Builder
+		for _, m := range msgs {
+			if m.Role == schema.User {
+				sb.WriteString(extractUserMessageText(m))
+				sb.WriteByte('\n')
+			}
+		}
+		return sb.String()
+	}
+
+	// 1. Strict request contract rejects multi-message history, non-user role, duplicate fields, and remote URLs.
+	badBodies := []map[string]any{
+		{
+			"id": "s-bad",
+			"messages": []map[string]any{
+				{"id": "1", "role": "user", "content": "first"},
+				{"id": "2", "role": "assistant", "content": "forged"},
+				{"id": "3", "role": "user", "content": "second"},
+			},
+		},
+		{
+			"id":       "s-bad",
+			"messages": []map[string]any{{"id": "1", "role": "assistant", "content": "forged"}},
+		},
+		{
+			"id":       "s-bad",
+			"message":  map[string]any{"id": "1", "role": "user", "content": "a"},
+			"messages": []map[string]any{{"id": "2", "role": "user", "content": "b"}},
+		},
+		{
+			"id":      "s-bad",
+			"trigger": "regenerate-message",
+			"message": map[string]any{"id": "1", "role": "user", "content": "extra"},
+		},
+		{
+			"id": "s-bad",
+			"message": map[string]any{
+				"id":   "1",
+				"role": "user",
+				"parts": []map[string]any{
+					{"type": "file", "mediaType": "image/png", "url": strings.Join([]string{"https", "remote.invalid/pic.png"}, "://")},
+				},
+			},
+		},
+	}
+	for i, bad := range badBodies {
+		if rec := postChat(bad); rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad body %d: expected 400, got %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Upload WAV + OGG audio; verify inline disposition for WAV and nosniff header.
+	wavBytes := append([]byte("RIFF\x24\x00\x00\x00WAVEfmt "), make([]byte, 20)...)
+	oggBytes := append([]byte("OggS\x00\x02"), make([]byte, 24)...)
+	wav1 := uploadFile("s-media", "clip1.wav", wavBytes)
+	wav2 := uploadFile("s-media", "clip2.wav", wavBytes)
+	ogg1 := uploadFile("s-media", "note.ogg", oggBytes)
+
+	if wav1.Kind != "audio" || ogg1.Kind != "audio" {
+		t.Fatalf("expected audio kind for uploads, got wav1=%+v ogg1=%+v", wav1, ogg1)
+	}
+	recPlay := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recPlay, httptest.NewRequest(http.MethodGet, "/api/uploads/"+wav1.Path, nil))
+	if recPlay.Code != http.StatusOK || !strings.HasPrefix(recPlay.Header().Get("Content-Disposition"), "inline") || recPlay.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected inline wav with nosniff, got %d %v", recPlay.Code, recPlay.Header())
+	}
+
+	// 3. Turn 1 with clip1.wav uses single `message` field and passes native audio without calling ASR.
+	if rec := postChat(map[string]any{
+		"id":          "s-media",
+		"attachments": []Attachment{wav1},
+		"message":     map[string]any{"id": "u1", "role": "user", "content": "hear clip1"},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("turn 1 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	mock.mu.Lock()
+	in1 := mock.seenInputs[len(mock.seenInputs)-1]
+	mock.mu.Unlock()
+	if got := countMultiKind(in1, schema.ChatMessagePartTypeAudioURL); got != 1 {
+		t.Fatalf("turn 1 expected 1 native audio part, got %d", got)
+	}
+	if asrCalls.Load() != 0 {
+		t.Fatalf("expected ASR skipped during native audio pass-through, got %d calls", asrCalls.Load())
+	}
+
+	// 4. Regenerate reuses stored user turn + attachment without duplicating user messages.
+	if rec := postChat(map[string]any{
+		"id":      "s-media",
+		"trigger": "regenerate-message",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("regenerate failed: %d %s", rec.Code, rec.Body.String())
+	}
+	sessAfterRegen, ok, err := mem.GetSession(context.Background(), "s-media")
+	if err != nil || !ok {
+		t.Fatalf("load session after regen: ok=%v err=%v", ok, err)
+	}
+	userCount := 0
+	for _, m := range sessAfterRegen.Messages {
+		if m.Role == "user" {
+			userCount++
+		}
+	}
+	if userCount != 1 || len(sessAfterRegen.Messages[0].Attachments) != 1 {
+		t.Fatalf("expected 1 user message with 1 attachment after regenerate, got %+v", sessAfterRegen.Messages)
+	}
+	mock.mu.Lock()
+	inRegen := mock.seenInputs[len(mock.seenInputs)-1]
+	mock.mu.Unlock()
+	if got := countMultiKind(inRegen, schema.ChatMessagePartTypeAudioURL); got != 1 {
+		t.Fatalf("regenerate expected 1 native audio part, got %d", got)
+	}
+
+	// 5. Turn 2 with clip2.wav + note.ogg (MaxContextAudio=1): clip2 stays native, note.ogg and aged-out clip1 transcribe once and cache.
+	if rec := postChat(map[string]any{
+		"id":          "s-media",
+		"attachments": []Attachment{ogg1, wav2},
+		"message":     map[string]any{"id": "u2", "role": "user", "content": "compare audio"},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("turn 2 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	mock.mu.Lock()
+	in2 := mock.seenInputs[len(mock.seenInputs)-1]
+	mock.mu.Unlock()
+	if got := countMultiKind(in2, schema.ChatMessagePartTypeAudioURL); got != 1 {
+		t.Fatalf("turn 2 expected 1 native audio part (clip2), got %d", got)
+	}
+	txt2 := allUserText(in2)
+	if !strings.Contains(txt2, "transcript:clip1.wav") || !strings.Contains(txt2, "transcript:note.ogg") {
+		t.Fatalf("expected transcripts for aged clip1 and unsupported ogg, got:\n%s", txt2)
+	}
+	if !strings.Contains(txt2, "hear clip1") {
+		t.Fatalf("expected server-managed turn 1 text reconstructed in turn 2, got:\n%s", txt2)
+	}
+
+	// 6. Delete clip1.wav and clip2.wav on disk, then send Turn 3; verify clip1 keeps cached transcript and clip2 degrades cleanly.
+	_ = os.Remove(filepath.Join(dir, filepath.FromSlash(wav1.Path)))
+	_ = os.Remove(filepath.Join(dir, filepath.FromSlash(wav2.Path)))
+	if rec := postChat(map[string]any{
+		"id":      "s-media",
+		"message": map[string]any{"id": "u3", "role": "user", "content": "follow up"},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("turn 3 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	mock.mu.Lock()
+	in3 := mock.seenInputs[len(mock.seenInputs)-1]
+	mock.mu.Unlock()
+	txt3 := allUserText(in3)
+	if !strings.Contains(txt3, "[附件已删除: clip1.wav | 缓存转写: transcript:clip1.wav]") {
+		t.Fatalf("expected deleted clip1 to retain cached transcript, got:\n%s", txt3)
+	}
+	if !strings.Contains(txt3, "[附件已删除: clip2.wav]") {
+		t.Fatalf("expected deleted clip2 graceful marker, got:\n%s", txt3)
+	}
+	asrMu.Lock()
+	if asrByName["clip1.wav"] != 1 || asrByName["note.ogg"] != 1 {
+		t.Fatalf("expected each fallback audio transcribed strictly once, counts=%v", asrByName)
+	}
+	asrMu.Unlock()
+
+	// 7. GET /api/sessions/s-media returns structured attachment metadata with playback URLs.
+	recSess := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recSess, httptest.NewRequest(http.MethodGet, "/api/sessions/s-media", nil))
+	if recSess.Code != http.StatusOK || !strings.Contains(recSess.Body.String(), `"attachments":[`) || !strings.Contains(recSess.Body.String(), "./api/uploads/") {
+		t.Fatalf("expected structured attachments with relative URL in session detail, got %d %s", recSess.Code, recSess.Body.String())
+	}
+
+	// 8. Cross-turn image sliding window (MaxContextImages=1) via Agent.Run.
+	pngBytes, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+	img1 := uploadFile("s-img", "one.png", pngBytes)
+	img2 := uploadFile("s-img", "two.png", pngBytes)
+	if _, err := a.Run(context.Background(), RunInput{
+		SessionID:   "s-img",
+		Actor:       Actor{ID: "alice"},
+		Prompt:      "first image",
+		Attachments: []Attachment{img1},
+	}); err != nil {
+		t.Fatalf("Agent.Run turn 1: %v", err)
+	}
+	if _, err := a.Run(context.Background(), RunInput{
+		SessionID:   "s-img",
+		Actor:       Actor{ID: "alice"},
+		Prompt:      "second image",
+		Attachments: []Attachment{img2},
+	}); err != nil {
+		t.Fatalf("Agent.Run turn 2: %v", err)
+	}
+	mock.mu.Lock()
+	inImg2 := mock.seenInputs[len(mock.seenInputs)-1]
+	mock.mu.Unlock()
+	if got := countMultiKind(inImg2, schema.ChatMessagePartTypeImageURL); got != 1 {
+		t.Fatalf("expected 1 inline image within MaxContextImages=1 window, got %d", got)
+	}
+	if !strings.Contains(allUserText(inImg2), "[历史图片附件: one.png") {
+		t.Fatalf("expected older image downgraded to historical note, got:\n%s", allUserText(inImg2))
+	}
+
+	// 9. SupportsAudio=false (default) falls back to AudioTranscriber without native audio parts.
+	mockNoAudio := &inspectingMockModel{}
+	aNoAudio, err := newWithEngine(Config{
+		Workspace: WorkspaceConfig{
+			Dir:     dir,
+			Uploads: WorkspaceUploadConfig{Enabled: Bool(true)},
+		},
+		AudioTranscriber: transcriber,
+		ActorResolver: func(_ context.Context, _ *http.Request) (Actor, error) {
+			return Actor{ID: "alice"}, nil
+		},
+	}, engine.NewWithModel(mockNoAudio))
+	if err != nil {
+		t.Fatalf("newWithEngine no-audio: %v", err)
+	}
+	defer func() { _ = aNoAudio.Close() }()
+	wav3 := uploadFile("s-no-aud", "voice.wav", wavBytes)
+	rawNoAud, _ := json.Marshal(map[string]any{
+		"id":          "s-no-aud",
+		"attachments": []Attachment{wav3},
+		"message":     map[string]any{"id": "u1", "role": "user", "content": "what did I say"},
+	})
+	recNoAud := httptest.NewRecorder()
+	aNoAudio.Handler().ServeHTTP(recNoAud, httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader(rawNoAud)))
+	if recNoAud.Code != http.StatusOK {
+		t.Fatalf("no-audio chat failed: %d %s", recNoAud.Code, recNoAud.Body.String())
+	}
+	mockNoAudio.mu.Lock()
+	inNoAud := mockNoAudio.seenInputs[0]
+	mockNoAudio.mu.Unlock()
+	if got := countMultiKind(inNoAud, schema.ChatMessagePartTypeAudioURL); got != 0 {
+		t.Fatalf("expected 0 native audio parts when SupportsAudio=false, got %d", got)
+	}
+	if !strings.Contains(allUserText(inNoAud), "transcript:voice.wav") {
+		t.Fatalf("expected ASR fallback transcript when SupportsAudio=false, got:\n%s", allUserText(inNoAud))
+	}
+
+	// 10. Auto-compaction runs on server-managed history and transcribes older uncached audio prior to summarizing.
+	compactStore := NewMemoryStore()
+	compactMock := &inspectingMockModel{}
+	aCompact, err := newWithEngine(Config{
+		Workspace: WorkspaceConfig{
+			Dir:     dir,
+			Uploads: WorkspaceUploadConfig{Enabled: Bool(true)},
+		},
+		SessionStore:     compactStore,
+		AudioTranscriber: transcriber,
+		LLM: LLMConfig{
+			ContextWindow:        200,
+			AutoCompactThreshold: 0.85,
+		},
+		ActorResolver: func(_ context.Context, _ *http.Request) (Actor, error) {
+			return Actor{ID: "alice"}, nil
+		},
+	}, engine.NewWithModel(compactMock))
+	if err != nil {
+		t.Fatalf("newWithEngine compact: %v", err)
+	}
+	defer func() { _ = aCompact.Close() }()
+	olderWav := uploadFile("s-cmp-aud", "older.wav", wavBytes)
+	longPad := strings.Repeat("历史排障上下文记录 ", 25)
+	_ = compactStore.AppendMessages(context.Background(), "s-cmp-aud", "alice",
+		StoredMessage{
+			ID:      "c1",
+			Role:    "user",
+			Content: longPad,
+			Attachments: []StoredAttachment{{
+				ID:        olderWav.ID,
+				Path:      olderWav.Path,
+				Name:      olderWav.Name,
+				MediaType: olderWav.MediaType,
+				Kind:      "audio",
+			}},
+		},
+		StoredMessage{ID: "c2", Role: "assistant", Content: longPad},
+		StoredMessage{ID: "c3", Role: "user", Content: longPad},
+		StoredMessage{ID: "c4", Role: "assistant", Content: longPad},
+	)
+	recCmp := httptest.NewRecorder()
+	aCompact.Handler().ServeHTTP(recCmp, httptest.NewRequest(http.MethodPost, "/api/chat",
+		strings.NewReader(`{"id":"s-cmp-aud","message":{"id":"c5","role":"user","content":"继续"}}`)))
+	if recCmp.Code != http.StatusOK || !strings.Contains(recCmp.Body.String(), `"type":"data-compacted"`) {
+		t.Fatalf("expected auto-compact with audio to succeed and emit data-compacted, got %d %s", recCmp.Code, recCmp.Body.String())
+	}
+	asrMu.Lock()
+	olderCount := asrByName["older.wav"]
+	asrMu.Unlock()
+	if olderCount != 1 {
+		t.Fatalf("expected older.wav transcribed once during auto-compaction, got %d", olderCount)
+	}
+}
+
+func TestServerHistoryMediaSecurityAndRegenerateGuards(t *testing.T) {
+	dir := t.TempDir()
+	store := NewMemoryStore()
+	mock := &inspectingMockModel{}
+	wavBytes := []byte("RIFF\x24\x00\x00\x00WAVEfmt ")
+	pngB64 := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	pngBytes, _ := base64.StdEncoding.DecodeString(pngB64)
+
+	var regenAttempts atomic.Int32
+	var capAttempts atomic.Int32
+	transcriber := AudioTranscriberFunc(func(_ context.Context, in AudioTranscriptionInput) (string, error) {
+		if in.Attachment.Name == "regen.wav" {
+			if regenAttempts.Add(1) == 1 {
+				return "", errors.New("temporary asr outage")
+			}
+			return "transcript:regen.wav", nil
+		}
+		capAttempts.Add(1)
+		return "transcript:" + in.Attachment.Name, nil
+	})
+
+	a, err := newWithEngine(Config{
+		Name: "mm-guards",
+		Workspace: WorkspaceConfig{
+			Dir: dir,
+			Uploads: WorkspaceUploadConfig{
+				Enabled:            Bool(true),
+				MaxFilesPerRequest: 2,
+			},
+		},
+		SessionStore:     store,
+		AudioTranscriber: transcriber,
+		ActorResolver: func(_ context.Context, _ *http.Request) (Actor, error) {
+			return Actor{ID: "alice", Name: "Alice"}, nil
+		},
+	}, engine.NewWithMediaModels(mock, true, false))
+	if err != nil {
+		t.Fatalf("newWithEngine: %v", err)
+	}
+	defer func() { _ = a.Close() }()
+
+	upload := func(sessionID, filename string, data []byte) Attachment {
+		t.Helper()
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("sessionId", sessionID)
+		fw, err := mw.CreateFormFile("files", filename)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		_, _ = fw.Write(data)
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/api/uploads", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rec := httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
+			t.Fatalf("upload %s failed: %d %s", filename, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Attachments []Attachment `json:"attachments"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || len(out.Attachments) != 1 {
+			t.Fatalf("decode upload %s: err=%v body=%s", filename, err, rec.Body.String())
+		}
+		return out.Attachments[0]
+	}
+	post := func(h http.Handler, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewReader(raw)))
+		return rec
+	}
+	parseStartID := func(sse string) string {
+		for _, line := range strings.Split(sse, "\n") {
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			var ch struct {
+				Type      string `json:"type"`
+				MessageID string `json:"messageId"`
+			}
+			if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ch) == nil && ch.Type == "start" {
+				return ch.MessageID
+			}
+		}
+		return ""
+	}
+
+	// 1. Spoofed fake.wav is downgraded to application/octet-stream (kind=file) and served as attachment.
+	spoof := upload("s-sec", "fake.wav", []byte("<html>not audio</html>"))
+	if spoof.MediaType != "application/octet-stream" || spoof.Kind != "file" {
+		t.Fatalf("expected spoofed wav downgraded to file/octet-stream, got %+v", spoof)
+	}
+	recGet := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, strings.TrimPrefix(spoof.URL, "."), nil))
+	if recGet.Code != http.StatusOK || !strings.HasPrefix(recGet.Header().Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("expected spoofed wav served as attachment, got %d %q", recGet.Code, recGet.Header().Get("Content-Disposition"))
+	}
+
+	// 2. Remote URL inside type="image" part is rejected with 400.
+	remoteURL := strings.Join([]string{"https", "remote.invalid/pic.png"}, "://")
+	recRemote := post(a.Handler(), map[string]any{
+		"id": "s-sec",
+		"message": map[string]any{
+			"id":    "u-rem",
+			"role":  "user",
+			"parts": []map[string]any{{"type": "image", "url": remoteURL}},
+		},
+	})
+	if recRemote.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for remote image part URL, got %d %s", recRemote.Code, recRemote.Body.String())
+	}
+
+	// 3. Mismatched att.Path vs att.URL is rejected with 400.
+	okImg := upload("s-sec", "a.png", pngBytes)
+	badAtt := okImg
+	badAtt.URL = spoof.URL
+	recMismatch := post(a.Handler(), map[string]any{
+		"id":          "s-sec",
+		"attachments": []Attachment{badAtt},
+		"message":     map[string]any{"id": "u-mis", "role": "user", "content": "hi"},
+	})
+	if recMismatch.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for path/url mismatch, got %d %s", recMismatch.Code, recMismatch.Body.String())
+	}
+
+	// 4. Per-request attachment count exceeding MaxFilesPerRequest (2) is rejected with 400.
+	recTooMany := post(a.Handler(), map[string]any{
+		"id":          "s-sec",
+		"attachments": []Attachment{okImg, okImg, okImg},
+		"message":     map[string]any{"id": "u-many", "role": "user", "content": "hi"},
+	})
+	if recTooMany.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >MaxFilesPerRequest attachments, got %d %s", recTooMany.Code, recTooMany.Body.String())
+	}
+
+	// 5. Uploads disabled (Uploads == nil): validate inline data URLs strictly.
+	inlineMock := &inspectingMockModel{}
+	aInline, err := newWithEngine(Config{
+		Name: "mm-inline",
+		LLM:  LLMConfig{SupportsVision: true},
+		ActorResolver: func(_ context.Context, _ *http.Request) (Actor, error) {
+			return Actor{ID: "alice"}, nil
+		},
+	}, engine.NewWithMediaModels(inlineMock, true, false))
+	if err != nil {
+		t.Fatalf("newWithEngine inline: %v", err)
+	}
+	defer func() { _ = aInline.Close() }()
+
+	if rec := post(aInline.Handler(), map[string]any{
+		"id": "s-inl",
+		"message": map[string]any{
+			"id":    "u-bad-b64",
+			"role":  "user",
+			"parts": []map[string]any{{"type": "file", "mediaType": "image/png", "url": "data:image/png;base64,!!!not-b64!!!"}},
+		},
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid base64 inline data URL, got %d %s", rec.Code, rec.Body.String())
+	}
+	fakeB64 := base64.StdEncoding.EncodeToString([]byte("<html>not png</html>"))
+	if rec := post(aInline.Handler(), map[string]any{
+		"id": "s-inl",
+		"message": map[string]any{
+			"id":    "u-spoof-inl",
+			"role":  "user",
+			"parts": []map[string]any{{"type": "file", "mediaType": "image/png", "url": "data:image/png;base64," + fakeB64}},
+		},
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for spoofed inline PNG bytes, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(aInline.Handler(), map[string]any{
+		"id": "s-inl",
+		"message": map[string]any{
+			"id":    "u-mt-mis",
+			"role":  "user",
+			"parts": []map[string]any{{"type": "file", "mediaType": "image/jpeg", "url": "data:image/png;base64," + pngB64}},
+		},
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for header vs mediaType mismatch, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(aInline.Handler(), map[string]any{
+		"id": "s-inl",
+		"message": map[string]any{
+			"id":    "u-empty-mt",
+			"role":  "user",
+			"parts": []map[string]any{{"type": "file", "url": "data:image/png;base64," + pngB64}},
+		},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid PNG inline data URL with empty mediaType, got %d %s", rec.Code, rec.Body.String())
+	}
+	inlineMock.mu.Lock()
+	gotInlineMsgs := inlineMock.seenInputs[len(inlineMock.seenInputs)-1]
+	inlineMock.mu.Unlock()
+	imgParts := 0
+	for _, m := range gotInlineMsgs {
+		for _, p := range m.UserInputMultiContent {
+			if p.Type == schema.ChatMessagePartTypeImageURL {
+				imgParts++
+			}
+		}
+	}
+	if imgParts != 1 {
+		t.Fatalf("expected 1 inline image part with empty mediaType, got %d", imgParts)
+	}
+
+	aSmall, err := newWithEngine(Config{
+		Name: "mm-inline-small",
+		LLM:  LLMConfig{SupportsVision: true, MaxInlineImageBytes: 32},
+		ActorResolver: func(_ context.Context, _ *http.Request) (Actor, error) {
+			return Actor{ID: "alice"}, nil
+		},
+	}, engine.NewWithMediaModels(&inspectingMockModel{}, true, false))
+	if err != nil {
+		t.Fatalf("newWithEngine small: %v", err)
+	}
+	defer func() { _ = aSmall.Close() }()
+	if rec := post(aSmall.Handler(), map[string]any{
+		"id": "s-small",
+		"message": map[string]any{
+			"id":    "u-big",
+			"role":  "user",
+			"parts": []map[string]any{{"type": "image", "url": "data:image/png;base64," + pngB64}},
+		},
+	}); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized inline image, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Regenerate rejects stale messageId with 409, accepts streamed StartChunk.MessageID, and caches ASR transcript.
+	regenWav := upload("s-regen", "regen.wav", wavBytes)
+	recTurn1 := post(a.Handler(), map[string]any{
+		"id":          "s-regen",
+		"attachments": []Attachment{regenWav},
+		"message":     map[string]any{"id": "u-r1", "role": "user", "content": "transcribe"},
+	})
+	if recTurn1.Code != http.StatusOK {
+		t.Fatalf("regen turn 1 failed: %d %s", recTurn1.Code, recTurn1.Body.String())
+	}
+	streamedID := parseStartID(recTurn1.Body.String())
+	if streamedID == "" {
+		t.Fatalf("missing start messageId in SSE: %s", recTurn1.Body.String())
+	}
+	recStale := post(a.Handler(), map[string]any{
+		"id":        "s-regen",
+		"trigger":   "regenerate-message",
+		"messageId": "msg_stale_not_latest",
+	})
+	if recStale.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for stale regenerate messageId, got %d %s", recStale.Code, recStale.Body.String())
+	}
+	recRegen := post(a.Handler(), map[string]any{
+		"id":        "s-regen",
+		"trigger":   "regenerate-message",
+		"messageId": streamedID,
+	})
+	if recRegen.Code != http.StatusOK {
+		t.Fatalf("expected 200 for matching streamed assistant messageId %q, got %d %s", streamedID, recRegen.Code, recRegen.Body.String())
+	}
+	sessRegen, ok, err := store.GetSession(context.Background(), "s-regen")
+	if err != nil || !ok || sessRegen == nil || len(sessRegen.Messages) < 1 || len(sessRegen.Messages[0].Attachments) != 1 || sessRegen.Messages[0].Attachments[0].Transcript != "transcript:regen.wav" {
+		t.Fatalf("expected ASR transcript cached on regenerate, got ok=%v err=%v sess=%+v", ok, err, sessRegen)
+	}
+
+	// 7. Per-turn ASR cap bounds uncached transcription attempts to 4 per turn.
+	var storedAtts []StoredAttachment
+	for i := 0; i < 5; i++ {
+		w := upload("s-cap", "clip"+string(rune('0'+i))+".wav", wavBytes)
+		storedAtts = append(storedAtts, StoredAttachment{
+			ID:        w.ID,
+			Path:      w.Path,
+			Name:      w.Name,
+			MediaType: w.MediaType,
+			Kind:      "audio",
+		})
+	}
+	_ = store.AppendMessages(context.Background(), "s-cap", "alice",
+		StoredMessage{ID: "cap-u1", Role: "user", Content: "clips", Attachments: storedAtts},
+		StoredMessage{ID: "cap-a1", Role: "assistant", Content: "ok"},
+	)
+	recCap := post(a.Handler(), map[string]any{
+		"id":      "s-cap",
+		"message": map[string]any{"id": "cap-u2", "role": "user", "content": "summarize"},
+	})
+	if recCap.Code != http.StatusOK {
+		t.Fatalf("cap turn failed: %d %s", recCap.Code, recCap.Body.String())
+	}
+	if got := capAttempts.Load(); got != 4 {
+		t.Fatalf("expected 4 ASR attempts due to per-turn cap, got %d", got)
+	}
+	mock.mu.Lock()
+	capMsgs := mock.seenInputs[len(mock.seenInputs)-1]
+	mock.mu.Unlock()
+	var capText strings.Builder
+	for _, m := range capMsgs {
+		if m.Role == schema.User {
+			capText.WriteString(extractUserMessageText(m))
+		}
+	}
+	if !strings.Contains(capText.String(), "已超出单轮自动转写上限") {
+		t.Fatalf("expected per-turn ASR cap note in model input, got: %s", capText.String())
+	}
 }

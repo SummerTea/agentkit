@@ -140,10 +140,25 @@ export interface WorkspaceAttachment {
   name: string;
   path: string;
   mediaType: string;
+  kind?: "image" | "audio" | "file" | string;
   sizeBytes: number;
+  durationMs?: number;
+  transcript?: string;
   isImage: boolean;
   url?: string;
   uploadedAt?: string;
+}
+
+export interface StoredAttachment {
+  id?: string;
+  path: string;
+  name?: string;
+  mediaType?: string;
+  kind?: "image" | "audio" | "file" | string;
+  sizeBytes?: number;
+  durationMs?: number;
+  transcript?: string;
+  url?: string;
 }
 
 export interface UIConfig {
@@ -153,6 +168,7 @@ export interface UIConfig {
   disableUI?: boolean;
   model?: string;
   supportsVision?: boolean;
+  supportsAudio?: boolean;
   theme?: ThemeConfig;
   welcomePage?: WelcomeConfig;
   hasCustomCSS?: boolean;
@@ -177,6 +193,7 @@ export interface StoredMessage {
   role: "user" | "assistant" | "tool" | string;
   content: string;
   reasoning?: string;
+  attachments?: StoredAttachment[];
   toolCallId?: string;
   toolName?: string;
   toolArgs?: string;
@@ -508,6 +525,13 @@ function tryParseJSON(raw: string): unknown {
   }
 }
 
+function formatAttachmentRelativeURL(relPath?: string): string {
+  if (!relPath) return "";
+  const cleaned = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!cleaned) return "";
+  return "./api/uploads/" + cleaned.split("/").map(encodeURIComponent).join("/");
+}
+
 /**
  * Converts persisted backend messages into AI SDK UIMessage[] so useChat + assistant-ui
  * render restored conversation history, reasoning blocks, and tool arguments/outputs seamlessly.
@@ -526,10 +550,34 @@ export function hydrateToUIMessages(stored: StoredMessage[] = []): UIMessage[] {
         });
         pendingParts = [];
       }
+      const userParts: UIMessage["parts"] = [];
+      if (Array.isArray(m.attachments)) {
+        for (const att of m.attachments) {
+          const url = att.url || formatAttachmentRelativeURL(att.path);
+          if (!url) continue;
+          const mediaType =
+            att.mediaType ||
+            (att.kind === "image"
+              ? "image/png"
+              : att.kind === "audio"
+                ? "audio/mpeg"
+                : "application/octet-stream");
+          const filename = att.name || att.path.split("/").pop() || "attachment";
+          userParts.push({
+            type: "file",
+            mediaType,
+            filename,
+            url,
+          } as UIMessage["parts"][number]);
+        }
+      }
+      if (m.content || userParts.length === 0) {
+        userParts.push({ type: "text", text: m.content || "" });
+      }
       out.push({
         id: m.id || `u-${out.length}`,
         role: "user",
-        parts: [{ type: "text", text: m.content }],
+        parts: userParts,
       });
     } else if (m.role === "tool") {
       const parsedInput = m.toolArgs ? tryParseJSON(m.toolArgs) : {};

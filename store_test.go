@@ -148,6 +148,9 @@ func (c *spyConn) QueryContext(_ context.Context, query string, _ []driver.Named
 	c.rec.mu.Lock()
 	c.rec.queries = append(c.rec.queries, query)
 	c.rec.mu.Unlock()
+	if strings.Contains(strings.ToUpper(query), "COALESCE(MAX(SEQ)") {
+		return &singleIntRows{}, nil
+	}
 	return &emptyRows{}, nil
 }
 
@@ -182,6 +185,19 @@ func (r *emptyRows) Columns() []string           { return []string{"c"} }
 func (r *emptyRows) Close() error                { return nil }
 func (r *emptyRows) Next(_ []driver.Value) error { return io.EOF }
 
+type singleIntRows struct{ done bool }
+
+func (r *singleIntRows) Columns() []string { return []string{"v"} }
+func (r *singleIntRows) Close() error      { return nil }
+func (r *singleIntRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	dest[0] = int64(0)
+	return nil
+}
+
 func openSpyDB(t *testing.T) (*sql.DB, *sqlRecord) {
 	t.Helper()
 	name := fmt.Sprintf("spy_%d", time.Now().UnixNano())
@@ -212,6 +228,8 @@ func TestSQLStoreInitSchemaAndAuditSQL(t *testing.T) {
 	for _, want := range []string{
 		"CREATE TABLE IF NOT EXISTS ak_sessions",
 		"CREATE TABLE IF NOT EXISTS ak_messages",
+		"attachments_json TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE ak_messages ADD COLUMN IF NOT EXISTS attachments_json TEXT NOT NULL DEFAULT ''",
 		"CREATE TABLE IF NOT EXISTS ak_checkpoints",
 		"CREATE TABLE IF NOT EXISTS ak_audit_logs",
 		"TIMESTAMPTZ",
@@ -253,6 +271,9 @@ func TestSQLStoreInitSchemaAndAuditSQL(t *testing.T) {
 	joinedSQ := strings.Join(sqRec.queries, "\n")
 	for _, want := range []string{
 		"CREATE TABLE IF NOT EXISTS sq_sessions",
+		"attachments_json TEXT NOT NULL DEFAULT ''",
+		"PRAGMA table_info(sq_messages)",
+		"ALTER TABLE sq_messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT ''",
 		"TIMESTAMP",
 		"BLOB",
 		"CREATE INDEX IF NOT EXISTS idx_sq_audit_logs_session",
@@ -260,6 +281,39 @@ func TestSQLStoreInitSchemaAndAuditSQL(t *testing.T) {
 		if !strings.Contains(joinedSQ, want) {
 			t.Fatalf("expected sqlite DDL %q in:\n%s", want, joinedSQ)
 		}
+	}
+
+	// 3. Postgres AppendMessages and ReplaceMessages write attachments_json via $1..$11.
+	pgRec.mu.Lock()
+	pgRec.queries = nil
+	pgRec.mu.Unlock()
+	attMsg := StoredMessage{
+		ID:      "m-att-1",
+		Role:    "user",
+		Content: "hello",
+		Attachments: []StoredAttachment{{
+			ID:        "att-1",
+			Path:      ".agentkit/uploads/u1/s1/clip.wav",
+			Name:      "clip.wav",
+			MediaType: "audio/wav",
+			Kind:      "audio",
+			SizeBytes: 64,
+		}},
+	}
+	if err := pgStore.AppendMessages(context.Background(), "s1", "u1", attMsg); err != nil {
+		t.Fatalf("AppendMessages: %v", err)
+	}
+	if err := pgStore.ReplaceMessages(context.Background(), "s1", "u1", attMsg); err != nil {
+		t.Fatalf("ReplaceMessages: %v", err)
+	}
+	insertCount := 0
+	for _, q := range pgRec.queries {
+		if strings.Contains(q, "INSERT INTO ak_messages") && strings.Contains(q, "attachments_json") && strings.Contains(q, "$11") {
+			insertCount++
+		}
+	}
+	if insertCount != 2 {
+		t.Fatalf("expected 2 11-column ak_messages INSERT queries with attachments_json, got %d in:\n%s", insertCount, strings.Join(pgRec.queries, "\n"))
 	}
 }
 

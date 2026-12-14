@@ -123,15 +123,17 @@ func TestManualAndAutoContextCompaction(t *testing.T) {
 		t.Fatalf("expected tokens to shrink: %+v", compactResp)
 	}
 
-	// 2. Auto-compaction (>85% threshold) during POST /api/chat emits data-compacted + data-usage chunks.
+	// 2. Auto-compaction (>85% threshold) during POST /api/chat runs on server-managed history and emits data-compacted + data-usage chunks.
 	longText := strings.Repeat("详细堆栈信息与指标记录 ", 25)
+	_ = store.AppendMessages(ctx, "s-auto", "u1",
+		StoredMessage{ID: "1", Role: "user", Content: longText},
+		StoredMessage{ID: "2", Role: "assistant", Content: longText},
+		StoredMessage{ID: "3", Role: "user", Content: longText},
+		StoredMessage{ID: "4", Role: "assistant", Content: longText},
+	)
 	payload := map[string]any{
 		"id": "s-auto",
 		"messages": []map[string]any{
-			{"id": "1", "role": "user", "parts": []map[string]string{{"type": "text", "text": longText}}},
-			{"id": "2", "role": "assistant", "parts": []map[string]string{{"type": "text", "text": longText}}},
-			{"id": "3", "role": "user", "parts": []map[string]string{{"type": "text", "text": longText}}},
-			{"id": "4", "role": "assistant", "parts": []map[string]string{{"type": "text", "text": longText}}},
 			{"id": "5", "role": "user", "parts": []map[string]string{{"type": "text", "text": "继续排查"}}},
 		},
 	}

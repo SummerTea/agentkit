@@ -41,10 +41,41 @@ const (
 	DefaultMaxUploadBytes int64 = 20 * 1024 * 1024
 	// DefaultMaxUploadFiles is the default maximum number of files per upload request.
 	DefaultMaxUploadFiles = 10
+	// DefaultMaxContextImages is the default sliding-window cap of inline images sent to a vision model.
+	DefaultMaxContextImages = 3
+	// DefaultMaxInlineImageBytes is the default per-image byte cap for inline model materialization (4 MiB).
+	DefaultMaxInlineImageBytes int64 = 4 * 1024 * 1024
+	// DefaultMaxContextAudio is the default sliding-window cap of inline audio clips sent to an audio-capable model.
+	DefaultMaxContextAudio = 2
+	// DefaultMaxInlineAudioBytes is the default per-audio byte cap for inline model materialization (8 MiB).
+	DefaultMaxInlineAudioBytes int64 = 8 * 1024 * 1024
+	// DefaultMaxTranscribeAudioBytes is the default per-audio byte cap passed to AudioTranscriber (20 MiB).
+	DefaultMaxTranscribeAudioBytes int64 = 20 * 1024 * 1024
 )
 
 // Bool returns a pointer to v (convenience helper for optional boolean config fields).
 func Bool(v bool) *bool { return &v }
+
+// AudioTranscriptionInput passes bounded audio bytes and metadata to AudioTranscriber.
+type AudioTranscriptionInput struct {
+	Actor      Actor
+	SessionID  string
+	Attachment StoredAttachment
+	Data       []byte
+}
+
+// AudioTranscriber optionally converts audio attachment bytes into plain text transcripts.
+type AudioTranscriber interface {
+	Transcribe(ctx context.Context, in AudioTranscriptionInput) (string, error)
+}
+
+// AudioTranscriberFunc adapts a function to the AudioTranscriber interface.
+type AudioTranscriberFunc func(ctx context.Context, in AudioTranscriptionInput) (string, error)
+
+// Transcribe implements AudioTranscriber.
+func (f AudioTranscriberFunc) Transcribe(ctx context.Context, in AudioTranscriptionInput) (string, error) {
+	return f(ctx, in)
+}
 
 // Config holds the configuration for an isolated Agent instance.
 // All fields use Go standard library types or agentkit's own framework-agnostic interfaces.
@@ -128,6 +159,11 @@ type Config struct {
 
 	// TokenCounter optionally overrides the built-in heuristic token estimator.
 	TokenCounter TokenCounter
+	// AudioTranscriber optionally transcribes uploaded audio attachments to plain text.
+	// When LLMConfig.SupportsAudio is enabled, native audio pass-through takes precedence
+	// for in-window supported formats; AudioTranscriber serves as the cached fallback when
+	// native audio is disabled, unsupported, outside the window, or during context compaction.
+	AudioTranscriber AudioTranscriber
 
 	// FrameAncestors optionally overrides the Content-Security-Policy frame-ancestors directive
 	// for the embedded UI (default: "'self'" to allow same-origin iframe embedding).
@@ -150,6 +186,11 @@ type LLMConfig struct {
 	ContextWindow        int
 	AutoCompactThreshold float64
 	SupportsVision       bool
+	SupportsAudio        bool
+	MaxContextImages     int
+	MaxInlineImageBytes  int64
+	MaxContextAudio      int
+	MaxInlineAudioBytes  int64
 	SupportsReasoning    bool
 	ReasoningEffort      string // "low" | "medium" | "high"
 	SummaryModel         *LLMConfig
@@ -229,6 +270,9 @@ func LLMConfigFromEnv(prefix string) LLMConfig {
 	}
 	if rawVis := get("VISION"); rawVis != "" {
 		cfg.SupportsVision = strings.EqualFold(rawVis, "true") || rawVis == "1"
+	}
+	if rawAud := get("AUDIO"); rawAud != "" {
+		cfg.SupportsAudio = strings.EqualFold(rawAud, "true") || rawAud == "1"
 	}
 	if rawRsn := get("REASONING"); rawRsn != "" {
 		cfg.SupportsReasoning = strings.EqualFold(rawRsn, "true") || rawRsn == "1"

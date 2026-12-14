@@ -33,6 +33,7 @@ type LLMOptions struct {
 	HTTPClient      *http.Client
 	Headers         map[string]string
 	SupportsVision  bool
+	SupportsAudio   bool
 	ReasoningEffort string
 	SummaryModel    *LLMOptions
 	JudgeModel      *LLMOptions
@@ -107,6 +108,7 @@ type Engine struct {
 	judgeModel     model.ToolCallingChatModel
 	judgeTimeout   time.Duration
 	supportsVision bool
+	supportsAudio  bool
 	modelName      string
 	toolInfos      toolInfoCache
 }
@@ -232,6 +234,7 @@ func New(ctx context.Context, opts LLMOptions) (*Engine, error) {
 		judgeModel:     judgeModel,
 		judgeTimeout:   opts.JudgeTimeout,
 		supportsVision: opts.SupportsVision,
+		supportsAudio:  opts.SupportsAudio,
 		modelName:      opts.Model,
 	}, nil
 }
@@ -251,6 +254,11 @@ func NewWithVisionModel(cm model.ToolCallingChatModel, supportsVision bool) *Eng
 	return &Engine{chatModel: cm, supportsVision: supportsVision}
 }
 
+// NewWithMediaModels creates an Engine with an injected ToolCallingChatModel and vision/audio toggles.
+func NewWithMediaModels(cm model.ToolCallingChatModel, supportsVision, supportsAudio bool) *Engine {
+	return &Engine{chatModel: cm, supportsVision: supportsVision, supportsAudio: supportsAudio}
+}
+
 // ModelName returns the configured model identifier.
 func (e *Engine) ModelName() string {
 	if e == nil {
@@ -262,6 +270,11 @@ func (e *Engine) ModelName() string {
 // SupportsVision reports whether image parts should be passed directly to the model.
 func (e *Engine) SupportsVision() bool {
 	return e != nil && e.supportsVision
+}
+
+// SupportsAudio reports whether supported audio parts should be passed directly to the model.
+func (e *Engine) SupportsAudio() bool {
+	return e != nil && e.supportsAudio
 }
 
 // NewChatAgent constructs an Eino ADK ChatModelAgent and Runner.
@@ -343,7 +356,7 @@ func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(datast
 		return nil, errors.New("engine: chat model is not configured")
 	}
 
-	inputMsgs := toSchemaMessages(req.Messages, e.supportsVision)
+	inputMsgs := toSchemaMessages(req.Messages, e.supportsVision, e.supportsAudio)
 	if len(inputMsgs) == 0 {
 		return nil, errors.New("engine: at least one input message is required")
 	}
@@ -479,6 +492,14 @@ func (e *Engine) runIterator(
 	result := &RunResult{
 		ToolDurations: make(map[string]int64),
 	}
+	defer func() {
+		for i := len(result.Produced) - 1; i >= 0; i-- {
+			if result.Produced[i].Role == "assistant" {
+				result.Produced[i].ID = assistantMsgID
+				return
+			}
+		}
+	}()
 	stepOpen := false
 
 	for {
@@ -1012,7 +1033,28 @@ func toolCallKey(tc schema.ToolCall, fallbackIdx int) string {
 	return fmt.Sprintf("pos:%d", fallbackIdx)
 }
 
-func toSchemaMessages(in []datastream.UIMessage, supportsVision bool) []*schema.Message {
+// IsNativeOpenAIAudioMIME reports whether mimeType can be encoded as OpenAI input_audio (WAV/MP3).
+func IsNativeOpenAIAudioMIME(mimeType string) bool {
+	_, _, ok := normalizeOpenAIAudioMIME(mimeType)
+	return ok
+}
+
+// normalizeOpenAIAudioMIME maps audio MIME types to keys accepted with the matching OpenAI format
+// by the pinned eino-ext OpenAI ACL adapter (where "audio/wav" -> "wav" and "audio/mpeg3" -> "mp3",
+// avoiding its swapped "audio/mpeg" and "audio/x-wav" entries).
+func normalizeOpenAIAudioMIME(mimeType string) (wireMIME, format string, ok bool) {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	switch base {
+	case "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wav", "audio/vnd.wave", "audio/x-pn-wav":
+		return "audio/wav", "wav", true
+	case "audio/mpeg", "audio/mp3", "audio/mpeg3", "audio/x-mpeg-3":
+		return "audio/mpeg3", "mp3", true
+	default:
+		return "", "", false
+	}
+}
+
+func toSchemaMessages(in []datastream.UIMessage, supportsVision, supportsAudio bool) []*schema.Message {
 	out := make([]*schema.Message, 0, len(in))
 	for _, m := range in {
 		content := m.TextContent()
@@ -1025,52 +1067,77 @@ func toSchemaMessages(in []datastream.UIMessage, supportsVision bool) []*schema.
 				out = append(out, schema.UserMessage(content))
 				continue
 			}
-			if !supportsVision {
-				var notes []string
-				for _, f := range files {
-					if _, isWorkspaceUpload := datastream.ParseAttachmentURL(f.URL); isWorkspaceUpload {
-						continue
+			var notes []string
+			var mediaParts []schema.MessageInputPart
+			for _, f := range files {
+				mt := strings.ToLower(strings.TrimSpace(strings.Split(f.MediaType, ";")[0]))
+				if mt == "" && strings.HasPrefix(f.URL, "data:") {
+					if parsedMT, _, ok := parseBase64DataURLPart("", f.URL); ok {
+						mt = strings.ToLower(parsedMT)
 					}
-					if strings.HasPrefix(strings.ToLower(f.MediaType), "image/") {
+				}
+				_, isWorkspaceUpload := datastream.ParseAttachmentURL(f.URL)
+				switch {
+				case strings.HasPrefix(mt, "image/"):
+					if supportsVision {
+						if imgPart := buildInputImagePart(f.MediaType, f.URL); imgPart != nil {
+							mediaParts = append(mediaParts, schema.MessageInputPart{
+								Type:  schema.ChatMessagePartTypeImageURL,
+								Image: imgPart,
+							})
+						}
+					} else if !isWorkspaceUpload {
 						label := f.Filename
 						if label == "" {
 							label = "image"
 						}
 						notes = append(notes, fmt.Sprintf("[已附带图片: %s (%s) — 当前模型未开启 SupportsVision]", label, f.MediaType))
 					}
-				}
-				combined := content
-				if len(notes) > 0 {
-					if combined != "" {
-						combined += "\n\n"
+				case strings.HasPrefix(mt, "audio/"):
+					if supportsAudio {
+						if audioPart := buildInputAudioPart(f.MediaType, f.URL); audioPart != nil {
+							mediaParts = append(mediaParts, schema.MessageInputPart{
+								Type:  schema.ChatMessagePartTypeAudioURL,
+								Audio: audioPart,
+							})
+						} else if !isWorkspaceUpload && !IsNativeOpenAIAudioMIME(f.MediaType) && strings.HasPrefix(f.URL, "data:") {
+							label := f.Filename
+							if label == "" {
+								label = "audio"
+							}
+							notes = append(notes, fmt.Sprintf("[已附带音频: %s (%s) — 当前原生音频通道仅支持 WAV/MP3]", label, f.MediaType))
+						}
+					} else if !isWorkspaceUpload {
+						label := f.Filename
+						if label == "" {
+							label = "audio"
+						}
+						notes = append(notes, fmt.Sprintf("[已附带音频: %s (%s) — 当前模型未开启 SupportsAudio]", label, f.MediaType))
 					}
-					combined += strings.Join(notes, "\n")
 				}
+			}
+
+			combined := content
+			if len(notes) > 0 {
+				if combined != "" {
+					combined += "\n\n"
+				}
+				combined += strings.Join(notes, "\n")
+			}
+			if !supportsVision && !supportsAudio {
 				out = append(out, schema.UserMessage(combined))
 				continue
 			}
-
 			var multi []schema.MessageInputPart
-			if content != "" {
+			if combined != "" {
 				multi = append(multi, schema.MessageInputPart{
 					Type: schema.ChatMessagePartTypeText,
-					Text: content,
+					Text: combined,
 				})
 			}
-			for _, f := range files {
-				if !strings.HasPrefix(strings.ToLower(f.MediaType), "image/") {
-					continue
-				}
-				imgPart := buildInputImagePart(f.MediaType, f.URL)
-				if imgPart != nil {
-					multi = append(multi, schema.MessageInputPart{
-						Type:  schema.ChatMessagePartTypeImageURL,
-						Image: imgPart,
-					})
-				}
-			}
+			multi = append(multi, mediaParts...)
 			if len(multi) == 0 {
-				out = append(out, schema.UserMessage(content))
+				out = append(out, schema.UserMessage(combined))
 			} else {
 				out = append(out, &schema.Message{
 					Role:                  schema.User,
@@ -1088,35 +1155,51 @@ func toSchemaMessages(in []datastream.UIMessage, supportsVision bool) []*schema.
 	return out
 }
 
+func parseBase64DataURLPart(fallbackMediaType, rawURL string) (mimeType, b64 string, ok bool) {
+	if !strings.HasPrefix(rawURL, "data:") {
+		return "", "", false
+	}
+	header, data, found := strings.Cut(strings.TrimPrefix(rawURL, "data:"), ",")
+	if !found || !strings.Contains(strings.ToLower(header), ";base64") || strings.TrimSpace(data) == "" {
+		return "", "", false
+	}
+	mt := strings.TrimSpace(strings.Split(header, ";")[0])
+	if mt == "" {
+		mt = strings.TrimSpace(strings.Split(fallbackMediaType, ";")[0])
+	}
+	return mt, data, true
+}
+
+// buildInputImagePart accepts only server-materialized base64 data URLs.
 func buildInputImagePart(mediaType, rawURL string) *schema.MessageInputImage {
-	if strings.HasPrefix(rawURL, "data:") {
-		header, data, ok := strings.Cut(strings.TrimPrefix(rawURL, "data:"), ",")
-		if ok && strings.Contains(header, ";base64") {
-			mime := strings.TrimSuffix(header, ";base64")
-			if mime == "" {
-				mime = mediaType
-			}
-			b64 := data
-			return &schema.MessageInputImage{
-				MessagePartCommon: schema.MessagePartCommon{
-					Base64Data: &b64,
-					MIMEType:   mime,
-				},
-				Detail: schema.ImageURLDetailAuto,
-			}
-		}
+	mime, b64, ok := parseBase64DataURLPart(mediaType, rawURL)
+	if !ok {
 		return nil
 	}
-	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
-		return nil
-	}
-	u := rawURL
 	return &schema.MessageInputImage{
 		MessagePartCommon: schema.MessagePartCommon{
-			URL:      &u,
-			MIMEType: mediaType,
+			Base64Data: &b64,
+			MIMEType:   mime,
 		},
 		Detail: schema.ImageURLDetailAuto,
+	}
+}
+
+// buildInputAudioPart accepts only server-materialized base64 data URLs in WAV/MP3 formats.
+func buildInputAudioPart(mediaType, rawURL string) *schema.MessageInputAudio {
+	mime, b64, ok := parseBase64DataURLPart(mediaType, rawURL)
+	if !ok {
+		return nil
+	}
+	wireMIME, _, supported := normalizeOpenAIAudioMIME(mime)
+	if !supported {
+		return nil
+	}
+	return &schema.MessageInputAudio{
+		MessagePartCommon: schema.MessagePartCommon{
+			Base64Data: &b64,
+			MIMEType:   wireMIME,
+		},
 	}
 }
 

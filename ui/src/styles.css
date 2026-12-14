@@ -849,6 +849,35 @@ button {
   border: 1px solid var(--ak-border);
 }
 
+.ak-user-audio-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  max-width: 280px;
+}
+
+.ak-user-audio-name {
+  font-family: var(--ak-font-mono);
+  font-size: 11px;
+  color: var(--ak-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ak-user-audio {
+  display: block;
+  width: 100%;
+  max-width: 280px;
+  height: 36px;
+}
+
+.ak-user-audio-missing {
+  opacity: 0.75;
+  font-style: italic;
+}
+
 .ak-msg-avatar {
   width: 26px;
   height: 26px;

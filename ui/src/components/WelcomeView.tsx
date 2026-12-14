@@ -118,6 +118,7 @@ export function WelcomeView({
           {skillsCount > 0 && <span className="ak-cap-chip">Skills {skillsCount}</span>}
           {cmdsCount > 0 && <span className="ak-cap-chip">指令 {cmdsCount}</span>}
           {uiConfig.supportsVision && <span className="ak-cap-chip ak-cap-ok">视觉多模态</span>}
+          {uiConfig.supportsAudio && <span className="ak-cap-chip ak-cap-ok">音频多模态</span>}
           {uiConfig.agentsMDPath && <span className="ak-cap-chip ak-cap-ok">AGENTS.md</span>}
         </div>
       </div>

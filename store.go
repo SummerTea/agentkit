@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,17 +14,61 @@ import (
 	"time"
 )
 
+// StoredAttachment holds lightweight metadata and a storage reference for a message attachment.
+// Raw binary or base64 media payloads are never stored in SessionStore.
+type StoredAttachment struct {
+	ID         string `json:"id,omitempty"`
+	Path       string `json:"path"`
+	Name       string `json:"name,omitempty"`
+	MediaType  string `json:"mediaType,omitempty"`
+	Kind       string `json:"kind,omitempty"` // "image" | "audio" | "file"
+	SizeBytes  int64  `json:"sizeBytes,omitempty"`
+	DurationMs int64  `json:"durationMs,omitempty"`
+	Transcript string `json:"transcript,omitempty"`
+}
+
 // StoredMessage represents a single persisted conversation message.
 type StoredMessage struct {
-	ID         string    `json:"id"`
-	Seq        int       `json:"seq,omitempty"`
-	Role       string    `json:"role"`
-	Content    string    `json:"content"`
-	Reasoning  string    `json:"reasoning,omitempty"`
-	ToolCallID string    `json:"toolCallId,omitempty"`
-	ToolName   string    `json:"toolName,omitempty"`
-	ToolArgs   string    `json:"toolArgs,omitempty"`
-	CreatedAt  time.Time `json:"createdAt"`
+	ID          string             `json:"id"`
+	Seq         int                `json:"seq,omitempty"`
+	Role        string             `json:"role"`
+	Content     string             `json:"content"`
+	Reasoning   string             `json:"reasoning,omitempty"`
+	Attachments []StoredAttachment `json:"attachments,omitempty"`
+	ToolCallID  string             `json:"toolCallId,omitempty"`
+	ToolName    string             `json:"toolName,omitempty"`
+	ToolArgs    string             `json:"toolArgs,omitempty"`
+	CreatedAt   time.Time          `json:"createdAt"`
+}
+
+func cloneStoredMessage(msg StoredMessage) StoredMessage {
+	if len(msg.Attachments) > 0 {
+		msg.Attachments = append([]StoredAttachment(nil), msg.Attachments...)
+	}
+	return msg
+}
+
+func marshalStoredAttachments(atts []StoredAttachment) (string, error) {
+	if len(atts) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(atts)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func unmarshalStoredAttachments(raw string) ([]StoredAttachment, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" || trimmed == "[]" {
+		return nil, nil
+	}
+	var atts []StoredAttachment
+	if err := json.Unmarshal([]byte(trimmed), &atts); err != nil {
+		return nil, err
+	}
+	return atts, nil
 }
 
 // Session represents a persisted conversation thread belonging to an Actor.
@@ -47,6 +92,26 @@ func deriveSessionTitle(msgs []StoredMessage) string {
 			}
 			if title := truncateTitle(content); title != "" {
 				return title
+			}
+			if len(m.Attachments) > 0 {
+				att := m.Attachments[0]
+				if title := truncateTitle(att.Transcript); title != "" {
+					return title
+				}
+				label := strings.TrimSpace(att.Name)
+				if label == "" && att.Path != "" {
+					label = path.Base(att.Path)
+				}
+				prefix := "[附件] "
+				switch strings.ToLower(strings.TrimSpace(att.Kind)) {
+				case "image":
+					prefix = "[图片] "
+				case "audio":
+					prefix = "[音频] "
+				}
+				if title := truncateTitle(prefix + label); title != "" {
+					return title
+				}
 			}
 		}
 	}
@@ -140,7 +205,10 @@ func (m *MemoryStore) GetSession(_ context.Context, sessionID string) (*Session,
 	if cp.Title == "" {
 		cp.Title = deriveSessionTitle(s.Messages)
 	}
-	cp.Messages = append([]StoredMessage(nil), s.Messages...)
+	cp.Messages = make([]StoredMessage, len(s.Messages))
+	for i, msg := range s.Messages {
+		cp.Messages[i] = cloneStoredMessage(msg)
+	}
 	return &cp, true, nil
 }
 
@@ -181,7 +249,7 @@ func (m *MemoryStore) AppendMessages(_ context.Context, sessionID, actorID strin
 		if msg.Seq <= 0 {
 			msg.Seq = maxSeq + i + 1
 		}
-		s.Messages = append(s.Messages, msg)
+		s.Messages = append(s.Messages, cloneStoredMessage(msg))
 	}
 	if s.Title == "" {
 		s.Title = deriveSessionTitle(s.Messages)
@@ -218,7 +286,7 @@ func (m *MemoryStore) ReplaceMessages(_ context.Context, sessionID, actorID stri
 		if msg.Seq <= 0 {
 			msg.Seq = i + 1
 		}
-		replaced[i] = msg
+		replaced[i] = cloneStoredMessage(msg)
 	}
 	s.Messages = replaced
 	if s.Title == "" {
@@ -501,6 +569,7 @@ func (s *SQLStore) InitSchema(ctx context.Context) error {
 			role VARCHAR(32) NOT NULL,
 			content TEXT NOT NULL,
 			reasoning TEXT NOT NULL DEFAULT '',
+			attachments_json TEXT NOT NULL DEFAULT '',
 			tool_call_id VARCHAR(128) NOT NULL DEFAULT '',
 			tool_name VARCHAR(128) NOT NULL DEFAULT '',
 			tool_args TEXT NOT NULL DEFAULT '',
@@ -550,7 +619,44 @@ func (s *SQLStore) InitSchema(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return s.ensureMessagesAttachmentsColumn(ctx)
+}
+
+func (s *SQLStore) ensureMessagesAttachmentsColumn(ctx context.Context) error {
+	table := s.tablePrefix + "messages"
+	if s.dialect == DialectPostgres {
+		_, err := s.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS attachments_json TEXT NOT NULL DEFAULT ''`, table))
+		return err
+	}
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return err
+	}
+	hasCol := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if strings.EqualFold(name, "attachments_json") {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if hasCol {
+		return nil
+	}
+	_, err = s.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN attachments_json TEXT NOT NULL DEFAULT ''`, table))
+	return err
 }
 
 func (s *SQLStore) GetSession(ctx context.Context, sessionID string) (*Session, bool, error) {
@@ -569,7 +675,7 @@ func (s *SQLStore) GetSession(ctx context.Context, sessionID string) (*Session, 
 
 	rows, err := s.db.QueryContext(
 		ctx,
-		s.rebind(fmt.Sprintf(`SELECT id, seq, role, content, reasoning, tool_call_id, tool_name, tool_args, created_at FROM %smessages WHERE session_id = ? ORDER BY seq ASC, created_at ASC`, s.tablePrefix)),
+		s.rebind(fmt.Sprintf(`SELECT id, seq, role, content, reasoning, attachments_json, tool_call_id, tool_name, tool_args, created_at FROM %smessages WHERE session_id = ? ORDER BY seq ASC, created_at ASC`, s.tablePrefix)),
 		sessionID,
 	)
 	if err != nil {
@@ -579,9 +685,15 @@ func (s *SQLStore) GetSession(ctx context.Context, sessionID string) (*Session, 
 
 	for rows.Next() {
 		var msg StoredMessage
-		if err := rows.Scan(&msg.ID, &msg.Seq, &msg.Role, &msg.Content, &msg.Reasoning, &msg.ToolCallID, &msg.ToolName, &msg.ToolArgs, &msg.CreatedAt); err != nil {
+		var attJSON sql.NullString
+		if err := rows.Scan(&msg.ID, &msg.Seq, &msg.Role, &msg.Content, &msg.Reasoning, &attJSON, &msg.ToolCallID, &msg.ToolName, &msg.ToolArgs, &msg.CreatedAt); err != nil {
 			return nil, false, err
 		}
+		atts, err := unmarshalStoredAttachments(attJSON.String)
+		if err != nil {
+			return nil, false, fmt.Errorf("agentkit: decode message attachments: %w", err)
+		}
+		msg.Attachments = atts
 		sess.Messages = append(sess.Messages, msg)
 	}
 	if sess.Title == "" {
@@ -645,7 +757,7 @@ func (s *SQLStore) AppendMessages(ctx context.Context, sessionID, actorID string
 		return err
 	}
 
-	insertMsg := s.rebind(fmt.Sprintf(`INSERT INTO %smessages (id, session_id, seq, role, content, reasoning, tool_call_id, tool_name, tool_args, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, s.tablePrefix))
+	insertMsg := s.rebind(fmt.Sprintf(`INSERT INTO %smessages (id, session_id, seq, role, content, reasoning, attachments_json, tool_call_id, tool_name, tool_args, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, s.tablePrefix))
 	for i, msg := range msgs {
 		id := msg.ID
 		if id == "" {
@@ -659,7 +771,11 @@ func (s *SQLStore) AppendMessages(ctx context.Context, sessionID, actorID string
 		if ts.IsZero() {
 			ts = now
 		}
-		if _, err := tx.ExecContext(ctx, insertMsg, id, sessionID, seq, msg.Role, msg.Content, msg.Reasoning, msg.ToolCallID, msg.ToolName, msg.ToolArgs, ts); err != nil {
+		attJSON, err := marshalStoredAttachments(msg.Attachments)
+		if err != nil {
+			return fmt.Errorf("agentkit: encode message attachments: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, insertMsg, id, sessionID, seq, msg.Role, msg.Content, msg.Reasoning, attJSON, msg.ToolCallID, msg.ToolName, msg.ToolArgs, ts); err != nil {
 			return err
 		}
 	}
@@ -718,7 +834,7 @@ func (s *SQLStore) ReplaceMessages(ctx context.Context, sessionID, actorID strin
 		return err
 	}
 
-	insertMsg := s.rebind(fmt.Sprintf(`INSERT INTO %smessages (id, session_id, seq, role, content, reasoning, tool_call_id, tool_name, tool_args, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, s.tablePrefix))
+	insertMsg := s.rebind(fmt.Sprintf(`INSERT INTO %smessages (id, session_id, seq, role, content, reasoning, attachments_json, tool_call_id, tool_name, tool_args, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, s.tablePrefix))
 	for i, msg := range msgs {
 		id := msg.ID
 		if id == "" {
@@ -732,7 +848,11 @@ func (s *SQLStore) ReplaceMessages(ctx context.Context, sessionID, actorID strin
 		if ts.IsZero() {
 			ts = now.Add(time.Duration(i) * time.Millisecond)
 		}
-		if _, err := tx.ExecContext(ctx, insertMsg, id, sessionID, seq, msg.Role, msg.Content, msg.Reasoning, msg.ToolCallID, msg.ToolName, msg.ToolArgs, ts); err != nil {
+		attJSON, err := marshalStoredAttachments(msg.Attachments)
+		if err != nil {
+			return fmt.Errorf("agentkit: encode message attachments: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, insertMsg, id, sessionID, seq, msg.Role, msg.Content, msg.Reasoning, attJSON, msg.ToolCallID, msg.ToolName, msg.ToolArgs, ts); err != nil {
 			return err
 		}
 	}
