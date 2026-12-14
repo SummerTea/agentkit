@@ -1,10 +1,12 @@
 package datastream
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -68,6 +70,44 @@ func TestWriterHeadersFramingAndFlushPenetration(t *testing.T) {
 	}
 	if frames[2] != "data: [DONE]" {
 		t.Fatalf("expected terminal data: [DONE], got %q", frames[2])
+	}
+}
+
+func TestWriterHeartbeatAndConcurrentWrites(t *testing.T) {
+	rec := httptest.NewRecorder()
+	sw := NewWriter(rec)
+	if err := sw.WriteComment("hello\nworld"); err != nil {
+		t.Fatalf("WriteComment: %v", err)
+	}
+	stop := sw.StartHeartbeat(context.Background(), 15*time.Millisecond)
+
+	// Wait long enough for at least one idle ping frame.
+	time.Sleep(55 * time.Millisecond)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = sw.WriteChunk(TextDeltaChunk{Type: "text-delta", ID: "t1", Delta: "x"})
+		}()
+	}
+	wg.Wait()
+	stop()
+	snapLen := rec.Body.Len()
+	time.Sleep(35 * time.Millisecond)
+	if rec.Body.Len() != snapLen {
+		t.Fatalf("expected no heartbeat writes after stop(), grew from %d to %d", snapLen, rec.Body.Len())
+	}
+	if err := sw.WriteDone(); err != nil {
+		t.Fatalf("WriteDone: %v", err)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, ": hello world\n\n") {
+		t.Fatalf("expected sanitized comment frame, got %q", body)
+	}
+	if !strings.Contains(body, ": ping\n\n") {
+		t.Fatalf("expected idle heartbeat ping frame, got %q", body)
 	}
 }
 

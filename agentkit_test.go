@@ -3227,3 +3227,348 @@ func TestServerHistoryMediaSecurityAndRegenerateGuards(t *testing.T) {
 		t.Fatalf("expected per-turn ASR cap note in model input, got: %s", capText.String())
 	}
 }
+
+type scriptedStreamFunc func(ctx context.Context, in []*schema.Message) (*schema.StreamReader[*schema.Message], error)
+
+type resilienceMockModel struct {
+	fn scriptedStreamFunc
+}
+
+func (m *resilienceMockModel) Generate(ctx context.Context, in []*schema.Message, _ ...model.Option) (*schema.Message, error) {
+	sr, err := m.fn(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	defer sr.Close()
+	var text strings.Builder
+	for {
+		chunk, rerr := sr.Recv()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
+		if chunk != nil {
+			text.WriteString(chunk.Content)
+		}
+	}
+	return schema.AssistantMessage(text.String(), nil), nil
+}
+
+func (m *resilienceMockModel) Stream(ctx context.Context, in []*schema.Message, _ ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	return m.fn(ctx, in)
+}
+
+func (m *resilienceMockModel) WithTools(_ []*schema.ToolInfo) (model.ToolCallingChatModel, error) {
+	return m, nil
+}
+
+type callbackResponseWriter struct {
+	*httptest.ResponseRecorder
+	match   string
+	once    sync.Once
+	onMatch func()
+}
+
+func (w *callbackResponseWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(p)
+	if w.match != "" && strings.Contains(string(p), w.match) {
+		w.once.Do(w.onMatch)
+	}
+	return n, err
+}
+
+func TestSessionResilienceCancelErrorSlotAndRegenerate(t *testing.T) {
+	newAgent := func(store SessionStore, audit AuditStore, fn scriptedStreamFunc) *Agent {
+		t.Helper()
+		a, err := newWithEngine(Config{
+			Name:         "resilience-test",
+			SessionStore: store,
+			AuditStore:   audit,
+			ActorResolver: func(_ context.Context, r *http.Request) (Actor, error) {
+				id := r.Header.Get("X-Actor")
+				if id == "" {
+					id = "alice"
+				}
+				return Actor{ID: id, Name: id}, nil
+			},
+		}, engine.NewWithModel(&resilienceMockModel{fn: fn}))
+		if err != nil {
+			t.Fatalf("newWithEngine: %v", err)
+		}
+		return a
+	}
+
+	t.Run("empty_cancel_persists_user_and_placeholder", func(t *testing.T) {
+		store := NewMemoryStore()
+		started := make(chan struct{})
+		a := newAgent(store, store, func(ctx context.Context, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+			sr, sw := schema.Pipe[*schema.Message](1)
+			go func() {
+				defer sw.Close()
+				close(started)
+				<-ctx.Done()
+				sw.Send(nil, ctx.Err())
+			}()
+			return sr, nil
+		})
+		defer func() { _ = a.Close() }()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			req := httptest.NewRequest(http.MethodPost, "/api/chat",
+				strings.NewReader(`{"id":"s-empty","message":{"id":"u1","role":"user","content":"wait forever"}}`)).WithContext(ctx)
+			a.Handler().ServeHTTP(httptest.NewRecorder(), req)
+		}()
+		<-started
+		cancel()
+		<-done
+
+		sess, ok, err := store.GetSession(context.Background(), "s-empty")
+		if err != nil || !ok || len(sess.Messages) != 2 {
+			t.Fatalf("expected 2 persisted messages on empty cancel, got ok=%v err=%v msgs=%+v", ok, err, sess)
+		}
+		if sess.Messages[0].Role != "user" || sess.Messages[1].Role != "assistant" || sess.Messages[1].Content != "[已停止生成]" {
+			t.Fatalf("unexpected empty-cancel history: %+v", sess.Messages)
+		}
+		auds, _ := store.ListAudits(context.Background(), AuditQuery{SessionID: "s-empty", Action: "run.error", Limit: 5})
+		if len(auds) == 0 || auds[0].Status != "canceled" {
+			t.Fatalf("expected canceled audit entry, got %+v", auds)
+		}
+	})
+
+	t.Run("sse_write_error_flushes_partial_assistant_with_suffix", func(t *testing.T) {
+		store := NewMemoryStore()
+		a := newAgent(store, store, func(_ context.Context, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+			sr, sw := schema.Pipe[*schema.Message](2)
+			go func() {
+				defer sw.Close()
+				sw.Send(&schema.Message{Role: schema.Assistant, Content: "第一步排查"}, nil)
+				sw.Send(&schema.Message{Role: schema.Assistant, Content: "继续排查"}, nil)
+			}()
+			return sr, nil
+		})
+		defer func() { _ = a.Close() }()
+
+		fw := &failOnSubstringResponseWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			match:            "继续排查",
+			writeErr:         errors.New("broken pipe"),
+		}
+		a.Handler().ServeHTTP(fw, httptest.NewRequest(http.MethodPost, "/api/chat",
+			strings.NewReader(`{"id":"s-partial","message":{"id":"u1","role":"user","content":"diagnose"}}`)))
+
+		sess, ok, err := store.GetSession(context.Background(), "s-partial")
+		if err != nil || !ok || len(sess.Messages) != 2 {
+			t.Fatalf("expected 2 messages persisted on SSE write error, got ok=%v err=%v sess=%+v", ok, err, sess)
+		}
+		got := sess.Messages[1].Content
+		if !strings.Contains(got, "第一步排查") || !strings.HasSuffix(got, "[已停止生成]") {
+			t.Fatalf("expected partial text with canceled suffix, got %q", got)
+		}
+	})
+
+	t.Run("mid_run_upstream_error_after_tool_persists_progress", func(t *testing.T) {
+		store := NewMemoryStore()
+		var step atomic.Int32
+		idx0 := 0
+		a := newAgent(store, store, func(_ context.Context, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+			if step.Add(1) == 1 {
+				return schema.StreamReaderFromArray([]*schema.Message{{
+					Role: schema.Assistant,
+					ToolCalls: []schema.ToolCall{{
+						Index:    &idx0,
+						ID:       "call_chk",
+						Type:     "function",
+						Function: schema.FunctionCall{Name: "check_node", Arguments: `{}`},
+					}},
+				}}), nil
+			}
+			return nil, errors.New("upstream status 502 bad gateway")
+		})
+		defer func() { _ = a.Close() }()
+		a.RegisterTools(&FuncTool{
+			ToolName:   "check_node",
+			ToolDesc:   "check node status",
+			IsReadOnly: true,
+			Handler:    func(_ context.Context, _ json.RawMessage) (string, error) { return `{"node":"ok"}`, nil },
+		})
+
+		rec := httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/chat",
+			strings.NewReader(`{"id":"s-tool-err","message":{"id":"u1","role":"user","content":"check"}}`)))
+
+		sess, ok, err := store.GetSession(context.Background(), "s-tool-err")
+		if err != nil || !ok || len(sess.Messages) != 3 {
+			t.Fatalf("expected user + tool + interrupted assistant persisted, got ok=%v err=%v sess=%+v", ok, err, sess)
+		}
+		if sess.Messages[1].Role != "tool" || !strings.Contains(sess.Messages[1].Content, `"node":"ok"`) {
+			t.Fatalf("expected persisted tool message, got %+v", sess.Messages[1])
+		}
+		if sess.Messages[2].Role != "assistant" || sess.Messages[2].Content != "[生成因异常中断]" {
+			t.Fatalf("expected error interruption marker, got %+v", sess.Messages[2])
+		}
+	})
+
+	t.Run("regenerate_keeps_old_reply_on_zero_progress_error_and_replaces_on_partial_cancel", func(t *testing.T) {
+		store := NewMemoryStore()
+		var call atomic.Int32
+		a := newAgent(store, store, func(_ context.Context, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+			switch call.Add(1) {
+			case 1:
+				return schema.StreamReaderFromArray([]*schema.Message{schema.AssistantMessage("GOOD_PREVIOUS_ANSWER", nil)}), nil
+			case 2:
+				return nil, errors.New("upstream status 502")
+			default:
+				sr, sw := schema.Pipe[*schema.Message](2)
+				go func() {
+					defer sw.Close()
+					sw.Send(&schema.Message{Role: schema.Assistant, Content: "NEW_PARTIAL"}, nil)
+					sw.Send(&schema.Message{Role: schema.Assistant, Content: "CUT_HERE"}, nil)
+				}()
+				return sr, nil
+			}
+		})
+		defer func() { _ = a.Close() }()
+
+		a.Handler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/chat",
+			strings.NewReader(`{"id":"s-reg-safe","message":{"id":"u1","role":"user","content":"explain"}}`)))
+		a.Handler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/chat",
+			strings.NewReader(`{"id":"s-reg-safe","trigger":"regenerate-message"}`)))
+
+		sess, ok, err := store.GetSession(context.Background(), "s-reg-safe")
+		if err != nil || !ok || len(sess.Messages) != 2 || sess.Messages[1].Content != "GOOD_PREVIOUS_ANSWER" {
+			t.Fatalf("expected prior answer preserved on zero-progress regen error, got ok=%v err=%v sess=%+v", ok, err, sess)
+		}
+
+		fw := &failOnSubstringResponseWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			match:            "CUT_HERE",
+			writeErr:         errors.New("broken pipe"),
+		}
+		a.Handler().ServeHTTP(fw, httptest.NewRequest(http.MethodPost, "/api/chat",
+			strings.NewReader(`{"id":"s-reg-safe","trigger":"regenerate-message"}`)))
+
+		sess2, ok, err := store.GetSession(context.Background(), "s-reg-safe")
+		if err != nil || !ok || len(sess2.Messages) != 2 || !strings.Contains(sess2.Messages[1].Content, "NEW_PARTIAL") || !strings.HasSuffix(sess2.Messages[1].Content, "[已停止生成]") {
+			t.Fatalf("expected regen partial cancel to replace with partial+suffix, got ok=%v err=%v sess=%+v", ok, err, sess2)
+		}
+	})
+
+	t.Run("same_actor_barge_in_cancels_and_reads_persisted_partial_and_blocks_cross_actor", func(t *testing.T) {
+		store := NewMemoryStore()
+		turn1Streaming := make(chan struct{})
+		var secondInput []*schema.Message
+		var mu sync.Mutex
+		var call atomic.Int32
+		a := newAgent(store, store, func(ctx context.Context, in []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+			if call.Add(1) == 1 {
+				sr, sw := schema.Pipe[*schema.Message](2)
+				go func() {
+					defer sw.Close()
+					sw.Send(&schema.Message{Role: schema.Assistant, Content: "OLD_HALF"}, nil)
+					<-ctx.Done()
+					sw.Send(nil, ctx.Err())
+				}()
+				return sr, nil
+			}
+			mu.Lock()
+			secondInput = append([]*schema.Message(nil), in...)
+			mu.Unlock()
+			return schema.StreamReaderFromArray([]*schema.Message{schema.AssistantMessage("SECOND_OK", nil)}), nil
+		})
+		defer func() { _ = a.Close() }()
+
+		done1 := make(chan struct{})
+		notifyW := &callbackResponseWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			match:            "OLD_HALF",
+			onMatch:          func() { close(turn1Streaming) },
+		}
+		go func() {
+			defer close(done1)
+			a.Handler().ServeHTTP(notifyW, httptest.NewRequest(http.MethodPost, "/api/chat",
+				strings.NewReader(`{"id":"s-barge","message":{"id":"u1","role":"user","content":"first"}}`)))
+		}()
+		<-turn1Streaming
+
+		// Cross-actor chat and delete must return 403 without canceling Alice's active run.
+		bobChat := httptest.NewRequest(http.MethodPost, "/api/chat",
+			strings.NewReader(`{"id":"s-barge","message":{"id":"ub","role":"user","content":"hijack"}}`))
+		bobChat.Header.Set("X-Actor", "bob")
+		recBobChat := httptest.NewRecorder()
+		a.Handler().ServeHTTP(recBobChat, bobChat)
+		if recBobChat.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-actor chat on busy session, got %d", recBobChat.Code)
+		}
+		bobDel := httptest.NewRequest(http.MethodDelete, "/api/sessions/s-barge", nil)
+		bobDel.Header.Set("X-Actor", "bob")
+		recBobDel := httptest.NewRecorder()
+		a.Handler().ServeHTTP(recBobDel, bobDel)
+		if recBobDel.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-actor delete on busy session, got %d", recBobDel.Code)
+		}
+		select {
+		case <-done1:
+			t.Fatal("cross-actor request canceled Alice's active run")
+		default:
+		}
+
+		// Same-actor follow-up cancels run 1, waits for partial persistence, and sees OLD_HALF in history.
+		rec2 := httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/chat",
+			strings.NewReader(`{"id":"s-barge","message":{"id":"u2","role":"user","content":"second"}}`)))
+		<-done1
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("expected 200 on same-actor follow-up, got %d %s", rec2.Code, rec2.Body.String())
+		}
+		mu.Lock()
+		var sawOldHalf bool
+		for _, m := range secondInput {
+			if m.Role == schema.Assistant && strings.Contains(m.Content, "OLD_HALF") && strings.HasSuffix(m.Content, "[已停止生成]") {
+				sawOldHalf = true
+			}
+		}
+		mu.Unlock()
+		if !sawOldHalf {
+			t.Fatalf("expected follow-up model input to contain persisted partial assistant reply, got %+v", secondInput)
+		}
+	})
+
+	t.Run("delete_during_active_run_leaves_no_ghost_session", func(t *testing.T) {
+		store := NewMemoryStore()
+		started := make(chan struct{})
+		a := newAgent(store, store, func(ctx context.Context, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+			sr, sw := schema.Pipe[*schema.Message](1)
+			go func() {
+				defer sw.Close()
+				close(started)
+				<-ctx.Done()
+				sw.Send(nil, ctx.Err())
+			}()
+			return sr, nil
+		})
+		defer func() { _ = a.Close() }()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.Handler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/chat",
+				strings.NewReader(`{"id":"s-del-race","message":{"id":"u1","role":"user","content":"running"}}`)))
+		}()
+		<-started
+
+		recDel := httptest.NewRecorder()
+		a.Handler().ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, "/api/sessions/s-del-race", nil))
+		<-done
+		if recDel.Code != http.StatusNoContent {
+			t.Fatalf("expected 204 deleting active session, got %d %s", recDel.Code, recDel.Body.String())
+		}
+		if sess, ok, _ := store.GetSession(context.Background(), "s-del-race"); ok || sess != nil {
+			t.Fatalf("expected deleted session to remain absent (no ghost write), got %+v", sess)
+		}
+	})
+}

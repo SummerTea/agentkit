@@ -256,6 +256,21 @@ type actorQuotaState struct {
 	window   []time.Time
 }
 
+type activeSessionSlot struct {
+	actorID string
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
+const (
+	defaultSessionWaitTimeout      = 2 * time.Second
+	defaultSSEHeartbeatInterval    = 15 * time.Second
+	interruptedPlaceholderCanceled = "[已停止生成]"
+	interruptedSuffixCanceled      = "\n\n[已停止生成]"
+	interruptedPlaceholderError    = "[生成因异常中断]"
+	interruptedSuffixError         = "\n\n[生成因异常中断]"
+)
+
 // Handler is a multi-instance-safe net/http.Handler for a single Agent.
 type Handler struct {
 	deps       Dependencies
@@ -269,6 +284,12 @@ type Handler struct {
 
 	resumingMu sync.Mutex
 	resuming   map[string]struct{}
+
+	sessionsMu         sync.Mutex
+	sessions           map[string]*activeSessionSlot
+	sessionWaitTimeout time.Duration
+	heartbeatInterval  time.Duration
+
 	gzipCache     sync.Map // cacheKey -> []byte compressed bytes for immutable UI assets
 	customCSSOnce sync.Once
 	customCSSBody []byte
@@ -283,6 +304,7 @@ func New(deps Dependencies) (*Handler, error) {
 		deps:     deps,
 		quotas:   make(map[string]*actorQuotaState),
 		resuming: make(map[string]struct{}),
+		sessions: make(map[string]*activeSessionSlot),
 	}
 	if !deps.UI.DisableUI && deps.UIFS != nil {
 		sub, err := fs.Sub(deps.UIFS, "ui/dist")
@@ -698,6 +720,128 @@ func (h *Handler) tryClaimResume(checkpointID string) (func(), bool) {
 	}, true
 }
 
+func (h *Handler) getSessionWaitTimeout() time.Duration {
+	if h.sessionWaitTimeout > 0 {
+		return h.sessionWaitTimeout
+	}
+	return defaultSessionWaitTimeout
+}
+
+func (h *Handler) getSSEHeartbeatInterval() time.Duration {
+	if h.heartbeatInterval < 0 {
+		return 0
+	}
+	if h.heartbeatInterval > 0 {
+		return h.heartbeatInterval
+	}
+	return defaultSSEHeartbeatInterval
+}
+
+// acquireSessionSlot serializes mutating operations on a single session within this Handler instance.
+// Lock hierarchy across Handler maps is strictly: quota -> resuming -> sessions.
+// Ownership (existing.actorID == actorID) is verified before signaling cancellation so one actor
+// cannot disrupt another actor's active stream.
+func (h *Handler) acquireSessionSlot(
+	parentCtx context.Context,
+	sessionID string,
+	actorID string,
+	cancelExisting bool,
+) (slotCtx context.Context, release func(), errStatus int, errMsg string) {
+	if sessionID == "" {
+		return parentCtx, func() {}, 0, ""
+	}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	for {
+		h.sessionsMu.Lock()
+		if h.sessions == nil {
+			h.sessions = make(map[string]*activeSessionSlot)
+		}
+		existing, busy := h.sessions[sessionID]
+		if !busy {
+			ctx, cancel := context.WithCancel(parentCtx)
+			slot := &activeSessionSlot{
+				actorID: actorID,
+				cancel:  cancel,
+				done:    make(chan struct{}),
+			}
+			h.sessions[sessionID] = slot
+			h.sessionsMu.Unlock()
+
+			var once sync.Once
+			rel := func() {
+				once.Do(func() {
+					cancel()
+					h.sessionsMu.Lock()
+					if h.sessions[sessionID] == slot {
+						delete(h.sessions, sessionID)
+					}
+					close(slot.done)
+					h.sessionsMu.Unlock()
+				})
+			}
+			return ctx, rel, 0, ""
+		}
+		if existing.actorID != "" && existing.actorID != actorID {
+			h.sessionsMu.Unlock()
+			return nil, nil, http.StatusForbidden, "forbidden"
+		}
+		cancelFn := existing.cancel
+		waitCh := existing.done
+		h.sessionsMu.Unlock()
+
+		if cancelExisting && cancelFn != nil {
+			cancelFn()
+		}
+		if timer == nil {
+			timer = time.NewTimer(h.getSessionWaitTimeout())
+		}
+		select {
+		case <-waitCh:
+			continue
+		case <-timer.C:
+			return nil, nil, http.StatusConflict, "previous session operation is still finishing, please retry"
+		case <-parentCtx.Done():
+			return nil, nil, 0, ""
+		}
+	}
+}
+
+func finalizeInterruptedProduced(res *engine.RunResult, canceled bool) []engine.RecordedMessage {
+	placeholder := interruptedPlaceholderError
+	suffix := interruptedSuffixError
+	if canceled {
+		placeholder = interruptedPlaceholderCanceled
+		suffix = interruptedSuffixCanceled
+	}
+	var out []engine.RecordedMessage
+	if res != nil && len(res.Produced) > 0 {
+		out = make([]engine.RecordedMessage, len(res.Produced))
+		copy(out, res.Produced)
+	}
+	if len(out) > 0 && out[len(out)-1].Role == "assistant" {
+		last := &out[len(out)-1]
+		trimmed := strings.TrimSpace(last.Content)
+		switch {
+		case trimmed == "":
+			last.Content = placeholder
+		case !strings.HasSuffix(trimmed, placeholder):
+			last.Content = last.Content + suffix
+		}
+		return out
+	}
+	return append(out, engine.RecordedMessage{
+		ID:      "msg_" + nextServerRunID(),
+		Role:    "assistant",
+		Content: placeholder,
+	})
+}
+
 func (h *Handler) acquireRunQuota(actorID string) (release func(), reason string, allowed bool) {
 	if h.deps.MaxConcurrentRunsPerActor <= 0 && h.deps.RateLimitPerMinute <= 0 {
 		return func() {}, "", true
@@ -965,7 +1109,16 @@ func (h *Handler) handleCompactSession(w http.ResponseWriter, r *http.Request, s
 		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "session compaction not supported by store"})
 		return
 	}
-	sess, found, err := h.deps.GetSession(r.Context(), sessionID)
+	slotCtx, releaseSession, slotStatus, slotMsg := h.acquireSessionSlot(r.Context(), sessionID, actor.ID, false)
+	if releaseSession == nil {
+		if slotStatus != 0 {
+			writeJSON(w, slotStatus, map[string]string{"error": slotMsg})
+		}
+		return
+	}
+	defer releaseSession()
+
+	sess, found, err := h.deps.GetSession(slotCtx, sessionID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load session"})
 		return
@@ -986,16 +1139,16 @@ func (h *Handler) handleCompactSession(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 
-	sysPrompt, _ := h.deps.BuildPrompt(r.Context(), actor, nil)
+	sysPrompt, _ := h.deps.BuildPrompt(slotCtx, actor, nil)
 	beforeUsage := h.estimateStoredUsage(sysPrompt, sess.Messages)
 
-	compacted, didCompact, err := h.compactStoredMessages(r.Context(), sess.Messages, actor, sessionID)
+	compacted, didCompact, err := h.compactStoredMessages(slotCtx, sess.Messages, actor, sessionID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "compaction failed: " + err.Error()})
 		return
 	}
 	if didCompact {
-		if err := h.deps.ReplaceSession(r.Context(), sessionID, actor.ID, compacted...); err != nil {
+		if err := h.deps.ReplaceSession(slotCtx, sessionID, actor.ID, compacted...); err != nil {
 			if errors.Is(err, ErrForbidden) {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 				return
@@ -1003,7 +1156,7 @@ func (h *Handler) handleCompactSession(w http.ResponseWriter, r *http.Request, s
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save compacted session"})
 			return
 		}
-		h.emitAudit(r.Context(), AuditEntry{
+		h.emitAudit(slotCtx, AuditEntry{
 			SessionID: sessionID,
 			Actor:     actor,
 			Action:    "session.compact",
@@ -1038,9 +1191,18 @@ func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request, se
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
 		return
 	}
-	if err := h.deps.DeleteSession(r.Context(), sessionID, actor.ID); err != nil {
+	slotCtx, releaseSession, slotStatus, slotMsg := h.acquireSessionSlot(r.Context(), sessionID, actor.ID, true)
+	if releaseSession == nil {
+		if slotStatus != 0 {
+			writeJSON(w, slotStatus, map[string]string{"error": slotMsg})
+		}
+		return
+	}
+	defer releaseSession()
+
+	if err := h.deps.DeleteSession(slotCtx, sessionID, actor.ID); err != nil {
 		if errors.Is(err, ErrForbidden) {
-			h.emitAudit(r.Context(), AuditEntry{
+			h.emitAudit(slotCtx, AuditEntry{
 				SessionID: sessionID,
 				Actor:     actor,
 				Action:    "session.delete",
@@ -1053,7 +1215,7 @@ func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request, se
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete session"})
 		return
 	}
-	h.clearPendingInterrupt(r.Context(), sessionID, "")
+	h.clearPendingInterrupt(slotCtx, sessionID, "")
 	if h.deps.Uploads != nil {
 		_ = h.deps.Uploads.DeleteSession(actor.ID, sessionID)
 	}
@@ -1531,35 +1693,44 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": parseErr.Error()})
 		return
 	}
+	if input.ID == "" {
+		input.ID = "sess-" + nextServerRunID()
+	}
+	slotCtx, releaseSession, slotStatus, slotMsg := h.acquireSessionSlot(r.Context(), input.ID, actor.ID, true)
+	if releaseSession == nil {
+		if slotStatus != 0 {
+			writeJSON(w, slotStatus, map[string]string{"error": slotMsg})
+		}
+		return
+	}
+	defer releaseSession()
+
 	var priorHistory []SessionMessage
-	if input.ID != "" {
-		existing, found, err := h.deps.GetSession(r.Context(), input.ID)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load session"})
+	existing, found, err := h.deps.GetSession(slotCtx, input.ID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load session"})
+		return
+	}
+	if found && existing != nil {
+		if existing.ActorID != "" && existing.ActorID != actor.ID {
+			h.emitAudit(slotCtx, AuditEntry{
+				SessionID: input.ID,
+				Actor:     actor,
+				Action:    "session.chat",
+				Status:    "denied",
+				Err:       "cross-actor session access",
+			})
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 			return
 		}
-		if found && existing != nil {
-			if existing.ActorID != "" && existing.ActorID != actor.ID {
-				h.emitAudit(r.Context(), AuditEntry{
-					SessionID: input.ID,
-					Actor:     actor,
-					Action:    "session.chat",
-					Status:    "denied",
-					Err:       "cross-actor session access",
-				})
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-				return
-			}
-			priorHistory = cloneSessionMessages(existing.Messages)
-		}
-	} else {
-		input.ID = "sess-" + nextServerRunID()
+		priorHistory = cloneSessionMessages(existing.Messages)
 	}
 
 	modelName, supportsVision, contextWindow, autoCompactThreshold := h.llmInfo()
 	mediaPol := h.mediaPolicy(supportsVision)
 
 	var currentUserStored SessionMessage
+	var originalTail []SessionMessage
 	var turnAttachments []datastream.WorkspaceAttachment
 	var inlineOnlyParts []datastream.UIMessagePart
 	var userTextForRun string
@@ -1594,13 +1765,14 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		currentUserStored = cloneSessionMessage(priorHistory[lastUserIdx])
+		originalTail = cloneSessionMessages(priorHistory[lastUserIdx+1:])
 		priorHistory = cloneSessionMessages(priorHistory[:lastUserIdx])
 		turnAttachments = sessionAttachmentsToWorkspace(currentUserStored.Attachments)
 		userTextForRun = currentUserStored.Content
 	} else {
 		var attStatus int
 		var attErr error
-		turnAttachments, inlineOnlyParts, attStatus, attErr = h.prepareTurnAttachments(r.Context(), actor, input.ID, input.Attachments, userMsg, mediaPol)
+		turnAttachments, inlineOnlyParts, attStatus, attErr = h.prepareTurnAttachments(slotCtx, actor, input.ID, input.Attachments, userMsg, mediaPol)
 		if attErr != nil {
 			writeJSON(w, attStatus, map[string]string{"error": attErr.Error()})
 			return
@@ -1619,7 +1791,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sysPrompt, err := h.deps.BuildPrompt(r.Context(), actor, input.PageContext)
+	sysPrompt, err := h.deps.BuildPrompt(slotCtx, actor, input.PageContext)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to build system prompt"})
 		return
@@ -1631,17 +1803,9 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if isRegenerate {
-		truncated := append(cloneSessionMessages(priorHistory), currentUserStored)
-		if err := h.deps.ReplaceSession(r.Context(), input.ID, actor.ID, truncated...); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to truncate session for regeneration"})
-			return
-		}
-	}
-
 	runID := nextServerRunID()
 	start := time.Now()
-	h.emitAudit(r.Context(), AuditEntry{
+	h.emitAudit(slotCtx, AuditEntry{
 		SessionID: input.ID,
 		RunID:     runID,
 		Actor:     actor,
@@ -1652,20 +1816,24 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	sw := datastream.NewWriter(w)
 	defer func() { _ = sw.WriteDone() }()
+	stopHeartbeat := sw.StartHeartbeat(slotCtx, h.getSSEHeartbeatInterval())
+	defer stopHeartbeat()
 
-	h.clearPendingInterrupt(r.Context(), input.ID, "")
-	guard := h.prepareRunGuardrails(r.Context(), actor, input.ID, runID, modelName, input.ApprovalMode)
+	h.clearPendingInterrupt(slotCtx, input.ID, "")
+	guard := h.prepareRunGuardrails(slotCtx, actor, input.ID, runID, modelName, input.ApprovalMode)
 
 	// Automatic context compaction runs strictly against server-managed session history.
+	autoCompacted := false
 	if autoCompactThreshold > 0 && len(priorHistory)+1 > 4 {
 		estSlice := append(cloneSessionMessages(priorHistory), currentUserStored)
 		est := h.estimateStoredUsage(sysPrompt, estSlice)
 		if float64(est.TotalTokens)/float64(contextWindow) >= autoCompactThreshold {
-			if compactedPrior, did, cerr := h.compactStoredMessagesWithTail(r.Context(), priorHistory, 3, actor, input.ID, "### 上下文已自动压缩摘要\n\n"); cerr == nil && did {
+			if compactedPrior, did, cerr := h.compactStoredMessagesWithTail(slotCtx, priorHistory, 3, actor, input.ID, "### 上下文已自动压缩摘要\n\n"); cerr == nil && did {
 				afterSlice := append(cloneSessionMessages(compactedPrior), currentUserStored)
 				afterTok := h.estimateStoredUsage(sysPrompt, afterSlice).TotalTokens
 				priorHistory = compactedPrior
-				h.emitAudit(r.Context(), AuditEntry{
+				autoCompacted = true
+				h.emitAudit(slotCtx, AuditEntry{
 					SessionID: input.ID,
 					RunID:     runID,
 					Actor:     actor,
@@ -1682,14 +1850,8 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 						"auto":         true,
 					},
 				})
-				if h.deps.ReplaceSession != nil && input.ID != "" {
-					toReplace := priorHistory
-					if isRegenerate {
-						toReplace = append(cloneSessionMessages(priorHistory), currentUserStored)
-					}
-					if len(toReplace) > 0 {
-						_ = h.deps.ReplaceSession(r.Context(), input.ID, actor.ID, toReplace...)
-					}
+				if !isRegenerate && h.deps.ReplaceSession != nil && input.ID != "" && len(priorHistory) > 0 {
+					_ = h.deps.ReplaceSession(slotCtx, input.ID, actor.ID, priorHistory...)
 				}
 			}
 		}
@@ -1699,7 +1861,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	currentUserForRun.Content = userTextForRun
 	combined := append(cloneSessionMessages(priorHistory), currentUserForRun)
 	runMessages, updatedCombined, dirtyIndices := MaterializeSessionMessages(
-		r.Context(),
+		slotCtx,
 		combined,
 		inlineOnlyParts,
 		mediaPol,
@@ -1719,12 +1881,8 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if priorDirty && h.deps.ReplaceSession != nil && input.ID != "" {
-		toReplace := priorHistory
-		if isRegenerate {
-			toReplace = append(cloneSessionMessages(priorHistory), currentUserStored)
-		}
-		_ = h.deps.ReplaceSession(r.Context(), input.ID, actor.ID, toReplace...)
+	if !isRegenerate && priorDirty && h.deps.ReplaceSession != nil && input.ID != "" {
+		_ = h.deps.ReplaceSession(slotCtx, input.ID, actor.ID, priorHistory...)
 	}
 	turnAttachments = sessionAttachmentsToWorkspace(currentUserStored.Attachments)
 
@@ -1752,7 +1910,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 	var streamWriteErr error
 	var lastUsage datastream.ContextUsage
 	var pendingFinish *datastream.FinishChunk
-	runCtx := withActorRunContext(r.Context(), actor, input.ID, input.PageContext)
+	runCtx := withActorRunContext(slotCtx, actor, input.ID, input.PageContext)
 	res, runErr = eng.RunStream(runCtx, engine.RunRequest{
 		AgentName:       h.deps.AgentName,
 		Description:     h.deps.Description,
@@ -1785,12 +1943,22 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	saveCtx, saveCancel := detachedSaveContext(r.Context())
+	saveCtx, saveCancel := detachedSaveContext(slotCtx)
 	defer saveCancel()
 
+	saveChatOutcome := func(records []engine.RecordedMessage) {
+		if isRegenerate {
+			h.replaceTurnRecords(saveCtx, input.ID, actor.ID, modelName, lastUsage.TotalTokens, priorHistory, currentUserStored, records)
+			return
+		}
+		h.persistTurnRecords(saveCtx, input.ID, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, userToPersist, records)
+	}
+
 	if runErr != nil {
+		isCanceled := errors.Is(runErr, context.Canceled) || errors.Is(slotCtx.Err(), context.Canceled)
+		isCancelLike := isCanceled || (streamWriteErr != nil && errors.Is(runErr, streamWriteErr))
 		status := "error"
-		if errors.Is(runErr, context.Canceled) {
+		if isCanceled {
 			status = "canceled"
 		} else if errors.Is(runErr, engine.ErrMaxStepsExceeded) ||
 			errors.Is(runErr, engine.ErrToolConfirmationRequired) ||
@@ -1818,13 +1986,32 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 				Pending:      res.Interrupted,
 				CreatedAt:    time.Now().UTC(),
 			})
+			saveChatOutcome(res.Produced)
+			return
 		}
-		if errors.Is(runErr, context.Canceled) || (streamWriteErr != nil && errors.Is(runErr, streamWriteErr)) {
-			h.persistTurnMessages(saveCtx, input.ID, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, userToPersist, res)
+		if hasProducedProgress(res) {
+			saveChatOutcome(finalizeInterruptedProduced(res, isCancelLike))
+			return
+		}
+		if isRegenerate {
+			// Preserve the prior assistant reply when regeneration ends before making progress.
+			if priorDirty && !autoCompacted && h.deps.ReplaceSession != nil && input.ID != "" {
+				kept := append(cloneSessionMessages(priorHistory), currentUserStored)
+				kept = append(kept, originalTail...)
+				_ = h.deps.ReplaceSession(saveCtx, input.ID, actor.ID, kept...)
+			}
+			return
+		}
+		if isCancelLike {
+			saveChatOutcome(finalizeInterruptedProduced(res, true))
 		}
 		return
 	}
 
+	var produced []engine.RecordedMessage
+	if res != nil {
+		produced = res.Produced
+	}
 	if res != nil && res.Interrupted != nil {
 		h.savePendingInterrupt(saveCtx, checkpointMeta{
 			CheckpointID: res.Interrupted.CheckpointID,
@@ -1845,7 +2032,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 			Status:    "interrupted",
 			Duration:  time.Since(start),
 		})
-		h.persistTurnMessages(saveCtx, input.ID, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, userToPersist, res)
+		saveChatOutcome(produced)
 		return
 	}
 
@@ -1861,7 +2048,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		Status:           "ok",
 		Duration:         time.Since(start),
 	})
-	h.persistTurnMessages(saveCtx, input.ID, actor.ID, modelName, lastUsage.TotalTokens, guard.Redact, userToPersist, res)
+	saveChatOutcome(produced)
 }
 
 func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
@@ -1931,13 +2118,26 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 	if sessionID == "" {
 		sessionID = input.SessionID
 	}
+	slotCtx, releaseSession, slotStatus, slotMsg := h.acquireSessionSlot(r.Context(), sessionID, actor.ID, false)
+	if releaseSession == nil {
+		if slotStatus != 0 {
+			writeJSON(w, slotStatus, map[string]string{"error": slotMsg})
+		}
+		return
+	}
+	defer releaseSession()
+	// Re-check checkpoint after acquiring the session slot in case a concurrent turn cleared it.
+	if latestMeta, stillFound := h.loadCheckpointMeta(slotCtx, input.CheckpointID); !stillFound || latestMeta == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "checkpoint not found or already resolved"})
+		return
+	}
 
 	eng := h.currentEngine()
 	if eng == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "agent engine not configured"})
 		return
 	}
-	sysPrompt, err := h.deps.BuildPrompt(r.Context(), actor, meta.PageContext)
+	sysPrompt, err := h.deps.BuildPrompt(slotCtx, actor, meta.PageContext)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to build system prompt"})
 		return
@@ -1947,7 +2147,7 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 
 	runID := nextServerRunID()
 	start := time.Now()
-	h.emitAudit(r.Context(), AuditEntry{
+	h.emitAudit(slotCtx, AuditEntry{
 		SessionID: sessionID,
 		RunID:     runID,
 		Actor:     actor,
@@ -1960,7 +2160,7 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 	if modeOverride == "" {
 		modeOverride = meta.ApprovalMode
 	}
-	guard := h.prepareRunGuardrails(r.Context(), actor, sessionID, runID, modelName, modeOverride)
+	guard := h.prepareRunGuardrails(slotCtx, actor, sessionID, runID, modelName, modeOverride)
 	guard.UserIntent = meta.UserIntent
 
 	decisions := make(map[string]engine.ResumeDecision, len(input.Decisions))
@@ -1974,13 +2174,15 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 
 	sw := datastream.NewWriter(w)
 	defer func() { _ = sw.WriteDone() }()
+	stopHeartbeat := sw.StartHeartbeat(slotCtx, h.getSSEHeartbeatInterval())
+	defer stopHeartbeat()
 
 	var res *engine.RunResult
 	var streamWriteErr error
 	var resumeProgressed bool
 	var lastUsage datastream.ContextUsage
 	var pendingFinish *datastream.FinishChunk
-	resumeCtx := withActorRunContext(r.Context(), actor, sessionID, meta.PageContext)
+	resumeCtx := withActorRunContext(slotCtx, actor, sessionID, meta.PageContext)
 	res, runErr := eng.ResumeStream(resumeCtx, engine.ResumeRunRequest{
 		AgentName:       h.deps.AgentName,
 		Description:     h.deps.Description,
@@ -2017,12 +2219,14 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	saveCtx, saveCancel := detachedSaveContext(r.Context())
+	saveCtx, saveCancel := detachedSaveContext(slotCtx)
 	defer saveCancel()
 
 	if runErr != nil {
+		isCanceled := errors.Is(runErr, context.Canceled) || errors.Is(slotCtx.Err(), context.Canceled)
+		isCancelLike := isCanceled || (streamWriteErr != nil && errors.Is(runErr, streamWriteErr))
 		status := "error"
-		if errors.Is(runErr, context.Canceled) {
+		if isCanceled {
 			status = "canceled"
 		}
 		h.emitAudit(saveCtx, AuditEntry{
@@ -2049,10 +2253,10 @@ func (h *Handler) handleChatResume(w http.ResponseWriter, r *http.Request) {
 				Pending:      res.Interrupted,
 				CreatedAt:    time.Now().UTC(),
 			})
-			h.persistProducedMessages(saveCtx, sessionID, actor.ID, modelName, lastUsage.TotalTokens, res)
+			h.persistProducedRecords(saveCtx, sessionID, actor.ID, modelName, lastUsage.TotalTokens, res.Produced)
 		} else if hasProducedProgress(res) || resumeProgressed {
 			h.clearPendingInterrupt(saveCtx, sessionID, input.CheckpointID)
-			h.persistProducedMessages(saveCtx, sessionID, actor.ID, modelName, lastUsage.TotalTokens, res)
+			h.persistProducedRecords(saveCtx, sessionID, actor.ID, modelName, lastUsage.TotalTokens, finalizeInterruptedProduced(res, isCancelLike))
 		}
 		if res == nil && streamWriteErr == nil {
 			_ = sw.WriteChunk(datastream.ErrorChunk{
@@ -2294,7 +2498,7 @@ func (h *Handler) pruneCheckpointsIfDue(ctx context.Context) {
 	_, _ = pruner.PruneCheckpoints(ctx, cutoff)
 }
 
-func (h *Handler) persistTurnMessages(ctx context.Context, sessionID, actorID, modelName string, totalTokens int, redact func(string) string, userMsg *SessionMessage, res *engine.RunResult) {
+func (h *Handler) persistTurnRecords(ctx context.Context, sessionID, actorID, modelName string, totalTokens int, redact func(string) string, userMsg *SessionMessage, records []engine.RecordedMessage) {
 	if h.deps.AppendSession == nil || sessionID == "" {
 		return
 	}
@@ -2310,32 +2514,59 @@ func (h *Handler) persistTurnMessages(ctx context.Context, sessionID, actorID, m
 		}
 		toStore = append(toStore, stored)
 	}
-	h.appendAndMeta(ctx, sessionID, actorID, modelName, totalTokens, toStore, res)
+	h.appendRecordsAndMeta(ctx, sessionID, actorID, modelName, totalTokens, toStore, records)
 }
 
 func (h *Handler) persistProducedMessages(ctx context.Context, sessionID, actorID, modelName string, totalTokens int, res *engine.RunResult) {
+	var records []engine.RecordedMessage
+	if res != nil {
+		records = res.Produced
+	}
+	h.persistProducedRecords(ctx, sessionID, actorID, modelName, totalTokens, records)
+}
+
+func (h *Handler) persistProducedRecords(ctx context.Context, sessionID, actorID, modelName string, totalTokens int, records []engine.RecordedMessage) {
 	if h.deps.AppendSession == nil || sessionID == "" {
 		return
 	}
-	h.appendAndMeta(ctx, sessionID, actorID, modelName, totalTokens, nil, res)
+	h.appendRecordsAndMeta(ctx, sessionID, actorID, modelName, totalTokens, nil, records)
 }
 
-func (h *Handler) appendAndMeta(ctx context.Context, sessionID, actorID, modelName string, totalTokens int, base []SessionMessage, res *engine.RunResult) {
-	toStore := base
-	if res != nil {
-		for _, m := range res.Produced {
-			toStore = append(toStore, SessionMessage{
-				ID:         m.ID,
-				Role:       m.Role,
-				Content:    m.Content,
-				Reasoning:  m.Reasoning,
-				ToolCallID: m.ToolCallID,
-				ToolName:   m.ToolName,
-				ToolArgs:   m.ToolArgs,
-				CreatedAt:  time.Now().UTC(),
-			})
-		}
+func (h *Handler) replaceTurnRecords(ctx context.Context, sessionID, actorID, modelName string, totalTokens int, prior []SessionMessage, userMsg SessionMessage, records []engine.RecordedMessage) {
+	if h.deps.ReplaceSession == nil || sessionID == "" {
+		return
 	}
+	toStore := append(cloneSessionMessages(prior), cloneSessionMessage(userMsg))
+	toStore = append(toStore, recordedToSessionMessages(records)...)
+	_ = h.deps.ReplaceSession(ctx, sessionID, actorID, toStore...)
+	if h.deps.UpdateSessionMeta != nil && (modelName != "" || totalTokens > 0) {
+		_ = h.deps.UpdateSessionMeta(ctx, sessionID, actorID, modelName, totalTokens)
+	}
+}
+
+func recordedToSessionMessages(records []engine.RecordedMessage) []SessionMessage {
+	if len(records) == 0 {
+		return nil
+	}
+	out := make([]SessionMessage, 0, len(records))
+	now := time.Now().UTC()
+	for _, m := range records {
+		out = append(out, SessionMessage{
+			ID:         m.ID,
+			Role:       m.Role,
+			Content:    m.Content,
+			Reasoning:  m.Reasoning,
+			ToolCallID: m.ToolCallID,
+			ToolName:   m.ToolName,
+			ToolArgs:   m.ToolArgs,
+			CreatedAt:  now,
+		})
+	}
+	return out
+}
+
+func (h *Handler) appendRecordsAndMeta(ctx context.Context, sessionID, actorID, modelName string, totalTokens int, base []SessionMessage, records []engine.RecordedMessage) {
+	toStore := append(base, recordedToSessionMessages(records)...)
 	if len(toStore) > 0 {
 		_ = h.deps.AppendSession(ctx, sessionID, actorID, toStore...)
 	}

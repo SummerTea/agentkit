@@ -432,3 +432,43 @@ func TestMountPrefixRedirectSelfContainedCSPAndEmbedWidget(t *testing.T) {
 		}
 	}
 }
+
+func TestAcquireSessionSlotTimeoutAndOwnership(t *testing.T) {
+	h, err := New(Dependencies{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	h.sessionWaitTimeout = 40 * time.Millisecond
+
+	slotCtx, release1, status, _ := h.acquireSessionSlot(context.Background(), "s-1", "alice", false)
+	if release1 == nil || status != 0 {
+		t.Fatalf("expected initial slot acquisition, status=%d", status)
+	}
+	defer release1()
+
+	// Cross-actor caller gets 403 immediately without canceling owner context.
+	_, relBob, bobStatus, _ := h.acquireSessionSlot(context.Background(), "s-1", "bob", true)
+	if relBob != nil || bobStatus != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-actor caller, got status=%d", bobStatus)
+	}
+	if slotCtx.Err() != nil {
+		t.Fatalf("cross-actor caller unexpectedly canceled owner slot: %v", slotCtx.Err())
+	}
+
+	// Same-actor caller with cancelExisting=true signals cancel and returns 409 if slot is not released in time.
+	_, rel2, status2, _ := h.acquireSessionSlot(context.Background(), "s-1", "alice", true)
+	if rel2 != nil || status2 != http.StatusConflict {
+		t.Fatalf("expected 409 when previous run ignores cancel past timeout, got status=%d", status2)
+	}
+	if slotCtx.Err() == nil {
+		t.Fatal("expected same-actor caller with cancelExisting=true to cancel prior slotCtx")
+	}
+
+	// Once released, slot map cleans up and re-acquisition succeeds.
+	release1()
+	_, rel3, status3, _ := h.acquireSessionSlot(context.Background(), "s-1", "alice", false)
+	if rel3 == nil || status3 != 0 {
+		t.Fatalf("expected slot re-acquisition after release, status=%d", status3)
+	}
+	rel3()
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -311,5 +312,48 @@ func TestEmptyMediaTypeDataURLAndStreamAssistantID(t *testing.T) {
 	}
 	if startMsgID == "" || len(res.Produced) == 0 || res.Produced[len(res.Produced)-1].ID != startMsgID {
 		t.Fatalf("expected last produced assistant ID %q, got %+v", startMsgID, res.Produced)
+	}
+}
+
+func TestRunStreamFlushesPartialAssistantOnEmitError(t *testing.T) {
+	mock := &mockChatModel{
+		turns: [][]*schema.Message{
+			{
+				{Role: schema.Assistant, ReasoningContent: "thinking..."},
+				{Role: schema.Assistant, Content: "partial "},
+				{Role: schema.Assistant, Content: "answer"},
+			},
+		},
+	}
+	eng := NewWithModel(mock)
+	var startMsgID string
+	deltaCount := 0
+	writeErr := errors.New("broken pipe")
+	res, err := eng.RunStream(context.Background(), RunRequest{
+		AgentName:    "flush-on-err",
+		SystemPrompt: "test",
+		ThreadID:     "t-flush",
+		Messages:     []datastream.UIMessage{{ID: "u1", Role: "user", Parts: []datastream.UIMessagePart{{Type: "text", Text: "go"}}}},
+	}, func(ch datastream.Chunk) error {
+		switch c := ch.(type) {
+		case datastream.StartChunk:
+			startMsgID = c.MessageID
+		case datastream.TextDeltaChunk:
+			deltaCount++
+			if deltaCount == 2 {
+				return writeErr
+			}
+		}
+		return nil
+	})
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected writeErr, got %v", err)
+	}
+	if res == nil || len(res.Produced) != 1 {
+		t.Fatalf("expected 1 flushed assistant record on emit error, got %+v", res)
+	}
+	got := res.Produced[0]
+	if got.ID != startMsgID || got.Reasoning != "thinking..." || !strings.Contains(got.Content, "partial ") {
+		t.Fatalf("unexpected flushed record (startMsgID=%q): %+v", startMsgID, got)
 	}
 }

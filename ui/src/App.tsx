@@ -538,6 +538,47 @@ export function App() {
   }, [handleAuthFailure, tokenRef]);
 
   const compactedSessionIdRef = useRef<string | null>(null);
+  const inputRef = useRef(input);
+  inputRef.current = input;
+  const pendingDraftRef = useRef<{
+    sessionId: string;
+    text: string;
+    attachments: PendingAttachment[];
+  } | null>(null);
+
+  const clearPendingDraft = useCallback((revokePreviews: boolean) => {
+    const prev = pendingDraftRef.current;
+    pendingDraftRef.current = null;
+    if (revokePreviews && prev) {
+      for (const att of prev.attachments) {
+        if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+      }
+    }
+  }, []);
+
+  const restorePendingDraft = useCallback(() => {
+    const draft = pendingDraftRef.current;
+    if (!draft) return;
+    pendingDraftRef.current = null;
+    if (activeSessionIdRef.current !== draft.sessionId) {
+      for (const att of draft.attachments) {
+        if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+      }
+      return;
+    }
+    if (draft.text && !inputRef.current) {
+      setInput(draft.text);
+    }
+    if (draft.attachments.length > 0) {
+      if (pendingAttachmentsRef.current.length === 0) {
+        setPendingAttachments(draft.attachments);
+      } else {
+        for (const att of draft.attachments) {
+          if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+        }
+      }
+    }
+  }, []);
 
   useEffect(() => {
     if (compactedSessionIdRef.current && compactedSessionIdRef.current !== activeSessionId) {
@@ -572,7 +613,9 @@ export function App() {
         },
         fetch: async (input, init) => {
           const res = await globalThis.fetch(input, init);
-          if (res.status === 401 || res.status === 403) {
+          if (res.ok) {
+            clearPendingDraft(true);
+          } else if (res.status === 401 || res.status === 403) {
             handleAuthFailure(res.status, "chat");
           }
           return res;
@@ -609,7 +652,7 @@ export function App() {
           };
         },
       }),
-    [contextRef, handleAuthFailure, tokenRef],
+    [clearPendingDraft, contextRef, handleAuthFailure, tokenRef],
   );
 
   const chat = useChat({
@@ -639,6 +682,7 @@ export function App() {
       }
     },
     onFinish: () => {
+      clearPendingDraft(true);
       void syncCompactedSession(activeSessionIdRef.current);
       void refreshSessions();
     },
@@ -646,6 +690,7 @@ export function App() {
       if (compactedSessionIdRef.current === activeSessionIdRef.current) {
         compactedSessionIdRef.current = null;
       }
+      restorePendingDraft();
       setErrorMessage(err.message || "请求失败");
     },
   });
@@ -772,8 +817,9 @@ export function App() {
       }
       if (e.key === "Escape" && isStreaming) {
         resumeAbortRef.current?.abort();
-        void chatRef.current.stop();
-        void refreshSessions();
+        void Promise.resolve(chatRef.current.stop()).finally(() => {
+          void refreshSessions();
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -781,6 +827,7 @@ export function App() {
   }, [isStreaming, refreshSessions, zoomedImage]);
 
   const handleNewChat = useCallback(() => {
+    clearPendingDraft(true);
     resumeAbortRef.current?.abort();
     if (isStreaming) {
       void chatRef.current.stop();
@@ -800,7 +847,7 @@ export function App() {
       setSidebarOpen(false);
     }
     textareaRef.current?.focus();
-  }, [isStreaming]);
+  }, [clearPendingDraft, isStreaming]);
 
   const lastResetVersionRef = useRef(resetVersion);
   useEffect(() => {
@@ -1008,13 +1055,13 @@ export function App() {
         }
       }
 
+      const sendSessionId = activeSessionId;
+      const draftText = overrideText ? "" : input;
+      const draftAttachments = overrideText ? [] : attachmentsToSend;
       setErrorMessage(null);
       setPendingInterrupt(null);
       setInput("");
       if (!overrideText) {
-        for (const att of attachmentsToSend) {
-          if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
-        }
         setPendingAttachments([]);
       }
       setSlashDismissed(false);
@@ -1022,9 +1069,23 @@ export function App() {
         textareaRef.current.style.height = "auto";
       }
 
+      clearPendingDraft(true);
       resumeAbortRef.current?.abort();
       if (isStreaming) {
         await chatRef.current.stop();
+      }
+      if (activeSessionIdRef.current !== sendSessionId) {
+        for (const att of draftAttachments) {
+          if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+        }
+        return;
+      }
+      if (draftText || draftAttachments.length > 0) {
+        pendingDraftRef.current = {
+          sessionId: sendSessionId,
+          text: draftText,
+          attachments: draftAttachments,
+        };
       }
       const filesToSend: FileUIPart[] = [];
       const workspaceAtts: WorkspaceAttachment[] = [];
@@ -1042,37 +1103,45 @@ export function App() {
           workspaceAtts.push(att.workspace);
         }
       }
-      if (filesToSend.length > 0) {
-        const fallbackText =
-          uiConfig.uploads?.enabled || uiConfig.supportsAudio
-            ? "请结合附带附件进行分析"
-            : "请结合附带图片进行分析";
-        await chat.sendMessage(
-          {
-            text: text || fallbackText,
-            files: filesToSend,
-          },
-          workspaceAtts.length > 0
-            ? { body: { attachments: workspaceAtts } }
-            : undefined,
-        );
-      } else {
-        await chat.sendMessage({ text });
+      try {
+        if (filesToSend.length > 0) {
+          const fallbackText =
+            uiConfig.uploads?.enabled || uiConfig.supportsAudio
+              ? "请结合附带附件进行分析"
+              : "请结合附带图片进行分析";
+          await chat.sendMessage(
+            {
+              text: text || fallbackText,
+              files: filesToSend,
+            },
+            workspaceAtts.length > 0
+              ? { body: { attachments: workspaceAtts } }
+              : undefined,
+          );
+        } else {
+          await chat.sendMessage({ text });
+        }
+      } catch (err) {
+        restorePendingDraft();
+        setErrorMessage(err instanceof Error ? err.message : "请求失败");
       }
     },
     [
       activeSessionId,
       chat,
+      clearPendingDraft,
       contextRef,
       findRegisteredCommand,
       handleAuthFailure,
       input,
       isStreaming,
       pendingAttachments,
+      restorePendingDraft,
       runClientAction,
       showNotice,
       tokenRef,
       uiConfig.skills,
+      uiConfig.supportsAudio,
       uiConfig.uploads?.enabled,
     ],
   );
@@ -1083,12 +1152,19 @@ export function App() {
         if (window.innerWidth < 900) setSidebarOpen(false);
         return;
       }
+      clearPendingDraft(true);
       resumeAbortRef.current?.abort();
       if (isStreaming) {
         await chatRef.current.stop();
       }
+      for (const att of pendingAttachmentsRef.current) {
+        if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+      }
       setErrorMessage(null);
+      setToolDurations({});
+      setAutoApprovals({});
       setPendingInterrupt(null);
+      setPendingAttachments([]);
       activeSessionIdRef.current = id;
       setActiveSessionId(id);
       if (window.innerWidth < 900) {
@@ -1108,12 +1184,19 @@ export function App() {
         setErrorMessage(err instanceof Error ? err.message : "加载历史会话失败");
       }
     },
-    [activeSessionId, handleAuthFailure, isStreaming, tokenRef],
+    [activeSessionId, clearPendingDraft, handleAuthFailure, isStreaming, tokenRef],
   );
 
   const handleDeleteSession = useCallback(
     async (id: string) => {
       try {
+        if (id === activeSessionId) {
+          clearPendingDraft(true);
+          resumeAbortRef.current?.abort();
+          if (isStreaming) {
+            await chatRef.current.stop();
+          }
+        }
         await deleteSessionById(id, tokenRef.current);
         setSessions((prev) => prev.filter((s) => s.id !== id));
         if (id === activeSessionId) {
@@ -1126,7 +1209,7 @@ export function App() {
         setErrorMessage(err instanceof Error ? err.message : "删除会话失败");
       }
     },
-    [activeSessionId, handleAuthFailure, handleNewChat, tokenRef],
+    [activeSessionId, clearPendingDraft, handleAuthFailure, handleNewChat, isStreaming, tokenRef],
   );
 
   const handleResumeDecisions = useCallback(
@@ -1140,6 +1223,7 @@ export function App() {
 
       let working = [...messagesRef.current];
       let liveAssistantIdx = -1;
+      let serverAssistantMsgId: string | null = null;
       let nextInterrupt: InterruptedResult | null = null;
       const reasoningPartMap = new Map<string, number>();
       const textPartMap = new Map<string, number>();
@@ -1156,7 +1240,7 @@ export function App() {
           return liveAssistantIdx;
         }
         const msg: UIMessage = {
-          id: newId("res"),
+          id: serverAssistantMsgId ?? newId("res"),
           role: "assistant",
           parts: [],
         };
@@ -1182,6 +1266,14 @@ export function App() {
           tokenRef.current,
           (ch) => {
             if (isStaleRun()) return;
+            if (ch.type === "start" && ch.messageId) {
+              serverAssistantMsgId = ch.messageId;
+              if (liveAssistantIdx >= 0 && working[liveAssistantIdx] && working[liveAssistantIdx].id !== ch.messageId) {
+                working[liveAssistantIdx] = { ...working[liveAssistantIdx], id: ch.messageId };
+                commitMessages();
+              }
+              return;
+            }
             if (ch.type === "data-usage" && ch.data && typeof ch.data === "object") {
               setContextUsage(ch.data as ContextUsage);
               return;
@@ -2088,8 +2180,9 @@ export function App() {
                             className="ak-stop-circle"
                             onClick={() => {
                               resumeAbortRef.current?.abort();
-                              void chat.stop();
-                              void refreshSessions();
+                              void Promise.resolve(chat.stop()).finally(() => {
+                                void refreshSessions();
+                              });
                             }}
                             title="中断当前生成 (Esc)"
                           >

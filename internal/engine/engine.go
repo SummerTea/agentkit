@@ -801,6 +801,23 @@ func handleMessageVariantWithLimits(
 	textBuf := cappedBuilder{limit: textLimit}
 	textStarted := false
 
+	flushedAssistant := false
+	flushAssistant := func() {
+		if flushedAssistant {
+			return
+		}
+		flushedAssistant = true
+		if textBuf.Len() > 0 || reasoningBuf.Len() > 0 {
+			result.Produced = append(result.Produced, RecordedMessage{
+				ID:        "msg_" + uuid.NewString(),
+				Role:      "assistant",
+				Content:   textBuf.String(true),
+				Reasoning: reasoningBuf.String(true),
+			})
+		}
+	}
+	defer flushAssistant()
+
 	type activeToolCall struct {
 		id      string
 		name    string
@@ -960,14 +977,6 @@ func handleMessageVariantWithLimits(
 				break
 			}
 			if err != nil {
-				if textBuf.Len() > 0 || reasoningBuf.Len() > 0 {
-					result.Produced = append(result.Produced, RecordedMessage{
-						ID:        "msg_" + uuid.NewString(),
-						Role:      "assistant",
-						Content:   textBuf.String(true),
-						Reasoning: reasoningBuf.String(true),
-					})
-				}
 				return err
 			}
 			if err := processChunk(chunk); err != nil {
@@ -1012,14 +1021,7 @@ func handleMessageVariantWithLimits(
 		}
 	}
 
-	if textBuf.Len() > 0 || reasoningBuf.Len() > 0 {
-		result.Produced = append(result.Produced, RecordedMessage{
-			ID:        "msg_" + uuid.NewString(),
-			Role:      "assistant",
-			Content:   textBuf.String(true),
-			Reasoning: reasoningBuf.String(true),
-		})
-	}
+	flushAssistant()
 	return nil
 }
 

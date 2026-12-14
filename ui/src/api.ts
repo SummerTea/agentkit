@@ -446,6 +446,7 @@ export async function fetchAuditLogs(
 export interface ResumeStreamChunk {
   type: string;
   id?: string;
+  messageId?: string;
   delta?: string;
   toolCallId?: string;
   toolName?: string;
