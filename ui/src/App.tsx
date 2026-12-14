@@ -17,6 +17,8 @@ import {
   AssistantRuntimeProvider,
   MessagePrimitive,
   ThreadPrimitive,
+  useAuiState,
+  type Attachment,
   type FileMessagePartComponent,
   type ImageMessagePartComponent,
   type TextMessagePartComponent,
@@ -102,6 +104,26 @@ const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
 const MAX_INLINE_AUDIO_BYTES = 8 * 1024 * 1024;
 const INLINE_AUDIO_MIME_TYPES = new Set(["audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp3"]);
 const AuthTokenContext = createContext<string | null>(null);
+
+/**
+ * Regenerate plumbing. The default `ActionBarPrimitive.Reload` path calls
+ * `chat.regenerate()` without a `messageId`, so the server never learns which
+ * assistant turn the click targeted (and its stale-turn guard can never fire).
+ * We call `chat.regenerate({ messageId })` ourselves from the clicked message.
+ */
+interface ChatActions {
+  busy: boolean;
+  regenerate: (messageId: string) => void;
+}
+const ChatActionsContext = createContext<ChatActions>({ busy: false, regenerate: () => {} });
+
+// `hydrateToUIMessages` synthesizes placeholder ids for tool records that are not
+// backed by a stored assistant message (pending interrupt, or a tool turn followed
+// by another user turn). Those ids do not exist server-side, so regenerating them
+// is rejected; hide the retry affordance instead of surfacing a guaranteed error.
+function isServerBackedMessageId(id: string): boolean {
+  return Boolean(id) && !id.startsWith("hist-");
+}
 
 interface PendingAttachment {
   localId: string;
@@ -340,10 +362,45 @@ const UserFilePart: FileMessagePartComponent = ({ data, mimeType, filename }) =>
   );
 };
 
+/**
+ * Renders one user-thread attachment. `@assistant-ui/ai-sdk` lifts user `file`
+ * parts out of the message content into `message.attachments`, so they never
+ * reach the `Content` Image/File slots — `MessagePrimitive.Attachments` is the
+ * only surface for them. The payload is a `ThreadUserMessagePart`
+ * (`{type:"image", image}` or `{type:"file", data, mimeType}`); select it by type
+ * rather than by index so optimistic and hydrated messages both resolve.
+ */
+function UserAttachmentPart({ attachment }: { attachment: Attachment }) {
+  const part = attachment.content?.find((p) => p.type === "image" || p.type === "file");
+  const partFilename = part && "filename" in part ? part.filename : undefined;
+  const partMime = part && part.type === "file" ? part.mimeType : undefined;
+  const label = attachment.name || partFilename || "附件";
+  const mime = (attachment.contentType || partMime || "").toLowerCase();
+  const src = part?.type === "image" ? part.image : part?.type === "file" ? part.data : "";
+
+  if (part?.type === "image" || mime.startsWith("image/")) {
+    return <UserImagePart type="image" image={src} filename={label} status={{ type: "complete" }} />;
+  }
+  if (mime.startsWith("audio/")) {
+    return <UserAudioPart src={src} filename={label} />;
+  }
+  return (
+    <span className="ak-file-pill" title={label}>
+      <FileIcon size={12} />
+      <span>{label}</span>
+    </span>
+  );
+}
+
 function UserMessage() {
   return (
     <MessagePrimitive.Root className="ak-msg ak-msg-user">
       <div className="ak-msg-bubble-user">
+        <div className="ak-msg-attachments">
+          <MessagePrimitive.Attachments>
+            {({ attachment }) => <UserAttachmentPart attachment={attachment} />}
+          </MessagePrimitive.Attachments>
+        </div>
         <MessagePrimitive.Content
           components={{
             Image: UserImagePart,
@@ -356,6 +413,8 @@ function UserMessage() {
 }
 
 function AssistantMessage() {
+  const messageId = useAuiState((s) => s.message.id);
+  const { busy, regenerate } = useContext(ChatActionsContext);
   return (
     <MessagePrimitive.Root className="ak-msg ak-msg-assistant">
       <div className="ak-msg-avatar" aria-hidden="true">
@@ -381,10 +440,18 @@ function AssistantMessage() {
             <span>复制</span>
           </ActionBarPrimitive.Copy>
           <MessagePrimitive.If last>
-            <ActionBarPrimitive.Reload className="ak-action-btn" title="重新生成">
-              <RotateCcwIcon size={13} />
-              <span>重试</span>
-            </ActionBarPrimitive.Reload>
+            {isServerBackedMessageId(messageId) && (
+              <button
+                type="button"
+                className="ak-action-btn"
+                title="重新生成"
+                disabled={busy}
+                onClick={() => regenerate(messageId)}
+              >
+                <RotateCcwIcon size={13} />
+                <span>重试</span>
+              </button>
+            )}
           </MessagePrimitive.If>
         </ActionBarPrimitive.Root>
       </div>
@@ -702,6 +769,22 @@ export function App() {
 
   const runtime = useAISDKRuntime(chat);
   const isStreaming = chat.status === "submitted" || chat.status === "streaming" || resuming;
+
+  const chatActions = useMemo<ChatActions>(
+    () => ({
+      busy: isStreaming,
+      regenerate: (messageId: string) => {
+        // Server-side failures (409 stale turn / 502 upstream) surface through the
+        // useChat onError handler; only local, pre-flight rejection needs surfacing
+        // here so a failed click is never silent.
+        void Promise.resolve(chatRef.current.regenerate({ messageId })).catch((err) => {
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          setErrorMessage(err instanceof Error ? err.message : "重新生成失败");
+        });
+      },
+    }),
+    [isStreaming],
+  );
 
   // Refresh config on mount, auth update, or pageContext change (supports WelcomeProvider).
   useEffect(() => {
@@ -1809,6 +1892,7 @@ export function App() {
 
   return (
     <AuthTokenContext.Provider value={token}>
+    <ChatActionsContext.Provider value={chatActions}>
     <AssistantRuntimeProvider runtime={runtime}>
       <ToolMetaContext.Provider value={toolDurations}>
         <AutoApprovalContext.Provider value={autoApprovals}>
@@ -2256,6 +2340,7 @@ export function App() {
         </AutoApprovalContext.Provider>
       </ToolMetaContext.Provider>
     </AssistantRuntimeProvider>
+    </ChatActionsContext.Provider>
     </AuthTokenContext.Provider>
   );
 }

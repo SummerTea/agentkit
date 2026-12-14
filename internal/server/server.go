@@ -2740,7 +2740,7 @@ func (h *Handler) summarizeWithFallback(ctx context.Context, transcript string) 
 
 func (h *Handler) serveUI(w http.ResponseWriter, r *http.Request, cleanPath string) {
 	if frameAncestors := strings.TrimSpace(h.deps.FrameAncestors); frameAncestors != "" {
-		csp := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors " + frameAncestors
+		csp := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors " + frameAncestors
 		w.Header().Set("Content-Security-Policy", csp)
 		if frameAncestors == "'self'" {
 			w.Header().Set("X-Frame-Options", "SAMEORIGIN")

@@ -827,6 +827,26 @@ button {
   cursor: zoom-in;
 }
 
+/* Attachment strip inside a user bubble (rendered by MessagePrimitive.Attachments). */
+.ak-msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.ak-msg-attachments:empty {
+  display: none;
+}
+
+.ak-msg-attachments:not(:last-child) {
+  margin-bottom: 8px;
+}
+
+.ak-msg-attachments > * {
+  margin: 0;
+}
+
 .ak-user-img-thumb {
   display: block;
   max-width: 180px;

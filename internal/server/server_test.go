@@ -396,7 +396,7 @@ func TestMountPrefixRedirectSelfContainedCSPAndEmbedWidget(t *testing.T) {
 		t.Fatalf("expected X-Frame-Options SAMEORIGIN, got %q", got)
 	}
 	csp := recUI.Header().Get("Content-Security-Policy")
-	for _, want := range []string{"default-src 'self'", "script-src 'self'", "frame-ancestors 'self'"} {
+	for _, want := range []string{"default-src 'self'", "script-src 'self'", "frame-ancestors 'self'", "media-src 'self' blob:"} {
 		if !strings.Contains(csp, want) {
 			t.Fatalf("CSP missing %q: %s", want, csp)
 		}
