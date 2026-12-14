@@ -1571,11 +1571,13 @@ func TestPerActorToolAuthorizationForbiddenAndOverridePolicy(t *testing.T) {
 	mem := NewMemoryStore()
 	mock := &toolCapturingMockModel{triggerTool: "admin_tool"}
 
+	var adminToolCalls atomic.Int32
 	type emptyIn struct{}
 	publicTool := NewTypedTool("public_tool", "Public read tool", func(_ context.Context, _ emptyIn) (any, error) {
 		return "pub", nil
 	})
 	adminTool := NewTypedTool("admin_tool", "Platform admin only tool", func(_ context.Context, _ emptyIn) (any, error) {
+		adminToolCalls.Add(1)
 		return "adm", nil
 	}).Writable().WithConfirm().RequireRoles("platform_admin")
 	vipTool := NewTypedTool("vip_tool", "VIP allow tool", func(_ context.Context, _ emptyIn) (any, error) {
@@ -1681,12 +1683,20 @@ func TestPerActorToolAuthorizationForbiddenAndOverridePolicy(t *testing.T) {
 	}
 
 	// 3. Programmatic Run enforces per-actor tool filtering:
-	// even if a model hallucinates admin_tool for member, Eino refuses it because it is absent from toolsNode.
-	if _, err := a.Run(context.Background(), RunInput{
+	// even if a model hallucinates admin_tool for member, it is absent from toolsNode, never executes,
+	// and receives a recoverable unknown-tool refusal.
+	resMember, err := a.Run(context.Background(), RunInput{
 		Actor:  Actor{ID: "m1", Roles: []string{"member"}},
 		Prompt: "check",
-	}); err == nil || !strings.Contains(err.Error(), "admin_tool not found") {
-		t.Fatalf("expected hallucinated admin_tool to be blocked for member, got err=%v", err)
+	})
+	if err != nil {
+		t.Fatalf("expected recoverable unknown-tool error for hallucinated admin_tool, got err=%v", err)
+	}
+	if adminToolCalls.Load() != 0 {
+		t.Fatalf("expected admin_tool not executed for member, got %d calls", adminToolCalls.Load())
+	}
+	if !strings.Contains(resMember.Text, "unknown tool") || !strings.Contains(resMember.Text, "admin_tool") {
+		t.Fatalf("expected unknown tool refusal for admin_tool, got %q", resMember.Text)
 	}
 	mock.mu.Lock()
 	memberToolSet := strings.Join(mock.seenToolSets[len(mock.seenToolSets)-1], ",")
@@ -1704,6 +1714,9 @@ func TestPerActorToolAuthorizationForbiddenAndOverridePolicy(t *testing.T) {
 	a.Handler().ServeHTTP(recAdminChat, reqAdminChat)
 	if recAdminChat.Code != http.StatusOK || !strings.Contains(recAdminChat.Body.String(), `"done:adm"`) {
 		t.Fatalf("expected admin yolo override to execute admin_tool, code=%d body=%s", recAdminChat.Code, recAdminChat.Body.String())
+	}
+	if adminToolCalls.Load() != 1 {
+		t.Fatalf("expected admin_tool executed once for admin, got %d", adminToolCalls.Load())
 	}
 
 	// Switch mock to trigger confirmTool that member IS allowed to call, and confirm member stays in strict mode (interrupted despite approvalMode=yolo).
@@ -1990,7 +2003,7 @@ func TestProductUXAllNineScenarios(t *testing.T) {
 				writeMockOpenAI(w, req.Stream, "s5b", []tcSpec{{id: "c5b", name: "run_shell", args: `{"script":"rm -rf /"}`}}, "")
 				return
 			}
-			if !strings.Contains(bodyStr, "blocked by security policy") {
+			if !strings.Contains(bodyStr, "blocked by safety policy") {
 				t.Errorf("Scenario 5 expected denylist block error, got: %s", bodyStr)
 			}
 			writeMockOpenAI(w, req.Stream, "s5b-done", nil, "Dangerous command was blocked.")

@@ -112,15 +112,64 @@ func TestManualAndAutoContextCompaction(t *testing.T) {
 		t.Fatalf("manual compact failed: %d %s", rec.Code, rec.Body.String())
 	}
 	var compactResp struct {
-		Compacted    bool `json:"compacted"`
-		BeforeTokens int  `json:"beforeTokens"`
-		AfterTokens  int  `json:"afterTokens"`
+		Compacted    bool   `json:"compacted"`
+		BeforeTokens int    `json:"beforeTokens"`
+		AfterTokens  int    `json:"afterTokens"`
+		Summary      string `json:"summary"`
+		MessageID    string `json:"messageId"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &compactResp); err != nil {
 		t.Fatalf("decode compact response: %v", err)
 	}
 	if !compactResp.Compacted || compactResp.AfterTokens >= compactResp.BeforeTokens {
 		t.Fatalf("expected tokens to shrink: %+v", compactResp)
+	}
+	if compactResp.Summary == "" || !strings.HasPrefix(compactResp.MessageID, "compact-") {
+		t.Fatalf("expected summary and compact messageId in response: %+v", compactResp)
+	}
+
+	// 1b. Manual compaction works on a 2-turn (4-message) session matching the UI button threshold,
+	// and an immediate second compaction returns compacted=false instead of re-summarizing the summary alone.
+	_ = store.AppendMessages(ctx, "s-compact-2turn", "u1",
+		StoredMessage{ID: "u1", Role: "user", Content: strings.Repeat("首轮排查日志 ", 20)},
+		StoredMessage{ID: "a1", Role: "assistant", Content: strings.Repeat("首轮分析结论 ", 20)},
+		StoredMessage{ID: "u2", Role: "user", Content: "第二轮追问"},
+		StoredMessage{ID: "a2", Role: "assistant", Content: "第二轮回答"},
+	)
+	rec2 := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/sessions/s-compact-2turn/compact", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("2-turn manual compact failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	var resp2 struct {
+		Compacted bool   `json:"compacted"`
+		Summary   string `json:"summary"`
+		MessageID string `json:"messageId"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode 2-turn compact response: %v", err)
+	}
+	if !resp2.Compacted || resp2.Summary == "" || !strings.HasPrefix(resp2.MessageID, "compact-") {
+		t.Fatalf("expected 2-turn session to compact cleanly: %+v", resp2)
+	}
+	rec2Again := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec2Again, httptest.NewRequest(http.MethodPost, "/api/sessions/s-compact-2turn/compact", nil))
+	if rec2Again.Code != http.StatusOK || !strings.Contains(rec2Again.Body.String(), `"compacted":false`) {
+		t.Fatalf("expected immediate second compact to return compacted=false, got %d %s", rec2Again.Code, rec2Again.Body.String())
+	}
+
+	// 1c. A single user turn containing multiple assistant+tool steps must not be split mid-turn by manual compaction.
+	_ = store.AppendMessages(ctx, "s-compact-1turn-tools", "u1",
+		StoredMessage{ID: "u1", Role: "user", Content: "请并行诊断数据库和网关"},
+		StoredMessage{ID: "a1", Role: "assistant", Content: "我先并行调用两个诊断工具。"},
+		StoredMessage{ID: "t1", Role: "tool", Content: `{"ok":true}`},
+		StoredMessage{ID: "t2", Role: "tool", Content: `{"ok":false,"error":"connection refused"}`},
+		StoredMessage{ID: "a2", Role: "assistant", Content: "诊断完成，已汇总失败原因。"},
+	)
+	recSingle := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recSingle, httptest.NewRequest(http.MethodPost, "/api/sessions/s-compact-1turn-tools/compact", nil))
+	if recSingle.Code != http.StatusOK || !strings.Contains(recSingle.Body.String(), `"compacted":false`) {
+		t.Fatalf("expected 1-turn multi-step session not to compact, got %d %s", recSingle.Code, recSingle.Body.String())
 	}
 
 	// 2. Auto-compaction (>85% threshold) during POST /api/chat runs on server-managed history and emits data-compacted + data-usage chunks.
@@ -144,8 +193,8 @@ func TestManualAndAutoContextCompaction(t *testing.T) {
 		t.Fatalf("auto-compact chat status=%d body=%s", recAuto.Code, recAuto.Body.String())
 	}
 	sseBody := recAuto.Body.String()
-	if !strings.Contains(sseBody, `"type":"data-compacted"`) {
-		t.Fatalf("expected data-compacted chunk in SSE, got %s", sseBody)
+	if !strings.Contains(sseBody, `"type":"data-compacted"`) || !strings.Contains(sseBody, `"summary":`) || !strings.Contains(sseBody, `"messageId":"compact-`) {
+		t.Fatalf("expected data-compacted chunk with summary and messageId in SSE, got %s", sseBody)
 	}
 	if !strings.Contains(sseBody, `"type":"data-usage"`) {
 		t.Fatalf("expected data-usage chunk in SSE, got %s", sseBody)

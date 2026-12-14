@@ -72,6 +72,12 @@ import {
   XIcon,
 } from "./components/Icons";
 import { InterruptCard } from "./components/InterruptCard";
+import {
+  CompactionSummaryCard,
+  CompactMetaContext,
+  focusCompactionSummary,
+  type CompactMeta,
+} from "./components/CompactionSummaryCard";
 import { Markdown } from "./components/Markdown";
 import { ReasoningBlock } from "./components/ReasoningBlock";
 import { Sidebar } from "./components/Sidebar";
@@ -196,20 +202,34 @@ function formatTokens(n: number): string {
 }
 
 function messageToPlainMarkdown(m: UIMessage): string {
-  const header = m.role === "user" ? "## User" : "## Assistant";
+  const header =
+    m.role === "user"
+      ? "## User"
+      : m.role === "system"
+        ? "## Compaction Summary"
+        : "## Assistant";
   const lines: string[] = [header, ""];
   for (const p of m.parts ?? []) {
     if (p.type === "text" && "text" in p && p.text) {
       lines.push(p.text, "");
     } else if (p.type === "reasoning" && "text" in p && p.text) {
       lines.push("<details><summary>思考过程</summary>", "", p.text, "", "</details>", "");
-    } else if (p.type === "dynamic-tool" && "toolName" in p) {
-      const tp = p as unknown as { toolName: string; input?: unknown; output?: unknown };
-      lines.push(`> Tool \`${tp.toolName}\``, "");
+    } else if ((p.type === "dynamic-tool" || p.type.startsWith("tool-")) && "toolCallId" in p) {
+      const tp = p as unknown as {
+        toolName?: string;
+        type: string;
+        input?: unknown;
+        output?: unknown;
+        errorText?: string;
+      };
+      const tName = tp.toolName || (tp.type.startsWith("tool-") ? tp.type.slice(5) : "tool");
+      lines.push(`> Tool \`${tName}\``, "");
       if (tp.input) {
         lines.push("```json", JSON.stringify(tp.input, null, 2), "```", "");
       }
-      if (tp.output) {
+      if (tp.errorText) {
+        lines.push("```text", `Error: ${tp.errorText}`, "```", "");
+      } else if (tp.output !== undefined) {
         lines.push("```json", JSON.stringify(tp.output, null, 2), "```", "");
       }
     }
@@ -459,6 +479,29 @@ function AssistantMessage() {
   );
 }
 
+function SystemMessage() {
+  const messageId = useAuiState((s) => s.message.id);
+  const contentParts = useAuiState((s) => s.message.content);
+  const compactMetaById = useContext(CompactMetaContext);
+  const text = Array.isArray(contentParts)
+    ? contentParts
+        .filter((p): p is { type: "text"; text: string } => p.type === "text" && "text" in p && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("\n\n")
+    : "";
+  const meta = compactMetaById[messageId];
+  return (
+    <MessagePrimitive.Root className="ak-msg-system">
+      <CompactionSummaryCard
+        messageId={messageId}
+        content={text}
+        beforeTokens={meta?.beforeTokens}
+        afterTokens={meta?.afterTokens}
+      />
+    </MessagePrimitive.Root>
+  );
+}
+
 export function App() {
   const {
     isEmbedded,
@@ -509,7 +552,21 @@ export function App() {
   const [resuming, setResuming] = useState(false);
   const resumeAbortRef = useRef<AbortController | null>(null);
   const [compacting, setCompacting] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [compactMetaById, setCompactMetaById] = useState<Record<string, CompactMeta>>({});
+  const [pendingAutoCompact, setPendingAutoCompact] = useState<{
+    sessionId: string;
+    messageId: string;
+    summary: string;
+    beforeTokens?: number;
+    afterTokens?: number;
+  } | null>(null);
+  const [notice, setNotice] = useState<{
+    text: string;
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const autoCompactThresholdRef = useRef(DEFAULT_CONFIG.autoCompactThreshold ?? 0.85);
   const [input, setInput] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
@@ -525,6 +582,9 @@ export function App() {
 
   useEffect(() => {
     return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
       for (const att of pendingAttachmentsRef.current) {
         if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
       }
@@ -556,12 +616,25 @@ export function App() {
     sessionStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, activeSessionId);
   }, [activeSessionId]);
 
-  const showNotice = useCallback((msg: string) => {
-    setNotice(msg);
-    setTimeout(() => {
-      setNotice((cur) => (cur === msg ? null : cur));
-    }, 4500);
-  }, []);
+  const showNotice = useCallback(
+    (msg: string, opts?: { actionLabel?: string; onAction?: () => void; durationMs?: number }) => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
+      }
+      const entry = {
+        text: msg,
+        actionLabel: opts?.actionLabel,
+        onAction: opts?.onAction,
+      };
+      setNotice(entry);
+      noticeTimerRef.current = window.setTimeout(() => {
+        setNotice((cur) => (cur === entry ? null : cur));
+        noticeTimerRef.current = null;
+      }, opts?.durationMs ?? 4500);
+    },
+    [],
+  );
 
   const handleAuthFailure = useCallback(
     (status: number, source: string) => {
@@ -651,6 +724,7 @@ export function App() {
     if (compactedSessionIdRef.current && compactedSessionIdRef.current !== activeSessionId) {
       compactedSessionIdRef.current = null;
     }
+    setPendingAutoCompact((cur) => (cur && cur.sessionId !== activeSessionId ? null : cur));
   }, [activeSessionId]);
 
   const syncCompactedSession = useCallback(
@@ -662,11 +736,53 @@ export function App() {
         if (activeSessionIdRef.current !== targetSessionId) return;
         chatRef.current.setMessages(hydrateToUIMessages(detail.messages));
         setContextUsage(detail.contextUsage ?? null);
+        setPendingAutoCompact((cur) => (cur?.sessionId === targetSessionId ? null : cur));
       } catch {
         // Ignore transient refresh failure; user can still reload the session from sidebar.
       }
     },
     [tokenRef],
+  );
+
+  const handleCompactedEvent = useCallback(
+    (targetSessionId: string, rawData: unknown) => {
+      if (!rawData || typeof rawData !== "object") return;
+      compactedSessionIdRef.current = targetSessionId;
+      const d = rawData as {
+        beforeTokens?: number;
+        afterTokens?: number;
+        summary?: string;
+        messageId?: string;
+      };
+      if (d.messageId) {
+        setCompactMetaById((prev) => ({
+          ...prev,
+          [d.messageId!]: {
+            beforeTokens: d.beforeTokens,
+            afterTokens: d.afterTokens,
+          },
+        }));
+      }
+      if (d.summary) {
+        setPendingAutoCompact({
+          sessionId: targetSessionId,
+          messageId: d.messageId || `compact-${Date.now()}`,
+          summary: d.summary,
+          beforeTokens: d.beforeTokens,
+          afterTokens: d.afterTokens,
+        });
+      }
+      const pctLabel = Math.round((autoCompactThresholdRef.current || 0.85) * 100);
+      showNotice(
+        `已触发自动压缩（>${pctLabel}%）：${formatTokens(d.beforeTokens ?? 0)} → ${formatTokens(d.afterTokens ?? 0)} tokens`,
+        {
+          actionLabel: "查看摘要",
+          onAction: focusCompactionSummary,
+          durationMs: 8000,
+        },
+      );
+    },
+    [showNotice],
   );
 
   const transport = useMemo(
@@ -729,11 +845,7 @@ export function App() {
       if (part.type === "data-usage" && part.data && typeof part.data === "object") {
         setContextUsage(part.data as ContextUsage);
       } else if (part.type === "data-compacted" && part.data && typeof part.data === "object") {
-        compactedSessionIdRef.current = activeSessionIdRef.current;
-        const d = part.data as { beforeTokens?: number; afterTokens?: number };
-        showNotice(
-          `已触发自动压缩（>85%）：${formatTokens(d.beforeTokens ?? 0)} → ${formatTokens(d.afterTokens ?? 0)} tokens`,
-        );
+        handleCompactedEvent(activeSessionIdRef.current, part.data);
       } else if (part.type === "data-tool-meta" && part.data && typeof part.data === "object") {
         const d = part.data as { toolCallId?: string; durationMs?: number };
         if (d.toolCallId && typeof d.durationMs === "number") {
@@ -755,7 +867,7 @@ export function App() {
     },
     onError: (err) => {
       if (compactedSessionIdRef.current === activeSessionIdRef.current) {
-        compactedSessionIdRef.current = null;
+        void syncCompactedSession(activeSessionIdRef.current);
       }
       restorePendingDraft();
       setErrorMessage(err.message || "请求失败");
@@ -799,6 +911,8 @@ export function App() {
             : "auto";
         allowOverrideRef.current = Boolean(cfg.allowApprovalModeOverride);
         approvalModeRef.current = resolvedMode;
+        autoCompactThresholdRef.current =
+          cfg.autoCompactThreshold ?? DEFAULT_CONFIG.autoCompactThreshold ?? 0.85;
         setApprovalMode(resolvedMode);
         setUIConfig({
           title: cfg.title || DEFAULT_CONFIG.title,
@@ -923,6 +1037,7 @@ export function App() {
     setToolDurations({});
     setAutoApprovals({});
     setPendingInterrupt(null);
+    setPendingAutoCompact(null);
     setPendingAttachments([]);
     chatRef.current.setMessages([]);
     setActiveSessionId(newId("thread"));
@@ -956,9 +1071,19 @@ export function App() {
     showNotice("已导出 Markdown 对话记录");
   }, [activeSessionId, chat.messages, showNotice, uiConfig.title]);
 
+  const nonCompactMessageCount = useMemo(
+    () => chat.messages.filter((m) => m.role !== "system").length,
+    [chat.messages],
+  );
+  const userTurnCount = useMemo(
+    () => chat.messages.filter((m) => m.role === "user").length,
+    [chat.messages],
+  );
+  const canCompact = nonCompactMessageCount > 2 && userTurnCount >= 2;
+
   const handleCompact = useCallback(async () => {
     if (compacting || isStreaming) return;
-    if (chat.messages.length <= 2) {
+    if (!canCompact) {
       showNotice("当前对话轮数较少，暂无需压缩");
       return;
     }
@@ -966,6 +1091,16 @@ export function App() {
     setErrorMessage(null);
     try {
       const resp = await compactSessionById(activeSessionId, tokenRef.current);
+      if (resp.compacted && resp.messageId) {
+        setCompactMetaById((prev) => ({
+          ...prev,
+          [resp.messageId!]: {
+            beforeTokens: resp.beforeTokens,
+            afterTokens: resp.afterTokens,
+          },
+        }));
+      }
+      setPendingAutoCompact(null);
       if (resp.session?.messages) {
         chat.setMessages(hydrateToUIMessages(resp.session.messages));
       }
@@ -975,7 +1110,13 @@ export function App() {
       if (resp.compacted) {
         showNotice(
           `上下文已压缩：${formatTokens(resp.beforeTokens)} → ${formatTokens(resp.afterTokens)} tokens`,
+          {
+            actionLabel: "查看摘要",
+            onAction: focusCompactionSummary,
+            durationMs: 8000,
+          },
         );
+        requestAnimationFrame(() => requestAnimationFrame(focusCompactionSummary));
       } else {
         showNotice("当前历史无需进一步压缩");
       }
@@ -988,7 +1129,7 @@ export function App() {
     } finally {
       setCompacting(false);
     }
-  }, [activeSessionId, chat, compacting, handleAuthFailure, isStreaming, refreshSessions, showNotice, tokenRef]);
+  }, [activeSessionId, canCompact, chat, compacting, handleAuthFailure, isStreaming, refreshSessions, showNotice, tokenRef]);
 
   const runClientAction = useCallback(
     (action: string) => {
@@ -1247,6 +1388,7 @@ export function App() {
       setToolDurations({});
       setAutoApprovals({});
       setPendingInterrupt(null);
+      setPendingAutoCompact(null);
       setPendingAttachments([]);
       activeSessionIdRef.current = id;
       setActiveSessionId(id);
@@ -1305,7 +1447,12 @@ export function App() {
       setErrorMessage(null);
 
       let working = [...messagesRef.current];
-      let liveAssistantIdx = -1;
+      // Reuse the trailing interrupted assistant message so @assistant-ui does not
+      // merge two consecutive assistant UIMessages under the stale pre-resume ID.
+      let liveAssistantIdx =
+        working.length > 0 && working[working.length - 1]?.role === "assistant"
+          ? working.length - 1
+          : -1;
       let serverAssistantMsgId: string | null = null;
       let nextInterrupt: InterruptedResult | null = null;
       const reasoningPartMap = new Map<string, number>();
@@ -1362,11 +1509,7 @@ export function App() {
               return;
             }
             if (ch.type === "data-compacted" && ch.data && typeof ch.data === "object") {
-              compactedSessionIdRef.current = targetSessionId;
-              const d = ch.data as { beforeTokens?: number; afterTokens?: number };
-              showNotice(
-                `已触发自动压缩（>85%）：${formatTokens(d.beforeTokens ?? 0)} → ${formatTokens(d.afterTokens ?? 0)} tokens`,
-              );
+              handleCompactedEvent(targetSessionId, ch.data);
               return;
             }
             if (ch.type === "data-tool-meta" && ch.data && typeof ch.data === "object") {
@@ -1392,7 +1535,11 @@ export function App() {
               return;
             }
 
-            if (ch.type === "tool-output-available" && ch.toolCallId) {
+            if ((ch.type === "tool-output-available" || ch.type === "tool-output-error") && ch.toolCallId) {
+              const isToolErr = ch.type === "tool-output-error";
+              const patch = isToolErr
+                ? { state: "output-error", errorText: ch.errorText || "工具执行失败" }
+                : { state: "output-available", output: ch.output };
               for (let i = working.length - 1; i >= 0; i--) {
                 const msg = working[i];
                 if (msg.role !== "assistant") continue;
@@ -1404,8 +1551,7 @@ export function App() {
                   const curPart = nextParts[pIdx] as unknown as Record<string, unknown>;
                   nextParts[pIdx] = {
                     ...curPart,
-                    state: "output-available",
-                    output: ch.output,
+                    ...patch,
                   } as unknown as UIMessage["parts"][number];
                   working[i] = { ...msg, parts: nextParts };
                   commitMessages();
@@ -1420,9 +1566,8 @@ export function App() {
                   type: "dynamic-tool",
                   toolCallId: ch.toolCallId,
                   toolName: ch.toolName || "tool",
-                  state: "output-available",
                   input: {},
-                  output: ch.output,
+                  ...patch,
                 } as unknown as UIMessage["parts"][number],
               ];
               working[idx] = { ...cur, parts: nextParts };
@@ -1547,7 +1692,7 @@ export function App() {
         }
       } catch (err) {
         if (compactedSessionIdRef.current === targetSessionId) {
-          compactedSessionIdRef.current = null;
+          void syncCompactedSession(targetSessionId);
         }
         if (err instanceof APIError && (err.status === 401 || err.status === 403)) {
           handleAuthFailure(err.status, "resume");
@@ -1565,7 +1710,7 @@ export function App() {
         setResuming(false);
       }
     },
-    [activeSessionId, handleAuthFailure, pendingInterrupt, refreshSessions, resuming, showNotice, syncCompactedSession, tokenRef],
+    [activeSessionId, handleAuthFailure, handleCompactedEvent, pendingInterrupt, refreshSessions, resuming, syncCompactedSession, tokenRef],
   );
 
   const handleAttachFiles = useCallback(
@@ -1862,8 +2007,11 @@ export function App() {
     const parts = last.parts ?? [];
     if (parts.length === 0) return "正在生成回复…";
     const tail = parts[parts.length - 1];
-    if (tail.type === "dynamic-tool") {
+    if (tail.type === "dynamic-tool" || tail.type.startsWith("tool-")) {
       const st = (tail as unknown as { state?: string }).state;
+      if (st === "output-error") {
+        return "工具返回异常，等待模型继续处理…";
+      }
       return st === "output-available"
         ? "工具已完成，等待模型继续思考…"
         : "正在执行工具与安全检查…";
@@ -1892,6 +2040,7 @@ export function App() {
 
   return (
     <AuthTokenContext.Provider value={token}>
+    <CompactMetaContext.Provider value={compactMetaById}>
     <ChatActionsContext.Provider value={chatActions}>
     <AssistantRuntimeProvider runtime={runtime}>
       <ToolMetaContext.Provider value={toolDurations}>
@@ -1973,7 +2122,7 @@ export function App() {
                       <button
                         type="button"
                         className="ak-ctx-compact-btn"
-                        disabled={compacting || isStreaming || chat.messages.length <= 2}
+                        disabled={compacting || isStreaming || !canCompact}
                         onClick={() => void handleCompact()}
                         title="压缩上下文 (/compact)"
                       >
@@ -2037,33 +2186,6 @@ export function App() {
                 </div>
               )}
 
-              {notice && (
-                <div className="ak-toast ak-toast-ok" role="status">
-                  <span>{notice}</span>
-                  <button
-                    type="button"
-                    className="ak-toast-close"
-                    onClick={() => setNotice(null)}
-                  >
-                    <XIcon size={14} />
-                  </button>
-                </div>
-              )}
-
-              {errorMessage && (
-                <div className="ak-toast ak-toast-err" role="alert">
-                  <AlertCircleIcon size={14} />
-                  <span>{errorMessage}</span>
-                  <button
-                    type="button"
-                    className="ak-toast-close"
-                    onClick={() => setErrorMessage(null)}
-                  >
-                    <XIcon size={14} />
-                  </button>
-                </div>
-              )}
-
               <ThreadPrimitive.Root className="ak-thread-root">
                 <ThreadPrimitive.Viewport className="ak-viewport">
                   <div className="ak-column">
@@ -2077,10 +2199,22 @@ export function App() {
                       />
                     </ThreadPrimitive.Empty>
 
+                    {pendingAutoCompact &&
+                      pendingAutoCompact.sessionId === activeSessionId &&
+                      !chat.messages.some((m) => m.role === "system") && (
+                        <CompactionSummaryCard
+                          messageId={pendingAutoCompact.messageId}
+                          content={pendingAutoCompact.summary}
+                          beforeTokens={pendingAutoCompact.beforeTokens}
+                          afterTokens={pendingAutoCompact.afterTokens}
+                        />
+                      )}
+
                     <ThreadPrimitive.Messages
                       components={{
                         UserMessage,
                         AssistantMessage,
+                        SystemMessage,
                       }}
                     />
 
@@ -2111,6 +2245,49 @@ export function App() {
                 >
                   <ArrowDownIcon size={15} />
                 </ThreadPrimitive.ScrollToBottom>
+
+                {(notice || errorMessage) && (
+                  <div className="ak-toast-stack">
+                    {notice && (
+                      <div className="ak-toast ak-toast-ok" role="status">
+                        <span>{notice.text}</span>
+                        {notice.actionLabel && notice.onAction && (
+                          <button
+                            type="button"
+                            className="ak-toast-action"
+                            onClick={() => {
+                              notice.onAction?.();
+                              setNotice(null);
+                            }}
+                          >
+                            {notice.actionLabel}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="ak-toast-close"
+                          onClick={() => setNotice(null)}
+                        >
+                          <XIcon size={14} />
+                        </button>
+                      </div>
+                    )}
+
+                    {errorMessage && (
+                      <div className="ak-toast ak-toast-err" role="alert">
+                        <AlertCircleIcon size={14} />
+                        <span>{errorMessage}</span>
+                        <button
+                          type="button"
+                          className="ak-toast-close"
+                          onClick={() => setErrorMessage(null)}
+                        >
+                          <XIcon size={14} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </ThreadPrimitive.Root>
 
               <div className="ak-composer-wrap">
@@ -2341,6 +2518,7 @@ export function App() {
       </ToolMetaContext.Provider>
     </AssistantRuntimeProvider>
     </ChatActionsContext.Provider>
+    </CompactMetaContext.Provider>
     </AuthTokenContext.Provider>
   );
 }

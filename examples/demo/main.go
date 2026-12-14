@@ -33,7 +33,8 @@ func main() {
 	baseURL := envOrDefault("AGENTKIT_LLM_BASE_URL", "https://api.openai.com/v1")
 	apiKey := os.Getenv("AGENTKIT_LLM_API_KEY")
 	modelName := envOrDefault("AGENTKIT_LLM_MODEL", "gpt-4o-mini")
-	supportsVision := strings.EqualFold(os.Getenv("AGENTKIT_LLM_VISION"), "true")
+	rawVision := strings.TrimSpace(os.Getenv("AGENTKIT_LLM_VISION"))
+	supportsVision := strings.EqualFold(rawVision, "true") || rawVision == "1"
 	demoToken := envOrDefault("AGENTKIT_DEMO_TOKEN", "demo-token-123")
 	listenAddr := envOrDefault("AGENTKIT_ADDR", ":8080")
 	workspaceDir := envOrDefault("AGENTKIT_WORKSPACE_DIR", ".")
@@ -316,10 +317,11 @@ func main() {
 			SkillPromptMode: "auto",
 		},
 		LLM: agentkit.LLMConfig{
-			BaseURL:       baseURL,
-			APIKey:        apiKey,
-			Model:         modelName,
-			ContextWindow: 128000,
+			BaseURL:        baseURL,
+			APIKey:         apiKey,
+			Model:          modelName,
+			ContextWindow:  128000,
+			SupportsVision: supportsVision,
 		},
 		Builtins: agentkit.BuiltinToolsConfig{
 			Runtime:   true,

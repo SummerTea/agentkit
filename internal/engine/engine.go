@@ -282,6 +282,18 @@ func (e *Engine) SupportsAudio() bool {
 // msgConf.cancelCtx unsynchronized inside buildMessageReActRunFunc's closure and
 // recompiles the ReAct graph on every invocation regardless.
 func NewChatAgent(ctx context.Context, name, description, instruction string, cm model.ToolCallingChatModel, tools []tool.BaseTool, maxIterations int, cpStore CheckpointStore) (*adk.Runner, error) {
+	return newChatAgent(ctx, name, description, instruction, cm, tools, nil, maxIterations, cpStore)
+}
+
+func newChatAgent(
+	ctx context.Context,
+	name, description, instruction string,
+	cm model.ToolCallingChatModel,
+	tools []tool.BaseTool,
+	unknownHandler func(ctx context.Context, name, input string) (string, error),
+	maxIterations int,
+	cpStore CheckpointStore,
+) (*adk.Runner, error) {
 	if maxIterations <= 0 {
 		maxIterations = 8
 	}
@@ -293,7 +305,8 @@ func NewChatAgent(ctx context.Context, name, description, instruction string, cm
 		MaxIterations: maxIterations,
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{
-				Tools: tools,
+				Tools:               tools,
+				UnknownToolsHandler: unknownHandler,
 			},
 		},
 	})
@@ -340,14 +353,45 @@ func (e *Engine) Summarize(ctx context.Context, transcript string) (string, erro
 	return strings.TrimSpace(resp.Content), nil
 }
 
-func (e *Engine) buildRunTools(specs []ToolSpec, guard GuardrailOptions) ([]tool.BaseTool, *runToolSidecar) {
+func (e *Engine) buildRunTools(specs []ToolSpec, guard GuardrailOptions) ([]tool.BaseTool, *runToolSidecar, func(context.Context, string, string) (string, error)) {
 	var stepBudget atomic.Int64
 	sidecar := newRunToolSidecar()
 	einoTools := make([]tool.BaseTool, 0, len(specs))
 	for _, ts := range specs {
 		einoTools = append(einoTools, buildEinoTool(ts, guard, &stepBudget, sidecar, e.supportsVision, &e.toolInfos))
 	}
-	return einoTools, sidecar
+	unknownHandler := func(tctx context.Context, name, input string) (string, error) {
+		if err := tctx.Err(); err != nil {
+			return "", err
+		}
+		redactedArgs := sanitizeArgsWithRedactor(input, guard.Redact)
+		if guard.MaxSteps > 0 && stepBudget.Add(1) > int64(guard.MaxSteps) {
+			if guard.OnAudit != nil {
+				guard.OnAudit(tctx, name, redactedArgs, "denied", 0, ErrMaxStepsExceeded.Error())
+			}
+			return "", ErrMaxStepsExceeded
+		}
+		errMsg := fmt.Sprintf("unknown tool %q; use one of the registered tools", name)
+		if guard.Redact != nil {
+			errMsg = guard.Redact(errMsg)
+		}
+		if guard.OnAudit != nil {
+			guard.OnAudit(tctx, name, redactedArgs, "error", 0, errMsg)
+		}
+		if sidecar != nil {
+			sidecar.recordUnknownError(compose.GetToolCallID(tctx), redactedArgs, errMsg)
+		}
+		raw, merr := json.Marshal(map[string]any{
+			"ok":    false,
+			"tool":  name,
+			"error": errMsg,
+		})
+		if merr != nil {
+			return fmt.Sprintf(`{"ok":false,"error":%q}`, errMsg), nil
+		}
+		return string(raw), nil
+	}
+	return einoTools, sidecar, unknownHandler
 }
 
 // RunStream executes the Eino ADK Runner and emits AI SDK UI Message Stream v1 chunks via emit.
@@ -378,20 +422,21 @@ func (e *Engine) RunStream(ctx context.Context, req RunRequest, emit func(datast
 		guard.JudgeApproval = e.JudgeApproval
 	}
 
-	einoTools, sidecar := e.buildRunTools(req.Tools, guard)
+	einoTools, sidecar, unknownHandler := e.buildRunTools(req.Tools, guard)
 
 	maxIter := guard.MaxSteps + 2
 	if guard.MaxSteps <= 0 {
 		maxIter = 10
 	}
 
-	runner, err := NewChatAgent(
+	runner, err := newChatAgent(
 		ctx,
 		req.AgentName,
 		req.Description,
 		req.SystemPrompt,
 		e.chatModel,
 		einoTools,
+		unknownHandler,
 		maxIter,
 		req.CheckpointStore,
 	)
@@ -437,20 +482,21 @@ func (e *Engine) ResumeStream(ctx context.Context, req ResumeRunRequest, emit fu
 		guard.JudgeApproval = e.JudgeApproval
 	}
 
-	einoTools, sidecar := e.buildRunTools(req.Tools, guard)
+	einoTools, sidecar, unknownHandler := e.buildRunTools(req.Tools, guard)
 
 	maxIter := guard.MaxSteps + 2
 	if guard.MaxSteps <= 0 {
 		maxIter = 10
 	}
 
-	runner, err := NewChatAgent(
+	runner, err := newChatAgent(
 		ctx,
 		req.AgentName,
 		req.Description,
 		req.SystemPrompt,
 		e.chatModel,
 		einoTools,
+		unknownHandler,
 		maxIter,
 		req.CheckpointStore,
 	)
@@ -471,6 +517,42 @@ func (e *Engine) ResumeStream(ctx context.Context, req ResumeRunRequest, emit fu
 	}
 
 	return e.runIterator(iter, cpID, guard, sidecar, req.EmitToolMeta, emit)
+}
+
+type pendingToolCall struct {
+	id   string
+	name string
+	args string
+}
+
+type pendingToolTracker struct {
+	order []pendingToolCall
+}
+
+func (p *pendingToolTracker) add(id, name, args string) {
+	if p == nil || id == "" {
+		return
+	}
+	for i := range p.order {
+		if p.order[i].id == id {
+			p.order[i].name = name
+			p.order[i].args = args
+			return
+		}
+	}
+	p.order = append(p.order, pendingToolCall{id: id, name: name, args: args})
+}
+
+func (p *pendingToolTracker) resolve(id string) {
+	if p == nil || id == "" {
+		return
+	}
+	for i := range p.order {
+		if p.order[i].id == id {
+			p.order = append(p.order[:i], p.order[i+1:]...)
+			return
+		}
+	}
 }
 
 func (e *Engine) runIterator(
@@ -501,6 +583,120 @@ func (e *Engine) runIterator(
 		}
 	}()
 	stepOpen := false
+	var pending pendingToolTracker
+
+	flushPendingToolErrors := func(runErr error) {
+		if len(pending.order) == 0 {
+			return
+		}
+		fallbackErr := formatErrorText(runErr)
+		if guard.Redact != nil {
+			fallbackErr = guard.Redact(fallbackErr)
+		}
+		for _, tc := range pending.order {
+			redactedArgs, durMs, hasDur, _, autoInfo, sidecarErr, isErr := sidecar.take(tc.id)
+			args := tc.args
+			if redactedArgs != "" {
+				args = redactedArgs
+			}
+			errText := fallbackErr
+			if isErr && sidecarErr != "" {
+				errText = sidecarErr
+				if guard.Redact != nil {
+					errText = guard.Redact(errText)
+				}
+			}
+			if hasDur {
+				if result.ToolDurations == nil {
+					result.ToolDurations = make(map[string]int64)
+				}
+				result.ToolDurations[tc.id] = durMs
+			}
+			rawJSON, merr := json.Marshal(map[string]any{
+				"ok":    false,
+				"tool":  tc.name,
+				"error": errText,
+			})
+			content := string(rawJSON)
+			if merr != nil {
+				content = fmt.Sprintf(`{"ok":false,"error":%q}`, errText)
+			}
+			result.Produced = append(result.Produced, RecordedMessage{
+				ID:         "msg_" + uuid.NewString(),
+				Role:       "tool",
+				Content:    content,
+				ToolCallID: tc.id,
+				ToolName:   tc.name,
+				ToolArgs:   args,
+			})
+			_ = emit(datastream.ToolOutputErrorChunk{
+				Type:       "tool-output-error",
+				ToolCallID: tc.id,
+				ErrorText:  errText,
+			})
+			if emitToolMeta && hasDur {
+				_ = emit(datastream.DataChunk{
+					Type: "data-tool-meta",
+					Data: map[string]any{
+						"toolCallId": tc.id,
+						"durationMs": durMs,
+					},
+				})
+			}
+			if autoInfo != nil {
+				result.AutoApprovals = append(result.AutoApprovals, *autoInfo)
+				_ = emit(datastream.DataChunk{
+					Type: "data-approval-auto",
+					Data: autoInfo,
+				})
+			}
+		}
+		pending.order = nil
+	}
+
+	flushUnknownToolErrors := func() error {
+		if len(pending.order) == 0 {
+			return nil
+		}
+		remaining := make([]pendingToolCall, 0, len(pending.order))
+		for _, tc := range pending.order {
+			redactedArgs, errText, ok := sidecar.takeUnknownError(tc.id)
+			if !ok {
+				remaining = append(remaining, tc)
+				continue
+			}
+			args := tc.args
+			if redactedArgs != "" {
+				args = redactedArgs
+			}
+			rawJSON, merr := json.Marshal(map[string]any{
+				"ok":    false,
+				"tool":  tc.name,
+				"error": errText,
+			})
+			content := string(rawJSON)
+			if merr != nil {
+				content = fmt.Sprintf(`{"ok":false,"error":%q}`, errText)
+			}
+			result.Produced = append(result.Produced, RecordedMessage{
+				ID:         "msg_" + uuid.NewString(),
+				Role:       "tool",
+				Content:    content,
+				ToolCallID: tc.id,
+				ToolName:   tc.name,
+				ToolArgs:   args,
+			})
+			if err := emit(datastream.ToolOutputErrorChunk{
+				Type:       "tool-output-error",
+				ToolCallID: tc.id,
+				ErrorText:  errText,
+			}); err != nil {
+				return err
+			}
+		}
+		pending.order = remaining
+		return nil
+	}
 
 	for {
 		ev, ok := iter.Next()
@@ -511,6 +707,7 @@ func (e *Engine) runIterator(
 			continue
 		}
 		if ev.Err != nil {
+			flushPendingToolErrors(ev.Err)
 			if stepOpen {
 				_ = emit(datastream.FinishStepChunk{Type: "finish-step"})
 			}
@@ -524,6 +721,9 @@ func (e *Engine) runIterator(
 		if ev.Action != nil && ev.Action.Interrupted != nil {
 			reqs := extractInterruptRequests(ev.Action.Interrupted.InterruptContexts)
 			if len(reqs) > 0 {
+				if err := flushUnknownToolErrors(); err != nil {
+					return result, err
+				}
 				if stepOpen {
 					if err := emit(datastream.FinishStepChunk{Type: "finish-step"}); err != nil {
 						return result, err
@@ -556,6 +756,9 @@ func (e *Engine) runIterator(
 
 		mv := ev.Output.MessageOutput
 		if mv.Role != schema.Tool {
+			if err := flushUnknownToolErrors(); err != nil {
+				return result, err
+			}
 			if stepOpen {
 				if err := emit(datastream.FinishStepChunk{Type: "finish-step"}); err != nil {
 					return result, err
@@ -572,7 +775,7 @@ func (e *Engine) runIterator(
 			stepOpen = true
 		}
 
-		if err := handleMessageVariant(mv, guard.Redact, sidecar, emitToolMeta, emit, result); err != nil {
+		if err := handleMessageVariantWithPending(mv, guard.Redact, sidecar, emitToolMeta, maxRecordedTextBytes, maxRecordedToolArgsBytes, &pending, emit, result); err != nil {
 			if stepOpen {
 				_ = emit(datastream.FinishStepChunk{Type: "finish-step"})
 			}
@@ -584,6 +787,9 @@ func (e *Engine) runIterator(
 		}
 	}
 
+	if err := flushUnknownToolErrors(); err != nil {
+		return result, err
+	}
 	if stepOpen {
 		if err := emit(datastream.FinishStepChunk{Type: "finish-step"}); err != nil {
 			return result, err
@@ -679,11 +885,25 @@ func handleMessageVariantWithLimits(
 	emit func(datastream.Chunk) error,
 	result *RunResult,
 ) error {
+	return handleMessageVariantWithPending(mv, redact, sidecar, emitToolMeta, textLimit, toolArgsLimit, nil, emit, result)
+}
+
+func handleMessageVariantWithPending(
+	mv *adk.MessageVariant,
+	redact func(string) string,
+	sidecar *runToolSidecar,
+	emitToolMeta bool,
+	textLimit int,
+	toolArgsLimit int,
+	pending *pendingToolTracker,
+	emit func(datastream.Chunk) error,
+	result *RunResult,
+) error {
 	if mv == nil {
 		return nil
 	}
 
-	// Tool result message -> tool-output-available (+ optional data-tool-meta).
+	// Tool result message -> tool-output-available or tool-output-error (+ optional data-tool-meta).
 	if mv.Role == schema.Tool {
 		msg, err := mv.GetMessage()
 		if err != nil {
@@ -698,7 +918,7 @@ func handleMessageVariantWithLimits(
 			toolCallID = "call_" + uuid.NewString()
 		}
 
-		redactedArgs, durMs, hasDur, images, autoInfo := sidecar.take(toolCallID)
+		redactedArgs, durMs, hasDur, images, autoInfo, errText, isErr := sidecar.take(toolCallID)
 		// guardedTool / guardedEnhancedTool already ran sanitizeTextOutput when recording sidecar metrics.
 		if !hasDur && redact != nil {
 			content = redact(content)
@@ -708,6 +928,9 @@ func handleMessageVariantWithLimits(
 				result.ToolDurations = make(map[string]int64)
 			}
 			result.ToolDurations[toolCallID] = durMs
+		}
+		if pending != nil {
+			pending.resolve(toolCallID)
 		}
 
 		var parsedOutput any = content
@@ -762,12 +985,22 @@ func handleMessageVariantWithLimits(
 			ToolArgs:   redactedArgs,
 		})
 
-		if err := emit(datastream.ToolOutputAvailableChunk{
-			Type:       "tool-output-available",
-			ToolCallID: toolCallID,
-			Output:     sseOutput,
-		}); err != nil {
-			return err
+		if isErr {
+			if err := emit(datastream.ToolOutputErrorChunk{
+				Type:       "tool-output-error",
+				ToolCallID: toolCallID,
+				ErrorText:  errText,
+			}); err != nil {
+				return err
+			}
+		} else {
+			if err := emit(datastream.ToolOutputAvailableChunk{
+				Type:       "tool-output-available",
+				ToolCallID: toolCallID,
+				Output:     sseOutput,
+			}); err != nil {
+				return err
+			}
 		}
 		if emitToolMeta && hasDur {
 			if err := emit(datastream.DataChunk{
@@ -1017,6 +1250,9 @@ func handleMessageVariantWithLimits(
 				Input:      parsedInput,
 			}); err != nil {
 				return err
+			}
+			if pending != nil {
+				pending.add(active.id, active.name, sanitizeArgsWithRedactor(rawArgs, redact))
 			}
 		}
 	}

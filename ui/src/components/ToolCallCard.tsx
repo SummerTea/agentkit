@@ -197,13 +197,13 @@ export const ToolCallCard: ToolCallMessagePartComponent = ({
           {hasResult && (
             <div className="ak-tool-section">
               <div className="ak-tool-label-row">
-                <span className="ak-tool-label">Result</span>
+                <span className="ak-tool-label">{failed ? "Error" : "Result"}</span>
                 <button type="button" className="ak-mini-btn" onClick={handleCopyResult}>
                   {copiedResult ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
                   <span>{copiedResult ? "已复制" : "复制"}</span>
                 </button>
               </div>
-              <pre className="ak-tool-pre">{formatJSON(cleanResult)}</pre>
+              <pre className={`ak-tool-pre ${failed ? "is-error" : ""}`}>{formatJSON(cleanResult)}</pre>
             </div>
           )}
           {!hasArgs && !hasResult && (

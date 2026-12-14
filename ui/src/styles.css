@@ -510,11 +510,21 @@ button {
   background: var(--ak-surface-muted);
 }
 
-.ak-toast {
+.ak-toast-stack {
   position: absolute;
-  top: 54px;
-  left: 50%;
-  transform: translateX(-50%);
+  right: 16px;
+  bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  z-index: 25;
+  max-width: min(calc(100% - 32px), 520px);
+  pointer-events: none;
+}
+
+.ak-toast {
+  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -523,8 +533,11 @@ button {
   font-size: 12px;
   font-weight: 500;
   box-shadow: var(--ak-shadow-composer);
-  z-index: 25;
-  max-width: min(92%, 560px);
+  max-width: 100%;
+}
+
+.ak-toast svg {
+  flex-shrink: 0;
 }
 
 .ak-toast-ok {
@@ -539,6 +552,24 @@ button {
   border: 1px solid color-mix(in srgb, var(--ak-err) 35%, var(--ak-border));
 }
 
+.ak-toast-action {
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--ak-accent) 40%, var(--ak-border));
+  background: var(--ak-accent-soft);
+  color: var(--ak-accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.ak-toast-action:hover {
+  border-color: var(--ak-accent);
+  background: color-mix(in srgb, var(--ak-accent) 18%, transparent);
+}
+
 .ak-toast-close {
   border: none;
   background: transparent;
@@ -547,6 +578,7 @@ button {
   display: inline-flex;
   padding: 2px;
   opacity: 0.7;
+  flex-shrink: 0;
 }
 
 .ak-toast-close:hover {
@@ -1188,6 +1220,15 @@ button {
   border-color: var(--ak-border-strong);
 }
 
+.ak-tool-card.is-error {
+  border-color: color-mix(in srgb, var(--ak-err) 38%, var(--ak-border));
+}
+
+.ak-tool-card.is-error .ak-tool-status {
+  color: var(--ak-err);
+  font-weight: 600;
+}
+
 .ak-tool-trigger {
   width: 100%;
   display: flex;
@@ -1364,6 +1405,14 @@ button {
   line-height: 1.5;
   overflow-x: auto;
   max-height: 260px;
+}
+
+.ak-tool-pre.is-error {
+  border-color: color-mix(in srgb, var(--ak-err) 38%, var(--ak-border));
+  background: color-mix(in srgb, var(--ak-err) 6%, var(--ak-surface));
+  color: var(--ak-err);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .ak-tool-empty {
@@ -2386,5 +2435,150 @@ button {
 .ak-btn-secondary:hover:not(:disabled) {
   background: var(--ak-surface-hover);
   color: var(--ak-text);
+}
+
+/* ===== Context Compaction Summary Card ===== */
+.ak-msg-system {
+  width: 100%;
+}
+
+.ak-compact-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  scroll-margin-top: 16px;
+}
+
+.ak-compact-card {
+  border: 1px solid color-mix(in srgb, var(--ak-accent) 26%, var(--ak-border));
+  border-radius: var(--ak-radius-md);
+  background: color-mix(in srgb, var(--ak-accent) 4%, var(--ak-surface));
+  box-shadow: var(--ak-shadow-sm);
+  overflow: hidden;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.ak-compact-card.is-flash {
+  border-color: var(--ak-accent);
+  box-shadow: 0 0 0 3px var(--ak-accent-soft);
+}
+
+.ak-compact-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--ak-accent) 7%, var(--ak-surface-muted));
+  border-bottom: 1px solid transparent;
+}
+
+.ak-compact-card.is-open .ak-compact-head {
+  border-bottom-color: var(--ak-border);
+}
+
+.ak-compact-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--ak-text);
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ak-compact-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--ak-radius-sm);
+  background: var(--ak-accent-soft);
+  color: var(--ak-accent);
+  flex-shrink: 0;
+}
+
+.ak-compact-title {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--ak-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ak-compact-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ak-surface);
+  border: 1px solid var(--ak-border);
+  color: var(--ak-text-secondary);
+  flex-shrink: 0;
+}
+
+.ak-compact-badge.is-auto {
+  background: var(--ak-accent-soft);
+  border-color: color-mix(in srgb, var(--ak-accent) 32%, var(--ak-border));
+  color: var(--ak-accent);
+}
+
+.ak-compact-tokens {
+  font-family: var(--ak-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--ak-ok);
+  background: color-mix(in srgb, var(--ak-ok) 10%, var(--ak-surface));
+  border: 1px solid color-mix(in srgb, var(--ak-ok) 28%, var(--ak-border));
+  padding: 1px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ak-compact-toggle-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--ak-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ak-compact-copy {
+  flex-shrink: 0;
+}
+
+.ak-compact-body {
+  padding: 10px 14px 12px;
+  background: var(--ak-surface);
+  font-size: 13px;
+  line-height: 1.62;
+  color: var(--ak-text-secondary);
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.ak-compact-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--ak-text-muted);
+  letter-spacing: 0.01em;
+}
+
+.ak-compact-divider::before,
+.ak-compact-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--ak-border);
 }
 

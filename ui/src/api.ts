@@ -240,6 +240,8 @@ export interface CompactResponse {
   compacted: boolean;
   beforeTokens: number;
   afterTokens: number;
+  summary?: string;
+  messageId?: string;
   session: SessionSummary;
 }
 
@@ -533,6 +535,16 @@ function formatAttachmentRelativeURL(relPath?: string): string {
   return "./api/uploads/" + cleaned.split("/").map(encodeURIComponent).join("/");
 }
 
+export function isCompactionStoredMessage(m: StoredMessage): boolean {
+  if (m.role !== "assistant") return false;
+  if (m.id && m.id.startsWith("compact-")) return true;
+  const trimmed = (m.content || "").trimStart();
+  return (
+    trimmed.startsWith("### 上下文已压缩摘要") ||
+    trimmed.startsWith("### 上下文已自动压缩摘要")
+  );
+}
+
 /**
  * Converts persisted backend messages into AI SDK UIMessage[] so useChat + assistant-ui
  * render restored conversation history, reasoning blocks, and tool arguments/outputs seamlessly.
@@ -582,15 +594,47 @@ export function hydrateToUIMessages(stored: StoredMessage[] = []): UIMessage[] {
       });
     } else if (m.role === "tool") {
       const parsedInput = m.toolArgs ? tryParseJSON(m.toolArgs) : {};
-      const toolPart = {
-        type: "dynamic-tool",
-        toolName: m.toolName || "tool",
-        toolCallId: m.toolCallId || m.id || `tc-${pendingParts.length}`,
-        state: "output-available",
-        input: parsedInput && typeof parsedInput === "object" ? parsedInput : {},
-        output: tryParseJSON(m.content),
-      } as unknown as UIMessage["parts"][number];
+      const parsedOutput = tryParseJSON(m.content);
+      const isToolError =
+        parsedOutput !== null &&
+        typeof parsedOutput === "object" &&
+        !Array.isArray(parsedOutput) &&
+        (parsedOutput as Record<string, unknown>).ok === false &&
+        typeof (parsedOutput as Record<string, unknown>).error === "string";
+      const toolPart = (
+        isToolError
+          ? {
+              type: "dynamic-tool",
+              toolName: m.toolName || "tool",
+              toolCallId: m.toolCallId || m.id || `tc-${pendingParts.length}`,
+              state: "output-error",
+              input: parsedInput && typeof parsedInput === "object" ? parsedInput : {},
+              errorText: String((parsedOutput as Record<string, unknown>).error),
+            }
+          : {
+              type: "dynamic-tool",
+              toolName: m.toolName || "tool",
+              toolCallId: m.toolCallId || m.id || `tc-${pendingParts.length}`,
+              state: "output-available",
+              input: parsedInput && typeof parsedInput === "object" ? parsedInput : {},
+              output: parsedOutput,
+            }
+      ) as unknown as UIMessage["parts"][number];
       pendingParts.push(toolPart);
+    } else if (isCompactionStoredMessage(m)) {
+      if (pendingParts.length > 0) {
+        out.push({
+          id: `hist-asst-${m.id || out.length}`,
+          role: "assistant",
+          parts: pendingParts,
+        });
+        pendingParts = [];
+      }
+      out.push({
+        id: m.id || `compact-${out.length}`,
+        role: "system",
+        parts: [{ type: "text", text: m.content || "" }],
+      });
     } else if (m.role === "assistant") {
       const parts: UIMessage["parts"] = [...pendingParts];
       if (m.reasoning) {

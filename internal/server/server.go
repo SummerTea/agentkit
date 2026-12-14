@@ -1169,12 +1169,17 @@ func (h *Handler) handleCompactSession(w http.ResponseWriter, r *http.Request, s
 	sess.Messages = compacted
 	sess.ContextUsage = &afterUsage
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	respPayload := map[string]any{
 		"compacted":    didCompact,
 		"beforeTokens": beforeUsage.TotalTokens,
 		"afterTokens":  afterUsage.TotalTokens,
 		"session":      sess,
-	})
+	}
+	if didCompact && len(compacted) > 0 {
+		respPayload["summary"] = compacted[0].Content
+		respPayload["messageId"] = compacted[0].ID
+	}
+	writeJSON(w, http.StatusOK, respPayload)
 }
 
 func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request, sessionID string) {
@@ -1828,7 +1833,7 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 		estSlice := append(cloneSessionMessages(priorHistory), currentUserStored)
 		est := h.estimateStoredUsage(sysPrompt, estSlice)
 		if float64(est.TotalTokens)/float64(contextWindow) >= autoCompactThreshold {
-			if compactedPrior, did, cerr := h.compactStoredMessagesWithTail(slotCtx, priorHistory, 3, actor, input.ID, "### 上下文已自动压缩摘要\n\n"); cerr == nil && did {
+			if compactedPrior, did, cerr := h.compactStoredMessagesWithTail(slotCtx, priorHistory, 3, false, actor, input.ID, "### 上下文已自动压缩摘要\n\n"); cerr == nil && did {
 				afterSlice := append(cloneSessionMessages(compactedPrior), currentUserStored)
 				afterTok := h.estimateStoredUsage(sysPrompt, afterSlice).TotalTokens
 				priorHistory = compactedPrior
@@ -1842,13 +1847,18 @@ func (h *Handler) handleChat(w http.ResponseWriter, r *http.Request) {
 					Status:    "ok",
 					Err:       fmt.Sprintf("%d->%d", est.TotalTokens, afterTok),
 				})
+				compactedData := map[string]any{
+					"beforeTokens": est.TotalTokens,
+					"afterTokens":  afterTok,
+					"auto":         true,
+				}
+				if len(priorHistory) > 0 {
+					compactedData["summary"] = priorHistory[0].Content
+					compactedData["messageId"] = priorHistory[0].ID
+				}
 				_ = sw.WriteChunk(datastream.DataChunk{
 					Type: "data-compacted",
-					Data: map[string]any{
-						"beforeTokens": est.TotalTokens,
-						"afterTokens":  afterTok,
-						"auto":         true,
-					},
+					Data: compactedData,
 				})
 				if !isRegenerate && h.deps.ReplaceSession != nil && input.ID != "" && len(priorHistory) > 0 {
 					_ = h.deps.ReplaceSession(slotCtx, input.ID, actor.ID, priorHistory...)
@@ -2658,10 +2668,10 @@ func roundPct(used, max int) float64 {
 }
 
 func (h *Handler) compactStoredMessages(ctx context.Context, msgs []SessionMessage, actor ActorInfo, sessionID string) ([]SessionMessage, bool, error) {
-	return h.compactStoredMessagesWithTail(ctx, msgs, 4, actor, sessionID, "### 上下文已压缩摘要\n\n")
+	return h.compactStoredMessagesWithTail(ctx, msgs, 2, true, actor, sessionID, "### 上下文已压缩摘要\n\n")
 }
 
-func (h *Handler) compactStoredMessagesWithTail(ctx context.Context, msgs []SessionMessage, keepTail int, actor ActorInfo, sessionID, heading string) ([]SessionMessage, bool, error) {
+func (h *Handler) compactStoredMessagesWithTail(ctx context.Context, msgs []SessionMessage, keepTail int, alignToUserBoundary bool, actor ActorInfo, sessionID, heading string) ([]SessionMessage, bool, error) {
 	if keepTail < 1 {
 		keepTail = 1
 	}
@@ -2670,10 +2680,22 @@ func (h *Handler) compactStoredMessagesWithTail(ctx context.Context, msgs []Sess
 	}
 
 	splitIdx := len(msgs) - keepTail
-	for splitIdx > 1 && strings.EqualFold(msgs[splitIdx].Role, "tool") {
-		splitIdx--
+	if alignToUserBoundary {
+		for splitIdx > 0 && !strings.EqualFold(msgs[splitIdx].Role, "user") {
+			splitIdx--
+		}
+	} else {
+		for splitIdx > 0 && strings.EqualFold(msgs[splitIdx].Role, "tool") {
+			splitIdx--
+		}
+	}
+	if splitIdx <= 0 {
+		return msgs, false, nil
 	}
 	older := cloneSessionMessages(msgs[:splitIdx])
+	if len(older) == 1 && strings.HasPrefix(older[0].ID, "compact-") {
+		return msgs, false, nil
+	}
 	recent := cloneSessionMessages(msgs[splitIdx:])
 
 	var redact func(string) string

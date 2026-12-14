@@ -94,6 +94,8 @@ type runToolSidecar struct {
 	images        map[string][]ToolImage
 	durations     map[string]int64
 	args          map[string]string
+	errors        map[string]string
+	unknownErrors map[string]string
 	autoApprovals map[string]AutoApprovalInfo
 }
 
@@ -102,6 +104,8 @@ func newRunToolSidecar() *runToolSidecar {
 		images:        make(map[string][]ToolImage),
 		durations:     make(map[string]int64),
 		args:          make(map[string]string),
+		errors:        make(map[string]string),
+		unknownErrors: make(map[string]string),
 		autoApprovals: make(map[string]AutoApprovalInfo),
 	}
 }
@@ -131,9 +135,62 @@ func (s *runToolSidecar) record(callID, redactedArgs string, durMs int64, imgs [
 	}
 }
 
-func (s *runToolSidecar) take(callID string) (redactedArgs string, durMs int64, hasDur bool, imgs []ToolImage, autoInfo *AutoApprovalInfo) {
+func (s *runToolSidecar) recordError(callID, redactedArgs string, durMs int64, errText string) {
 	if s == nil || callID == "" {
-		return "", 0, false, nil, nil
+		return
+	}
+	if strings.TrimSpace(errText) == "" {
+		errText = "tool execution failed"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if redactedArgs != "" {
+		s.args[callID] = redactedArgs
+	}
+	s.durations[callID] = durMs
+	s.errors[callID] = errText
+}
+
+func (s *runToolSidecar) recordUnknownError(callID, redactedArgs, errText string) {
+	if s == nil || callID == "" {
+		return
+	}
+	if strings.TrimSpace(errText) == "" {
+		errText = "tool execution failed"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if redactedArgs != "" {
+		s.args[callID] = redactedArgs
+	}
+	s.durations[callID] = 0
+	s.errors[callID] = errText
+	s.unknownErrors[callID] = errText
+}
+
+func (s *runToolSidecar) takeUnknownError(callID string) (redactedArgs string, errText string, ok bool) {
+	if s == nil || callID == "" {
+		return "", "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	errText, ok = s.unknownErrors[callID]
+	if !ok {
+		return "", "", false
+	}
+	redactedArgs = s.args[callID]
+	delete(s.unknownErrors, callID)
+	delete(s.errors, callID)
+	delete(s.durations, callID)
+	delete(s.args, callID)
+	delete(s.images, callID)
+	delete(s.autoApprovals, callID)
+	return redactedArgs, errText, true
+}
+
+func (s *runToolSidecar) take(callID string) (redactedArgs string, durMs int64, hasDur bool, imgs []ToolImage, autoInfo *AutoApprovalInfo, errText string, isErr bool) {
+	if s == nil || callID == "" {
+		return "", 0, false, nil, nil, "", false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -143,12 +200,18 @@ func (s *runToolSidecar) take(callID string) (redactedArgs string, durMs int64, 
 	delete(s.durations, callID)
 	imgs = s.images[callID]
 	delete(s.images, callID)
+	delete(s.unknownErrors, callID)
+	if e, ok := s.errors[callID]; ok {
+		errText = e
+		isErr = true
+		delete(s.errors, callID)
+	}
 	if info, ok := s.autoApprovals[callID]; ok {
 		copied := info
 		autoInfo = &copied
 		delete(s.autoApprovals, callID)
 	}
-	return redactedArgs, durMs, hasDur, imgs, autoInfo
+	return redactedArgs, durMs, hasDur, imgs, autoInfo, errText, isErr
 }
 
 const maxCachedToolInfos = 256
@@ -337,8 +400,16 @@ func (g *guardedTool) checkInterruptOrApprove(ctx context.Context, start time.Ti
 		}
 		formSpec, err := ft.BuildForm(ctx, formArgs)
 		if err != nil {
-			g.audit(ctx, redactedArgs, "error", time.Since(start), err.Error())
-			return ctx, "", false, err
+			dur := time.Since(start)
+			g.audit(ctx, redactedArgs, "error", dur, err.Error())
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return ctx, "", false, err
+			}
+			payload, errText := g.formatToolErrorOutput(err)
+			if g.sidecar != nil {
+				g.sidecar.recordError(callID, redactedArgs, dur.Milliseconds(), errText)
+			}
+			return ctx, payload, true, nil
 		}
 		req := InterruptRequest{
 			Kind:       InterruptKindForm,
@@ -486,15 +557,76 @@ func (g *guardedTool) checkInterruptOrApprove(ctx context.Context, start time.Ti
 	}
 }
 
-func (g *guardedTool) sanitizeArgs(raw string) string {
+func sanitizeArgsWithRedactor(raw string, redact func(string) string) string {
 	s := raw
 	if s == "" {
 		s = "{}"
 	}
-	if g.guard.Redact != nil {
-		s = g.guard.Redact(s)
+	if redact != nil {
+		s = redact(s)
 	}
 	return TruncateUTF8(s, 4096)
+}
+
+func (g *guardedTool) sanitizeArgs(raw string) string {
+	return sanitizeArgsWithRedactor(raw, g.guard.Redact)
+}
+
+func (g *guardedTool) formatToolErrorOutput(err error) (string, string) {
+	msg := ""
+	if err != nil {
+		msg = strings.TrimSpace(err.Error())
+	}
+	if msg == "" {
+		msg = "tool execution failed"
+	}
+	msg, _ = g.sanitizeTextOutput(msg)
+	raw, merr := json.Marshal(map[string]any{
+		"ok":    false,
+		"tool":  g.spec.Name(),
+		"error": msg,
+	})
+	if merr != nil {
+		return fmt.Sprintf(`{"ok":false,"error":%q}`, msg), msg
+	}
+	return string(raw), msg
+}
+
+func (g *guardedTool) isFatalToolError(execCtx, runCtx context.Context, err error) bool {
+	if execCtx != nil && execCtx.Err() != nil {
+		return true
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	if runCtx != nil && runCtx != execCtx && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	if errors.Is(err, ErrMaxStepsExceeded) ||
+		errors.Is(err, ErrToolReadOnlyViolation) ||
+		errors.Is(err, ErrToolConfirmationRequired) {
+		return true
+	}
+	if _, isInt := compose.IsInterruptRerunError(err); isInt {
+		return true
+	}
+	return false
+}
+
+func (g *guardedTool) handleExecutionError(ctx, execCtx, runCtx context.Context, start time.Time, redactedArgs string, err error) (string, error) {
+	dur := time.Since(start)
+	g.audit(ctx, redactedArgs, "error", dur, err.Error())
+	if g.isFatalToolError(execCtx, runCtx, err) {
+		if g.sidecar != nil {
+			g.sidecar.recordError(compose.GetToolCallID(ctx), redactedArgs, dur.Milliseconds(), formatErrorText(err))
+		}
+		return "", err
+	}
+	payload, errText := g.formatToolErrorOutput(err)
+	if g.sidecar != nil {
+		g.sidecar.recordError(compose.GetToolCallID(ctx), redactedArgs, dur.Milliseconds(), errText)
+	}
+	return payload, nil
 }
 
 func (g *guardedTool) sanitizeTextOutput(out string) (string, string) {
@@ -556,14 +688,10 @@ func (g *guardedTool) InvokableRun(ctx context.Context, argumentsInJSON string, 
 		out, err = g.spec.Execute(runCtx, args)
 	}
 
-	dur := time.Since(start)
 	if err != nil {
-		g.audit(ctx, redactedArgs, "error", dur, err.Error())
-		if g.sidecar != nil {
-			g.sidecar.record(compose.GetToolCallID(ctx), redactedArgs, dur.Milliseconds(), nil)
-		}
-		return "", err
+		return g.handleExecutionError(ctx, execCtx, runCtx, start, redactedArgs, err)
 	}
+	dur := time.Since(start)
 
 	out, status := g.sanitizeTextOutput(out)
 	g.audit(ctx, redactedArgs, status, dur, "")
@@ -605,14 +733,19 @@ func (g *guardedEnhancedTool) InvokableRun(ctx context.Context, toolArgument *sc
 
 	var res *ToolOutput
 	res, err = g.multi.ExecuteMultimodal(runCtx, json.RawMessage(rawArgs))
-	dur := time.Since(start)
 	if err != nil {
-		g.audit(ctx, redactedArgs, "error", dur, err.Error())
-		if g.sidecar != nil {
-			g.sidecar.record(compose.GetToolCallID(ctx), redactedArgs, dur.Milliseconds(), nil)
+		payload, fatalErr := g.handleExecutionError(ctx, execCtx, runCtx, start, redactedArgs, err)
+		if fatalErr != nil {
+			return nil, fatalErr
 		}
-		return nil, err
+		return &schema.ToolResult{
+			Parts: []schema.ToolOutputPart{{
+				Type: schema.ToolPartTypeText,
+				Text: payload,
+			}},
+		}, nil
 	}
+	dur := time.Since(start)
 
 	text := ""
 	var imgs []ToolImage
